@@ -1,0 +1,3 @@
+.data/
+# the repository root ignores .env*; keep the template
+!.env.example

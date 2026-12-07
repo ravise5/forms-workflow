@@ -1,0 +1,83 @@
+# Workflow Submission
+
+The `workflow` submit action hands a submission to an external workflow engine through the
+workflow gateway (the Forms Submission Service in production; `hackathon/gateway` locally). The
+workflow can run agents and human-in-the-loop steps; the form shows the workflow's status and can be
+reopened as a prefilled "resume" form.
+
+Code: `blocks/form/workflow.js`, loaded on demand by `form.js` only for workflow forms.
+Supported for adaptive (JSON) forms; document-based (sheet) forms are not supported.
+
+## Configuration
+
+In the form definition (publicly readable, so never put secrets or webhook URLs here):
+
+```json
+"properties": {
+  "fd:submit": {
+    "actionName": "workflow",
+    "workflow": {
+      "automationId": "auto_claims_fnol",
+      "resumeOnly": false,
+      "statusLabels": { "processing": "AI reviewing", "completed": "Approved" }
+    }
+  }
+}
+```
+
+- `automationId`: the automation the gateway delivers the submission to.
+- `resumeOnly`: the form can only be opened from a resume link (e.g. a review form).
+- `statusLabels`: overrides for `received`, `processing`, `review`, `completed`, `rejected`.
+
+Gateway base URL, first match wins: `setWorkflowGatewayUrl()` (constant.js), the
+`workflow-gateway` page metadata, `WORKFLOW_GATEWAY_URL` (`https://forms.adobe.com/adobe/forms/af/`).
+
+## Flow
+
+1. `setupForm()` (form.js) sees `actionName: workflow` (outside edit mode) and calls
+   `prepareWorkflowSubmission()` before the model is created:
+   - New submission: action = `{gateway}submit/{btoa(formPath)}?automationId={id}`. `formPath` is
+     resolved like other submission-service actions.
+   - Resume mode (`?resume=<token>` on the page): `GET {gateway}resume/{token}` returns
+     `{submissionId, data}`; `data` is merged into `formDef.data` so the model imports it, and the
+     action becomes `{gateway}submit/{btoa(formPath)}?resume={token}`.
+   - Invalid, used or expired token, unreachable gateway, or `resumeOnly` without a token: the form
+     is replaced by `createUnavailableForm(message)` (`data-workflow-state="unavailable"`).
+2. `registerWorkflowForm()` marks the form `data-submit-type="workflow"`.
+3. Submission is af-core's normal submit: multipart with `data`, `submitMetadata` and one part per
+   file named `/{field}/{fileName}`. `extractIdFromUrl()` ignores the query string, so the form id
+   derived from the action is unaffected.
+4. `submitSuccess()` (submit.js): when the form is a workflow form and the response has a
+   `statusUrl`, the thank-you message is shown, the form is hidden
+   (`data-workflow-state="submitted"`) instead of reset, and `showWorkflowStatus()` inserts the
+   tracker after the message. Other submit types are unchanged.
+
+## Status tracker
+
+`createStatusTracker({ statusUrl, reference, labels })` renders an ordered list of four steps and a
+`role="status"` message, and polls `statusUrl` every 3 s (doubling up to 30 s after errors). It
+stops on a terminal status or when removed from the page.
+
+| Status | Step |
+|---|---|
+| `QUEUED`, `DELIVERED` | Received |
+| `PROCESSING` | Processing |
+| `IN_REVIEW`, `AWAITING_INPUT` | In review |
+| `COMPLETED` / `REJECTED` | Completed / Rejected (terminal) |
+| `FAILED`, `DELIVERY_FAILED` | The step in progress is marked failed (terminal) |
+
+Step states are exposed as `data-state` (`done`, `current`, `pending`, `skipped`, `failed`,
+`rejected`). "In review" is `skipped` when a completed workflow never entered review (from
+`history` in the status response). The status response's `publicMessage` is shown below the steps.
+
+## Gateway contract used by the block
+
+| Request | Response |
+|---|---|
+| `POST submit/{formRef}?automationId=…` | `201 {submissionId, statusUrl}` |
+| `POST submit/{formRef}?resume=…` | `201 {submissionId, statusUrl, resumeOf}`; `statusUrl` tracks the resumed submission, the tracker shows `resumeOf` as the reference |
+| `GET resume/{token}` | `200 {submissionId, data, expiresAt}`, `404` unknown, `410` used or expired |
+| `GET {statusUrl}` | `200 {status, publicMessage, history, updatedAt}` |
+
+The engine side of the contract (CloudEvents, signatures, status updates, resume links) is documented
+in `hackathon/README.md`.

@@ -26,6 +26,7 @@ blocks/form/
 ├── util.js                           — DOM creation helpers (createLabel, createInput, etc.)
 ├── constant.js                       — Shared constants (LOG_LEVEL, defaultErrorMessages, etc.)
 ├── submit.js                         — Form submission handlers
+├── workflow.js                       — `workflow` submit action: gateway routing, resume prefill, status tracker
 ├── transform.js                      — Document-based form transformer
 ├── rules/
 │   ├── index.js                      — Controller: worker init, sync logic
@@ -66,6 +67,7 @@ blocks/form/
 | [`worker-sync-protocol.md`](docs/context/worker-sync-protocol.md) | Message types, field change phases, sync mechanism | Debugging sync issues, adding message types, field change phases |
 | [`form-block-components.md`](docs/context/form-block-components.md) | Renderers, component decorator, subscription system | Adding or modifying components, rendering pipeline |
 | [`rules-engine.md`](docs/context/rules-engine.md) | Model internals, afb-runtime, event system, custom functions | Debugging rule evaluation, model state, custom functions |
+| [`workflow-submission.md`](docs/context/workflow-submission.md) | `workflow` submit action, resume forms, status tracker, gateway contract | Changing workflow submission or the hackathon gateway (`hackathon/`) |
 
 ## Coding Conventions
 

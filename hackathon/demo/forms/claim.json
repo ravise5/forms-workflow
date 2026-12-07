@@ -1,0 +1,95 @@
+{
+  "id": "L2hhY2thdGhvbi9kZW1vL2Zvcm1zL2NsYWltLmpzb24=",
+  "fieldType": "form",
+  "title": "Report a car claim",
+  "lang": "en",
+  "thankYouMsg": "Thanks, we've received your claim. You can follow its progress here.",
+  "properties": {
+    "fd:submit": {
+      "actionName": "workflow",
+      "workflow": {
+        "automationId": "auto_claims_fnol",
+        "statusLabels": {
+          "processing": "AI reviewing",
+          "completed": "Approved"
+        }
+      }
+    }
+  },
+  "items": [
+    {
+      "id": "title",
+      "fieldType": "plain-text",
+      "name": "title",
+      "richText": true,
+      "value": "<h2>Report a car claim</h2>"
+    },
+    {
+      "id": "intro",
+      "fieldType": "plain-text",
+      "name": "intro",
+      "value": "Tell us what happened and add photos of the damage. We'll assess it and keep you updated on this page."
+    },
+    {
+      "id": "fullName",
+      "fieldType": "text-input",
+      "name": "fullName",
+      "type": "string",
+      "required": true,
+      "label": { "value": "Full name" }
+    },
+    {
+      "id": "email",
+      "fieldType": "email",
+      "name": "email",
+      "type": "string",
+      "format": "email",
+      "required": true,
+      "label": { "value": "Email" }
+    },
+    {
+      "id": "policyNumber",
+      "fieldType": "text-input",
+      "name": "policyNumber",
+      "type": "string",
+      "required": true,
+      "placeholder": "P-88231",
+      "label": { "value": "Policy number" }
+    },
+    {
+      "id": "incidentDate",
+      "fieldType": "date-input",
+      "name": "incidentDate",
+      "type": "string",
+      "format": "date",
+      "required": true,
+      "label": { "value": "Date of the incident" }
+    },
+    {
+      "id": "description",
+      "fieldType": "multiline-input",
+      "name": "description",
+      "type": "string",
+      "required": true,
+      "placeholder": "Rear-ended at a traffic light. The rear bumper is dented and the tail light is cracked.",
+      "label": { "value": "What happened?" }
+    },
+    {
+      "id": "photos",
+      "fieldType": "file-input",
+      "name": "photos",
+      "type": "file[]",
+      "accept": ["image/*"],
+      "maxFileSize": "10MB",
+      "label": { "value": "Photos of the damage" }
+    },
+    {
+      "id": "submit",
+      "fieldType": "button",
+      "name": "submit",
+      "buttonType": "submit",
+      "label": { "value": "Submit claim" },
+      "events": { "click": "submitForm()" }
+    }
+  ]
+}

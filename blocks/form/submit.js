@@ -1,4 +1,8 @@
-import { DEFAULT_THANK_YOU_MESSAGE, getSubmitBaseUrl } from './constant.js';
+import { DEFAULT_THANK_YOU_MESSAGE, getSubmitBaseUrl, WORKFLOW_ACTION_TYPE } from './constant.js';
+
+function isWorkflowResponse(form, body) {
+  return form.dataset.submitType === WORKFLOW_ACTION_TYPE && typeof body?.statusUrl === 'string';
+}
 
 export function submitSuccess(e, form) {
   const { payload } = e;
@@ -17,7 +21,14 @@ export function submitSuccess(e, form) {
     if (thankYouMessage.scrollIntoView) {
       thankYouMessage.scrollIntoView({ behavior: 'smooth' });
     }
-    form.reset();
+    if (isWorkflowResponse(form, payload?.body)) {
+      // keep the submitted form out of the way and track the workflow instead of resetting
+      import('./workflow.js').then(({ showWorkflowStatus }) => {
+        showWorkflowStatus(form, payload.body, thankYouMessage);
+      });
+    } else {
+      form.reset();
+    }
   }
   form.setAttribute('data-submitting', 'false');
   form.querySelector('button[type="submit"]').disabled = false;

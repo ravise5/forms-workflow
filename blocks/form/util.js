@@ -255,7 +255,7 @@ export function getSitePageName(path) {
 }
 
 export function extractIdFromUrl(url) {
-  const segments = url?.split('/');
+  const segments = url?.split(/[?#]/)[0].split('/');
   return segments?.[segments.length - 1];
 }
 const constraintsDef = Object.entries({

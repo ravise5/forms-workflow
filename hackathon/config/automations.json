@@ -1,0 +1,18 @@
+{
+  "automations": {
+    "auto_claims_fnol": {
+      "name": "Report a car claim: AI triage, fraud check, adjuster review",
+      "enabled": true,
+      "org": "acme",
+      "site": "insurance",
+      "forms": ["/hackathon/demo/forms/claim"],
+      "target": {
+        "type": "generic",
+        "url": "env:AUTO_CLAIMS_FNOL_WEBHOOK_URL",
+        "contentType": "application/json"
+      },
+      "secretRef": "env:AUTO_CLAIMS_FNOL_WEBHOOK_SECRET",
+      "engineKeyRef": "env:AUTO_CLAIMS_FNOL_ENGINE_KEY"
+    }
+  }
+}

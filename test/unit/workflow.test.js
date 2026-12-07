@@ -1,0 +1,263 @@
+/* eslint-env mocha */
+import assert from 'assert';
+import jsdom from 'jsdom';
+import nock from 'nock';
+import sinon from 'sinon';
+import decorate from '../../blocks/form/form.js';
+import {
+  SUBMISSION_SERVICE, setWorkflowGatewayUrl,
+} from '../../blocks/form/constant.js';
+import { createStatusTracker, prepareWorkflowSubmission } from '../../blocks/form/workflow.js';
+import { extractIdFromUrl } from '../../blocks/form/util.js';
+import { createBlockWithUrl } from './testUtils.js';
+
+const GATEWAY = 'http://gateway.test/adobe/forms/af/';
+const FORM_URL = 'http://localhost:3000/forms/claim.json';
+const toBase64 = (str) => Buffer.from(str).toString('base64');
+const FORM_REF = toBase64('/forms/claim.json');
+const STATUS_PATH = '/adobe/forms/af/submissions/sub_1/status';
+
+function claimForm(submit) {
+  return {
+    id: FORM_REF,
+    properties: { 'fd:submit': submit },
+    items: [
+      {
+        fieldType: 'text-input', id: 'policyNumber', name: 'policyNumber', default: 'P-88231',
+      },
+      {
+        fieldType: 'number-input', id: 'estimate', name: 'estimate', type: 'number',
+      },
+      {
+        fieldType: 'button',
+        id: 'submit',
+        name: 'submit',
+        buttonType: 'submit',
+        label: { value: 'Submit' },
+        events: { click: 'submitForm()' },
+      },
+    ],
+  };
+}
+
+const workflowSubmit = {
+  actionName: 'workflow',
+  workflow: { automationId: 'auto_claims', statusLabels: { processing: 'AI reviewing', completed: 'Approved' } },
+};
+
+async function waitFor(check, timeout = 2000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    const result = check();
+    if (result) return result;
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise((r) => { setTimeout(r, 5); });
+  }
+  throw new Error('condition not met in time');
+}
+
+const stepStates = (root) => [...root.querySelectorAll('.workflow-status-step')]
+  .map((step) => step.dataset.state);
+
+async function renderBlock(def) {
+  const block = createBlockWithUrl(def, FORM_URL);
+  document.body.append(block);
+  await decorate(block);
+  return block;
+}
+
+describe('Workflow submit action', () => {
+  let btoaStub;
+
+  beforeEach(() => {
+    // jsdom-global's btoa recurses into itself; use a real encoder
+    btoaStub = sinon.stub(global, 'btoa').callsFake(toBase64);
+    document.body.innerHTML = '';
+    document.head.querySelectorAll('meta[name="workflow-gateway"]').forEach((m) => m.remove());
+    setWorkflowGatewayUrl(GATEWAY);
+  });
+
+  afterEach(() => {
+    btoaStub.restore();
+    document.body.innerHTML = '';
+    setWorkflowGatewayUrl('');
+    nock.cleanAll();
+  });
+
+  describe('Routing', () => {
+    it('should submit to the workflow gateway with the automation id', async () => {
+      const block = await renderBlock(claimForm(workflowSubmit));
+      const form = block.querySelector('form');
+      assert.equal(form.dataset.action, `${GATEWAY}submit/${FORM_REF}?automationId=auto_claims`);
+      assert.equal(form.dataset.submitType, 'workflow');
+    });
+
+    it('should read the gateway from page metadata when not set explicitly', async () => {
+      setWorkflowGatewayUrl('');
+      const meta = document.createElement('meta');
+      meta.name = 'workflow-gateway';
+      meta.content = 'http://meta-gateway.test/adobe/forms/af';
+      document.head.append(meta);
+      const block = await renderBlock(claimForm(workflowSubmit));
+      assert.equal(
+        block.querySelector('form').dataset.action,
+        `http://meta-gateway.test/adobe/forms/af/submit/${FORM_REF}?automationId=auto_claims`,
+      );
+    });
+
+    it('should keep routing spreadsheet submissions to the submission service', async () => {
+      const block = await renderBlock(claimForm({ actionName: 'spreadsheet' }));
+      const form = block.querySelector('form');
+      assert.equal(form.dataset.action, SUBMISSION_SERVICE + FORM_REF);
+      assert.equal(form.dataset.submitType, undefined);
+    });
+
+    it('should ignore the query string when deriving the form id from the action', () => {
+      assert.equal(extractIdFromUrl(`${GATEWAY}submit/${FORM_REF}?automationId=a`), FORM_REF);
+    });
+  });
+
+  describe('Submission', () => {
+    it('should show a status tracker instead of resetting the form after submit', async () => {
+      let submittedBody;
+      const scope = nock('http://gateway.test')
+        .post(`/adobe/forms/af/submit/${FORM_REF}`, (body) => { submittedBody = body; return true; })
+        .query({ automationId: 'auto_claims' })
+        .reply(201, { submissionId: 'sub_1', statusUrl: `http://gateway.test${STATUS_PATH}?token=t` })
+        .get(STATUS_PATH)
+        .query({ token: 't' })
+        .reply(200, {
+          status: 'COMPLETED',
+          publicMessage: 'Your claim is approved.',
+          history: [{ status: 'QUEUED' }, { status: 'PROCESSING' }, { status: 'IN_REVIEW' }, { status: 'COMPLETED' }],
+        });
+      const block = await renderBlock(claimForm(workflowSubmit));
+      const form = block.querySelector('form');
+      block.querySelector('#submit').click();
+
+      const tracker = await waitFor(() => block.querySelector('.workflow-status[data-status="COMPLETED"]'));
+      assert.ok(scope.isDone());
+      assert.ok(submittedBody.includes('P-88231'), 'form data was not submitted');
+      assert.equal(block.querySelector('.form-message.success-message').nextElementSibling, tracker);
+      assert.equal(block.querySelector('form'), form, 'form should not be reset');
+      assert.equal(form.dataset.workflowState, 'submitted');
+      assert.deepStrictEqual(stepStates(tracker), ['done', 'done', 'done', 'done']);
+      assert.equal(tracker.querySelector('[data-step="processing"] .workflow-status-label').textContent, 'AI reviewing');
+      assert.equal(tracker.querySelector('[data-step="completed"] .workflow-status-label').textContent, 'Approved');
+      assert.equal(tracker.querySelector('.workflow-status-message').textContent, 'Your claim is approved.');
+      assert.equal(tracker.querySelector('.workflow-status-reference').textContent, 'Reference: sub_1');
+    });
+  });
+
+  describe('Resume mode', () => {
+    let originalWindow;
+
+    beforeEach(() => {
+      originalWindow = global.window;
+      global.window = new jsdom.JSDOM('', { url: 'http://localhost:3000/review?resume=tok123' }).window;
+      window.hlx = { codeBasePath: '../..' };
+    });
+
+    afterEach(() => {
+      global.window = originalWindow;
+    });
+
+    it('should prefill from the gateway and target the resumed submit URL', async () => {
+      nock('http://gateway.test')
+        .get('/adobe/forms/af/resume/tok123')
+        .reply(200, { submissionId: 'sub_1', data: { policyNumber: 'P-1', estimate: 3400 } });
+      const block = await renderBlock(claimForm({ actionName: 'workflow', workflow: {} }));
+      const form = block.querySelector('form');
+      assert.equal(form.dataset.action, `${GATEWAY}submit/${FORM_REF}?resume=tok123`);
+      assert.equal(block.querySelector('#policyNumber').value, 'P-1');
+      assert.equal(block.querySelector('#estimate').value, '3400');
+    });
+
+    it('should explain when the resume link has expired', async () => {
+      nock('http://gateway.test').get('/adobe/forms/af/resume/tok123').reply(410, { error: 'expired' });
+      const block = await renderBlock(claimForm(workflowSubmit));
+      const form = block.querySelector('form');
+      assert.equal(form.dataset.workflowState, 'unavailable');
+      assert.equal(form.querySelector('.error-message').textContent, 'This link has expired or has already been used.');
+      assert.equal(form.querySelector('input'), null);
+    });
+  });
+
+  describe('Edge cases', () => {
+    it('should report an unreachable gateway in resume mode', async () => {
+      nock('http://gateway.test').get('/adobe/forms/af/resume/abc').replyWithError('offline');
+      const result = await prepareWorkflowSubmission({}, { formPath: '/f', search: '?resume=abc' });
+      assert.equal(result.error, 'This form could not be loaded. Please try again later.');
+    });
+
+    it('should submit without an automation id when none is configured', async () => {
+      const formDef = { properties: { 'fd:submit': { actionName: 'workflow' } } };
+      await prepareWorkflowSubmission(formDef, { formPath: '/f' });
+      assert.equal(formDef.action, `${GATEWAY}submit/${toBase64('/f')}`);
+    });
+
+    it('should refuse a resume-only form opened without a resume token', async () => {
+      const formDef = { properties: { 'fd:submit': { actionName: 'workflow', workflow: { resumeOnly: true } } } };
+      const result = await prepareWorkflowSubmission(formDef, { formPath: '/f', search: '' });
+      assert.equal(result.error, 'This form can only be opened from a review link.');
+      assert.equal(formDef.action, undefined);
+    });
+  });
+});
+
+describe('Workflow status tracker', () => {
+  const statusUrl = `http://gateway.test${STATUS_PATH}`;
+
+  function track(...responses) {
+    const scope = nock('http://gateway.test');
+    responses.forEach(([code, body]) => scope.get(STATUS_PATH).reply(code, body));
+    const tracker = createStatusTracker({ statusUrl, pollInterval: 5, maxPollInterval: 10 });
+    document.body.append(tracker);
+    return { scope, tracker };
+  }
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    nock.cleanAll();
+  });
+
+  it('should poll until the submission reaches a terminal status', async () => {
+    const { scope, tracker } = track(
+      [200, { status: 'PROCESSING' }],
+      [200, { status: 'IN_REVIEW', publicMessage: 'An adjuster is reviewing your claim.' }],
+      [200, { status: 'COMPLETED' }],
+    );
+    await waitFor(() => tracker.dataset.status === 'IN_REVIEW');
+    assert.deepStrictEqual(stepStates(tracker), ['done', 'done', 'current', 'pending']);
+    assert.equal(tracker.querySelector('[aria-current="step"]').dataset.step, 'review');
+    assert.equal(tracker.querySelector('.workflow-status-message').textContent, 'An adjuster is reviewing your claim.');
+    await waitFor(() => tracker.dataset.status === 'COMPLETED');
+    assert.deepStrictEqual(stepStates(tracker), ['done', 'done', 'done', 'done']);
+    await new Promise((r) => { setTimeout(r, 30); });
+    assert.ok(scope.isDone());
+  });
+
+  it('should mark review as skipped when the workflow completes without a review', async () => {
+    const { tracker } = track([200, { status: 'COMPLETED', history: [{ status: 'QUEUED' }, { status: 'PROCESSING' }] }]);
+    await waitFor(() => tracker.dataset.status);
+    assert.deepStrictEqual(stepStates(tracker), ['done', 'done', 'skipped', 'done']);
+  });
+
+  it('should show a rejected outcome on the last step', async () => {
+    const { tracker } = track([200, { status: 'REJECTED', history: [{ status: 'IN_REVIEW' }] }]);
+    await waitFor(() => tracker.dataset.status);
+    assert.deepStrictEqual(stepStates(tracker), ['done', 'done', 'done', 'rejected']);
+    assert.equal(tracker.querySelector('[data-step="completed"] .workflow-status-label').textContent, 'Rejected');
+  });
+
+  it('should mark the step that was in progress as failed', async () => {
+    const { tracker } = track([200, { status: 'FAILED', history: [{ status: 'IN_REVIEW' }] }]);
+    await waitFor(() => tracker.dataset.status);
+    assert.deepStrictEqual(stepStates(tracker), ['done', 'done', 'failed', 'pending']);
+  });
+
+  it('should keep polling after a failed status request', async () => {
+    const { tracker } = track([500, 'boom'], [200, { status: 'COMPLETED' }]);
+    await waitFor(() => tracker.dataset.status === 'COMPLETED');
+  });
+});

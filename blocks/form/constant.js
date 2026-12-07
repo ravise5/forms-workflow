@@ -77,3 +77,25 @@ export function setSubmitBaseUrl(url) {
 export function getSubmitBaseUrl() {
   return submitBaseUrl;
 }
+
+// Submit action type that hands the submission to an external workflow (blocks/form/workflow.js).
+export const WORKFLOW_ACTION_TYPE = 'workflow';
+
+// Workflow gateway (Forms Submission Service). Paths such as `submit/{form}`,
+// `submissions/{id}/status` and `resume/{token}` are resolved against this base.
+export const WORKFLOW_GATEWAY_URL = 'https://forms.adobe.com/adobe/forms/af/';
+
+let workflowGatewayUrl = '';
+
+/**
+ * Overrides the workflow gateway base URL, e.g. to point at a local stand-in gateway.
+ * Takes precedence over the `workflow-gateway` page metadata.
+ * @param {string} url - Base URL ending in `/adobe/forms/af/`
+ */
+export function setWorkflowGatewayUrl(url) {
+  workflowGatewayUrl = url;
+}
+
+export function getWorkflowGatewayUrl() {
+  return workflowGatewayUrl;
+}

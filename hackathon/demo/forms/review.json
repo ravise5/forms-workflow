@@ -1,0 +1,161 @@
+{
+  "id": "L2hhY2thdGhvbi9kZW1vL2Zvcm1zL3Jldmlldy5qc29u",
+  "fieldType": "form",
+  "title": "Claim review",
+  "lang": "en",
+  "thankYouMsg": "Thanks, your decision was sent to the workflow.",
+  "properties": {
+    "fd:submit": {
+      "actionName": "workflow",
+      "workflow": {
+        "resumeOnly": true,
+        "statusLabels": {
+          "completed": "Decision recorded"
+        }
+      }
+    }
+  },
+  "items": [
+    {
+      "id": "title",
+      "fieldType": "plain-text",
+      "name": "title",
+      "richText": true,
+      "value": "<h2>Claim review</h2>"
+    },
+    {
+      "id": "intro",
+      "fieldType": "plain-text",
+      "name": "intro",
+      "value": "The workflow prefilled this form with the claim and the AI findings. Check them, adjust the amount if needed and record your decision."
+    },
+    {
+      "id": "claimReference",
+      "fieldType": "text-input",
+      "name": "claimReference",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Claim" }
+    },
+    {
+      "id": "claimantName",
+      "fieldType": "text-input",
+      "name": "claimantName",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Customer" }
+    },
+    {
+      "id": "email",
+      "fieldType": "email",
+      "name": "email",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Customer email" }
+    },
+    {
+      "id": "policyNumber",
+      "fieldType": "text-input",
+      "name": "policyNumber",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Policy number" }
+    },
+    {
+      "id": "policySummary",
+      "fieldType": "text-input",
+      "name": "policySummary",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Policy" }
+    },
+    {
+      "id": "incidentDate",
+      "fieldType": "text-input",
+      "name": "incidentDate",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Date of the incident" }
+    },
+    {
+      "id": "description",
+      "fieldType": "multiline-input",
+      "name": "description",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Customer's description" }
+    },
+    {
+      "id": "aiSummary",
+      "fieldType": "multiline-input",
+      "name": "aiSummary",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Damage assessment (AI)" }
+    },
+    {
+      "id": "aiEstimate",
+      "fieldType": "number-input",
+      "name": "aiEstimate",
+      "type": "number",
+      "readOnly": true,
+      "label": { "value": "AI repair estimate (USD)" }
+    },
+    {
+      "id": "fraudSummary",
+      "fieldType": "multiline-input",
+      "name": "fraudSummary",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Acme Fraud Check" }
+    },
+    {
+      "id": "reviewReasons",
+      "fieldType": "multiline-input",
+      "name": "reviewReasons",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Why this claim needs a review" }
+    },
+    {
+      "id": "photoLinks",
+      "fieldType": "multiline-input",
+      "name": "photoLinks",
+      "type": "string",
+      "readOnly": true,
+      "label": { "value": "Photo links" }
+    },
+    {
+      "id": "decision",
+      "fieldType": "radio-group",
+      "name": "decision",
+      "type": "string",
+      "required": true,
+      "enum": ["approve", "reject", "request_more_info"],
+      "enumNames": ["Approve", "Reject", "Ask the customer for more information"],
+      "label": { "value": "Decision" }
+    },
+    {
+      "id": "approvedAmount",
+      "fieldType": "number-input",
+      "name": "approvedAmount",
+      "type": "number",
+      "label": { "value": "Approved repair amount (USD)" }
+    },
+    {
+      "id": "adjusterNotes",
+      "fieldType": "multiline-input",
+      "name": "adjusterNotes",
+      "type": "string",
+      "label": { "value": "Notes" }
+    },
+    {
+      "id": "submit",
+      "fieldType": "button",
+      "name": "submit",
+      "buttonType": "submit",
+      "label": { "value": "Submit decision" },
+      "events": { "click": "submitForm()" }
+    }
+  ]
+}

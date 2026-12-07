@@ -1,7 +1,7 @@
 import { createOptimizedPicture, loadCSS } from '../../scripts/aem.js';
 import transferRepeatableDOM, { insertAddButton, insertRemoveButton } from './components/repeat/repeat.js';
 import {
-  getSubmitBaseUrl, SUBMISSION_SERVICE, SUPPORTED_SUBMISSION_ACTION_TYPES,
+  getSubmitBaseUrl, SUBMISSION_SERVICE, SUPPORTED_SUBMISSION_ACTION_TYPES, WORKFLOW_ACTION_TYPE,
 } from './constant.js';
 import GoogleReCaptcha from './integrations/recaptcha.js';
 import componentDecorator from './mappings.js';
@@ -514,14 +514,28 @@ function shouldRouteToSubmissionService(actionType) {
   return SUPPORTED_SUBMISSION_ACTION_TYPES.includes(actionType);
 }
 
+function getFormPath(pathname) {
+  // Check if we're in an iframe and use parent window path if available
+  const iframePath = window.frameElement ? window.parent.location.pathname
+    : window.location.pathname;
+  return pathname || iframePath;
+}
+
 async function setupForm(formDef, { pathname, block, editMode = false } = {}) {
   const submitProps = formDef?.properties?.['fd:submit'];
   const actionType = submitProps?.actionName || formDef?.properties?.actionType;
-  if (shouldRouteToSubmissionService(actionType)) {
-    // Check if we're in an iframe and use parent window path if available
-    const iframePath = window.frameElement ? window.parent.location.pathname
-      : window.location.pathname;
-    formDef.action = SUBMISSION_SERVICE + btoa(pathname || iframePath);
+  let workflow;
+  if (actionType === WORKFLOW_ACTION_TYPE && !editMode) {
+    workflow = await import('./workflow.js');
+    const { error } = await workflow.prepareWorkflowSubmission(formDef, {
+      formPath: getFormPath(pathname),
+      search: window.location.search,
+    });
+    if (error) {
+      return { form: workflow.createUnavailableForm(error) };
+    }
+  } else if (shouldRouteToSubmissionService(actionType)) {
+    formDef.action = SUBMISSION_SERVICE + btoa(getFormPath(pathname));
   } else {
     formDef.action = getSubmitBaseUrl() + (formDef.action || '');
   }
@@ -558,6 +572,7 @@ async function setupForm(formDef, { pathname, block, editMode = false } = {}) {
   form.dataset.thankYouMsg = def.thankYouMsg || '';
   form.dataset.action = def.action || pathname?.split('.json')[0];
   form.dataset.id = def.id;
+  workflow?.registerWorkflowForm(form, def);
   return { form, afbForm };
 }
 
