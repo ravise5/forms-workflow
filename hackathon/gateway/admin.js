@@ -1,0 +1,502 @@
+/*
+ * Admin API for the Form Automations app (under /adobe/forms/af/admin). Every route requires
+ * an authenticated admin (auth.js). Secrets go in through this API and never come back out:
+ * responses carry secret ids and masked values only.
+ *
+ *   GET    session                       who's signed in, engine, LLM and generator status
+ *   GET    connections | secrets
+ *   POST   connections                   {id, type, name, config, credential?}
+ *   PUT    connections/{id}/credential   {value}
+ *   DELETE connections/{id}/credential
+ *   GET    agents          POST agents   {name, protocol, url, auth, credential?, tool?}
+ *   GET|PATCH|DELETE agents/{id}
+ *   POST   agents/{id}/discover | agents/{id}/test {request}
+ *   POST   automations/generate          {prompt, form, reviewFormUrl, generator}
+ *   GET    automations   POST automations {name, form, prompt, definition, generationId}
+ *   GET|PATCH automations/{id}
+ *   POST   automations/{id}/test         sample submission (multipart or JSON) → test run
+ *   POST   automations/{id}/activate | automations/{id}/deactivate
+ *   GET    runs?automationId=&limit=     GET runs/{submissionId}
+ */
+import { llmStatus } from '../lib/llm.js';
+import { generateSecret } from '../lib/webhooks.js';
+import {
+  checkRequirements, resolveAgentPlaceholders, validateDefinition,
+} from '../workflow/definition.js';
+import { normalizeFormPath } from './config.js';
+import { describeTypes } from './connections.js';
+import { describeEngines } from './engines/index.js';
+import {
+  HttpError, iso, isPlainObject, json, randomId, randomToken, readJson, requireString, sha256,
+} from './http.js';
+
+const RUN_STATUSES = {
+  done: ['COMPLETED'],
+  rejected: ['REJECTED'],
+  waiting: ['IN_REVIEW', 'AWAITING_INPUT'],
+  failed: ['FAILED', 'DELIVERY_FAILED'],
+};
+
+function readForm(form) {
+  if (!isPlainObject(form) || typeof form.path !== 'string' || !form.path.startsWith('/')) {
+    throw new HttpError(400, 'invalid_body', 'form.path is required');
+  }
+  const fields = Array.isArray(form.fields) ? form.fields.slice(0, 200) : [];
+  return {
+    path: form.path.slice(0, 500),
+    title: String(form.title || form.path).slice(0, 200),
+    fields: fields.filter((f) => typeof f?.name === 'string').map((f) => ({
+      name: f.name.slice(0, 100), label: String(f.label || f.name).slice(0, 200), fieldType: String(f.fieldType || '').slice(0, 50),
+    })),
+  };
+}
+
+function readUrl(value, field) {
+  if (value === undefined || value === null || value === '') return undefined;
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:'].includes(url.protocol)) return url.href;
+  } catch (e) {
+    // fall through
+  }
+  throw new HttpError(400, 'invalid_body', `${field} must be an http(s) URL`);
+}
+
+export function createAdminApi({
+  store, env, now, log, secrets, automations, agents, connections, engine, llm, generator, auth,
+  publicBase, statusUrl, readSubmission, createSubmission, deliver,
+}) {
+  const hashDefinition = (definition) => sha256(JSON.stringify(definition));
+
+  async function availability() {
+    const [agentList, connectionList] = await Promise.all([agents.list(), connections.list()]);
+    return { agents: agentList, connections: connectionList };
+  }
+
+  async function requirementsFor(record, available) {
+    if (record.source === 'config') {
+      const inline = Object.entries(record.agents || {}).map(([id, a]) => ({ id, name: a.name }));
+      return checkRequirements({ steps: [] }, available).concat(inline.map((a) => ({
+        kind: 'agent', id: a.id, name: a.name, ok: true, message: 'Declared in the config file',
+      })));
+    }
+    const { agents: agentList, connections: connectionList } = available || await availability();
+    return checkRequirements(record.definition, {
+      agents: agentList, connections: connectionList, formFields: record.form?.fields?.map((f) => f.name),
+    });
+  }
+
+  async function runStats() {
+    const submissions = await store.list('submission:');
+    const stats = {};
+    submissions.filter((s) => s.type === 'created').forEach((s) => {
+      const entry = stats[s.automationId] || {
+        total: 0, tests: 0, done: 0, rejected: 0, waiting: 0, failed: 0, running: 0, lastRunAt: null,
+      };
+      if (s.test) {
+        entry.tests += 1;
+      } else {
+        entry.total += 1;
+        const bucket = Object.keys(RUN_STATUSES).find((k) => RUN_STATUSES[k].includes(s.status)) || 'running';
+        entry[bucket] += 1;
+        if (!entry.lastRunAt || s.createdAt > entry.lastRunAt) entry.lastRunAt = s.createdAt;
+      }
+      stats[s.automationId] = entry;
+    });
+    return stats;
+  }
+
+  function summarize(record, stats = {}) {
+    const isConfig = record.source === 'config';
+    let { status } = record;
+    if (isConfig) status = record.enabled === false ? 'paused' : 'active';
+    return {
+      id: record.id,
+      name: record.name || record.id,
+      source: record.source || 'app',
+      status,
+      enabled: record.enabled !== false && status === 'active',
+      formPath: record.form?.path || `${record.forms?.[0]}.json`,
+      formTitle: record.form?.title || null,
+      generatedBy: record.generatedBy || null,
+      edited: Boolean(record.edited),
+      engine: isConfig ? { type: 'local', workflowId: 'static-claims', note: 'Configured in config/automations.json' } : record.engine || null,
+      createdBy: record.createdBy || null,
+      createdAt: record.createdAt || null,
+      updatedAt: record.updatedAt || null,
+      activatedAt: record.activatedAt || null,
+      activatedBy: record.activatedBy || null,
+      stats: stats[record.id] || {
+        total: 0, tests: 0, done: 0, rejected: 0, waiting: 0, failed: 0, running: 0, lastRunAt: null,
+      },
+    };
+  }
+
+  async function detail(record) {
+    const [stats, requirements] = await Promise.all([runStats(), requirementsFor(record)]);
+    return {
+      ...summarize(record, stats),
+      prompt: record.prompt || null,
+      form: record.form || null,
+      definition: record.definition || null,
+      generation: record.generation || null,
+      requirements,
+      ready: requirements.every((r) => r.ok),
+      version: record.version || null,
+    };
+  }
+
+  async function loadApp(id) {
+    const record = await automations.getRecord(id);
+    if (!record) throw new HttpError(404, 'automation_not_found', 'Automation not found');
+    if (record.source === 'config') throw new HttpError(409, 'read_only', 'This automation is configured in config/automations.json and is read-only here');
+    return record;
+  }
+
+  async function assertReady(record) {
+    const requirements = await requirementsFor(record);
+    const missing = requirements.filter((r) => !r.ok);
+    if (missing.length) {
+      throw new HttpError(409, 'requirements_not_met', `Not ready: ${missing.map((r) => `${r.name} (${r.message})`).join('; ')}`, { requirements });
+    }
+  }
+
+  async function ensureSecret(record, field, kind, name, value, user) {
+    const current = record[field]?.startsWith(automations.SECRET_PREFIX) ? record[field].slice(automations.SECRET_PREFIX.length) : null;
+    if (current && await secrets.get(current)) return record[field];
+    const secret = await secrets.create({
+      name, kind, owner: { type: 'automation', id: record.id }, value, user: user.name,
+    });
+    return `${automations.SECRET_PREFIX}${secret.id}`;
+  }
+
+  /** Creates or updates the engine workflow and returns the resolved automation. */
+  async function ensureDeployed(record, user, request) {
+    const secretRef = await ensureSecret(record, 'secretRef', 'webhook-secret', `${record.name}: webhook signing secret`, generateSecret(), user);
+    const engineKeyRef = await ensureSecret(record, 'engineKeyRef', 'engine-key', `${record.name}: engine API key`, randomToken(), user);
+    const reveal = (ref) => secrets.reveal(ref.slice(automations.SECRET_PREFIX.length));
+    const spec = {
+      automationId: record.id,
+      name: record.name,
+      definition: record.definition,
+      webhookSecret: await reveal(secretRef),
+      engineKey: await reveal(engineKeyRef),
+      gatewayUrl: (env.GATEWAY_PUBLIC_URL || new URL(request.url).origin).replace(/\/$/, ''),
+    };
+    const deployed = record.engine?.workflowId
+      ? await engine.updateWorkflow(record.engine.workflowId, spec)
+      : await engine.createWorkflow(spec);
+    const { SECRET_PREFIX } = automations;
+    const targetId = record.target?.url?.startsWith(SECRET_PREFIX) ? record.target.url.slice(SECRET_PREFIX.length) : null;
+    const target = targetId && await secrets.get(targetId)
+      ? await secrets.rotate(targetId, deployed.webhookUrl, user.name)
+      : await secrets.create({
+        name: `${record.name}: engine webhook URL`, kind: 'target-url', owner: { type: 'automation', id: record.id }, value: deployed.webhookUrl, user: user.name,
+      });
+    await automations.update(record.id, (r) => ({
+      ...r,
+      secretRef,
+      engineKeyRef,
+      target: { url: `${automations.SECRET_PREFIX}${target.id}`, contentType: 'application/json' },
+      engine: {
+        type: engine.info.type, workflowId: deployed.workflowId, version: deployed.version, deployedAt: iso(now()),
+      },
+    }));
+    log(`deployed ${record.id} to the ${engine.info.type} engine`, { workflowId: deployed.workflowId, version: deployed.version });
+    return automations.resolve(record.id);
+  }
+
+  async function generate(request) {
+    const body = await readJson(request);
+    const form = readForm(body.form);
+    const available = await availability();
+    const result = await generator.generate({
+      prompt: body.prompt,
+      form,
+      agents: available.agents.map((a) => ({
+        id: a.id, name: a.name, description: a.description, tool: a.tool, task: a.tool || 'invoke',
+      })),
+      connections: available.connections,
+      reviewFormUrl: readUrl(body.reviewFormUrl, 'reviewFormUrl'),
+      generator: body.generator,
+    });
+    const generationId = randomId('gen', 12);
+    await store.put(`generation:${generationId}`, {
+      id: generationId,
+      prompt: body.prompt,
+      generatedBy: result.generatedBy,
+      sentences: result.sentences,
+      notes: result.notes,
+      definitionHash: await hashDefinition(result.definition),
+      createdAt: iso(now()),
+    });
+    return json(200, {
+      generationId,
+      ...result,
+      requirements: checkRequirements(result.definition, { ...available, formFields: form.fields.map((f) => f.name) }),
+    });
+  }
+
+  async function readDefinition(definition) {
+    const errors = validateDefinition(definition);
+    if (errors.length) throw new HttpError(400, 'invalid_definition', `The workflow is invalid: ${errors.slice(0, 3).join('; ')}`, { errors });
+    return resolveAgentPlaceholders(definition, await agents.list());
+  }
+
+  async function createAutomation(request, user) {
+    const body = await readJson(request);
+    const name = requireString(body, 'name', { max: 200 });
+    const form = readForm(body.form);
+    const definition = await readDefinition(body.definition);
+    const generation = body.generationId ? await store.get(`generation:${body.generationId}`) : null;
+    if (body.generationId && !generation) throw new HttpError(400, 'invalid_body', 'Unknown generationId');
+    const at = iso(now());
+    const record = {
+      id: randomId('auto', 10),
+      source: 'app',
+      name,
+      prompt: generation?.prompt || (typeof body.prompt === 'string' ? body.prompt.slice(0, 4000) : null),
+      form,
+      forms: [normalizeFormPath(form.path)],
+      status: 'draft',
+      enabled: false,
+      definition,
+      // set by the gateway, never by the client, so the label can't misrepresent the generator
+      generatedBy: generation?.generatedBy || { type: 'manual', label: 'Written by hand' },
+      generation: generation ? { id: generation.id, sentences: generation.sentences, notes: generation.notes } : null,
+      edited: generation ? (await hashDefinition(body.definition)) !== generation.definitionHash : false,
+      version: 1,
+      createdBy: user.name,
+      createdAt: at,
+      updatedAt: at,
+    };
+    await automations.save(record);
+    log(`automation ${record.id} created by ${user.name}`, { generatedBy: record.generatedBy.type });
+    return json(201, await detail(record));
+  }
+
+  async function patchAutomation(request, id, user) {
+    const record = await loadApp(id);
+    const body = await readJson(request);
+    const changes = {};
+    if (body.name !== undefined) changes.name = requireString(body, 'name', { max: 200 });
+    if (body.definition !== undefined) {
+      changes.definition = await readDefinition(body.definition);
+      changes.edited = record.edited || JSON.stringify(body.definition) !== JSON.stringify(record.definition);
+      changes.version = (record.version || 1) + 1;
+    }
+    const candidate = {
+      ...record, ...changes, updatedAt: iso(now()), updatedBy: user.name,
+    };
+    if (changes.definition && record.status === 'active') {
+      // a live automation only changes once the new workflow is ready and deployed
+      await assertReady(candidate);
+      await automations.save(candidate);
+      try {
+        await ensureDeployed(candidate, user, request);
+      } catch (e) {
+        await automations.save(record);
+        throw e;
+      }
+    } else {
+      await automations.save(candidate);
+    }
+    return json(200, await detail(await automations.getRecord(id)));
+  }
+
+  async function testAutomation(request, id, user) {
+    const record = await loadApp(id);
+    await assertReady(record);
+    const automation = await ensureDeployed(record, user, request);
+    const { data, submitMetadata, files } = await readSubmission(request);
+    const { record: submission, event, base } = await createSubmission({
+      request, automation, formPath: record.form.path, type: 'created', data, submitMetadata, files, test: true,
+    });
+    const outcome = await deliver(submission.id, event, automation, { test: true });
+    log(`test run of ${id} by ${user.name}`, { submissionId: submission.id, runId: outcome.executionRef });
+    return json(outcome.ok ? 201 : 502, {
+      submissionId: submission.id,
+      runId: outcome.executionRef || null,
+      statusUrl: await statusUrl(base, submission.id),
+      ok: outcome.ok,
+      error: outcome.ok ? null : outcome.error,
+    });
+  }
+
+  async function setActive(request, id, user, active) {
+    const record = await loadApp(id);
+    if (active) {
+      await assertReady(record);
+      const deployed = await ensureDeployed(record, user, request);
+      await engine.activate(deployed.engine.workflowId);
+    } else if (record.engine?.workflowId) {
+      await engine.deactivate(record.engine.workflowId);
+    }
+    const at = iso(now());
+    const updated = await automations.update(id, (r) => ({
+      ...r,
+      status: active ? 'active' : 'paused',
+      enabled: active,
+      updatedAt: at,
+      ...(active ? { activatedAt: at, activatedBy: user.name } : { pausedAt: at, pausedBy: user.name }),
+    }));
+    log(`automation ${id} ${active ? 'activated' : 'paused'} by ${user.name}`);
+    return json(200, await detail(updated));
+  }
+
+  function summarizeRun(s, names) {
+    return {
+      id: s.id,
+      automationId: s.automationId,
+      automationName: names[s.automationId] || s.automationId,
+      type: s.type,
+      test: Boolean(s.test),
+      status: s.status,
+      publicMessage: s.publicMessage,
+      formPath: s.formPath,
+      resumeOf: s.resumeOf,
+      executionRef: s.executionRef,
+      createdAt: s.createdAt,
+      updatedAt: s.updatedAt,
+    };
+  }
+
+  async function listRuns(url) {
+    const automationId = url.searchParams.get('automationId');
+    const limit = Math.min(Number(url.searchParams.get('limit') || 50), 200);
+    const names = Object.fromEntries((await automations.list()).map((a) => [a.id, a.name || a.id]));
+    const runs = (await store.list('submission:'))
+      .filter((s) => !automationId || s.automationId === automationId)
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))
+      .slice(0, limit)
+      .map((s) => summarizeRun(s, names));
+    return json(200, { runs });
+  }
+
+  async function getRun(id) {
+    const submission = await store.get(`submission:${id}`);
+    if (!submission) throw new HttpError(404, 'not_found', 'Submission not found');
+    const all = await store.list('submission:');
+    const related = all.filter((s) => s.resumeOf === id || s.id === submission.resumeOf);
+    const names = Object.fromEntries((await automations.list()).map((a) => [a.id, a.name || a.id]));
+    let engineRun = null;
+    let engineError = null;
+    if (submission.executionRef) {
+      try {
+        engineRun = await engine.getRun(submission.executionRef);
+      } catch (e) {
+        engineError = e.message;
+      }
+    }
+    const { attachments, ...rest } = submission;
+    const automation = await automations.getRecord(submission.automationId);
+    const agentNames = Object.fromEntries([
+      ...(await agents.list()).map((a) => [a.id, a.name]),
+      ...Object.entries(automation?.agents || {}).map(([agentId, a]) => [agentId, a.name]),
+    ]);
+    return json(200, {
+      ...summarizeRun(submission, names),
+      data: rest.data,
+      outputs: rest.outputs,
+      history: rest.history,
+      delivery: rest.delivery,
+      audit: (rest.audit || []).map((entry) => (entry.agentId ? { ...entry, agentName: agentNames[entry.agentId] || null } : entry)),
+      attachments: attachments.map(({
+        id: attachmentId, field, name, contentType, size,
+      }) => ({
+        id: attachmentId, field, name, contentType, size,
+      })),
+      related: related.map((s) => summarizeRun(s, names)),
+      engineRun,
+      engineError,
+    });
+  }
+
+  async function route(request, url, parts) {
+    const user = await auth.authenticate(request);
+    const { method } = request;
+    const [resource, id, action] = parts;
+    const is = (verb, length) => method === verb && parts.length === length;
+
+    if (resource === 'session' && is('GET', 1)) {
+      return json(200, {
+        user: { name: user.name, method: user.method },
+        gateway: publicBase(request),
+        engines: describeEngines(env),
+        engine: engine.info,
+        llm: llm ? { ...llmStatus(env), label: `AI: ${llm.model} via ${llm.host}` } : llmStatus(env),
+        generator: generator.describe(),
+        connectionTypes: describeTypes(),
+        // local demo only: agents that can be registered in one click (the key is still pasted)
+        suggestions: {
+          agents: env.ACME_FRAUD_MCP_URL ? [{
+            name: 'Acme Fraud Check',
+            description: "Acme's own fraud-risk agent. Local mock MCP server: deterministic, no AI.",
+            protocol: 'mcp',
+            url: env.ACME_FRAUD_MCP_URL,
+            auth: { type: 'bearer' },
+            credentialHint: 'ACME_FRAUD_API_KEY in hackathon/.env',
+          }] : [],
+        },
+      });
+    }
+
+    if (resource === 'connections') {
+      if (is('GET', 1)) return json(200, { connections: await connections.list() });
+      if (is('POST', 1)) {
+        const body = await readJson(request);
+        return json(201, await connections.create(body, user));
+      }
+      if (action === 'credential' && parts.length === 3) {
+        if (method === 'PUT') {
+          const { value } = await readJson(request);
+          log(`credential stored for connection ${id} by ${user.name}`);
+          return json(200, await connections.setCredential(id, value, user));
+        }
+        if (method === 'DELETE') return json(200, await connections.removeCredential(id));
+      }
+    }
+
+    if (resource === 'secrets' && is('GET', 1)) return json(200, { secrets: await secrets.list() });
+
+    if (resource === 'agents') {
+      if (is('GET', 1)) return json(200, { agents: await agents.list() });
+      if (is('POST', 1)) return json(201, await agents.register(await readJson(request), user));
+      if (is('GET', 2)) return json(200, await agents.get(id));
+      if (is('PATCH', 2)) return json(200, await agents.update(id, await readJson(request), user));
+      if (is('DELETE', 2)) return json(200, await agents.remove(id));
+      if (is('POST', 3) && action === 'discover') return json(200, await agents.discover(id));
+      if (is('POST', 3) && action === 'test') {
+        const { request: taskRequest } = await readJson(request);
+        return json(200, await agents.test(id, taskRequest));
+      }
+    }
+
+    if (resource === 'automations') {
+      if (is('GET', 1)) {
+        const [records, stats] = await Promise.all([automations.list(), runStats()]);
+        return json(200, { automations: records.map((r) => summarize(r, stats)) });
+      }
+      if (is('POST', 2) && id === 'generate') return generate(request);
+      if (is('POST', 1)) return createAutomation(request, user);
+      if (is('GET', 2)) {
+        const record = await automations.getRecord(id);
+        if (!record) throw new HttpError(404, 'automation_not_found', 'Automation not found');
+        return json(200, await detail(record));
+      }
+      if (is('PATCH', 2)) return patchAutomation(request, id, user);
+      if (is('POST', 3) && action === 'test') return testAutomation(request, id, user);
+      if (is('POST', 3) && action === 'activate') return setActive(request, id, user, true);
+      if (is('POST', 3) && action === 'deactivate') return setActive(request, id, user, false);
+    }
+
+    if (resource === 'runs') {
+      if (is('GET', 1)) return listRuns(url);
+      if (is('GET', 2)) return getRun(id);
+    }
+
+    throw new HttpError(404, 'not_found', 'Not found');
+  }
+
+  return { route };
+}

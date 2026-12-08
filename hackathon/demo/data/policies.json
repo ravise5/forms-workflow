@@ -1,0 +1,10 @@
+{
+  "description": "Mock policy table for the local engine's lookup step. Not real data.",
+  "key": "policyNumber",
+  "rows": [
+    { "policyNumber": "P-88231", "holder": "Maya Lopez", "status": "active", "deductible": 500, "vehicle": "2022 Honda Civic" },
+    { "policyNumber": "P-10442", "holder": "Sam Lee", "status": "active", "deductible": 250, "vehicle": "2019 Toyota RAV4" },
+    { "policyNumber": "P-66666", "holder": "Alex Kim", "status": "active", "deductible": 1000, "vehicle": "2021 Tesla Model 3" },
+    { "policyNumber": "P-30017", "holder": "Jordan Diaz", "status": "lapsed", "deductible": 500, "vehicle": "2015 Ford Focus" }
+  ]
+}

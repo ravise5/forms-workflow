@@ -1,0 +1,48 @@
+/*
+ * Text-to-workflow generation. Uses the LLM provider when one is configured, otherwise the
+ * rule-based template. The result always says which generator produced it (`generatedBy`), and
+ * a fallback from the LLM to the template says why.
+ */
+import { HttpError } from '../http.js';
+import { generateFromTemplate, TEMPLATE } from './claim-triage.js';
+import { generateWithLlm } from './llm.js';
+
+export const GENERATORS = ['auto', 'template', 'llm'];
+
+export function createGenerator({ llm }) {
+  return {
+    describe() {
+      return {
+        llm: llm ? { configured: true, label: `AI: ${llm.model} via ${llm.host}`, model: llm.model } : { configured: false, label: 'No LLM provider configured' },
+        template: { ...TEMPLATE },
+        default: llm ? 'llm' : 'template',
+      };
+    },
+
+    /**
+     * @param {Object} request - {prompt, form, agents, connections, reviewFormUrl, generator}
+     */
+    async generate(request) {
+      const generator = request.generator || 'auto';
+      if (!GENERATORS.includes(generator)) throw new HttpError(400, 'invalid_body', `generator must be one of ${GENERATORS.join(', ')}`);
+      if (typeof request.prompt !== 'string' || !request.prompt.trim() || request.prompt.length > 4000) {
+        throw new HttpError(400, 'invalid_body', 'Describe the workflow (at most 4000 characters)');
+      }
+      if (generator === 'llm' && !llm) {
+        throw new HttpError(400, 'llm_not_configured', 'No LLM provider is configured on the gateway (set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL)');
+      }
+      if (generator === 'llm' || (generator === 'auto' && llm)) {
+        try {
+          return await generateWithLlm(llm, request);
+        } catch (e) {
+          if (generator === 'llm') throw new HttpError(502, 'llm_failed', `The LLM couldn't generate a valid workflow: ${e.message}`);
+          const result = generateFromTemplate(request);
+          result.generatedBy.fallbackReason = e.message;
+          result.notes.unshift(`The LLM couldn't generate a valid workflow (${e.message}), so the rule-based template was used.`);
+          return result;
+        }
+      }
+      return generateFromTemplate(request);
+    },
+  };
+}

@@ -27,7 +27,7 @@
       "id": "intro",
       "fieldType": "plain-text",
       "name": "intro",
-      "value": "The workflow prefilled this form with the claim and the AI findings. Check them, adjust the amount if needed and record your decision."
+      "value": "The workflow prefilled this form with the claim and the automated findings. \"Assessment made by\" says whether an AI model or a rule-based estimator produced the estimate. Check them, adjust the amount if needed and record your decision."
     },
     {
       "id": "claimReference",
@@ -35,7 +35,9 @@
       "name": "claimReference",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Claim" }
+      "label": {
+        "value": "Claim"
+      }
     },
     {
       "id": "claimantName",
@@ -43,7 +45,9 @@
       "name": "claimantName",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Customer" }
+      "label": {
+        "value": "Customer"
+      }
     },
     {
       "id": "email",
@@ -51,7 +55,9 @@
       "name": "email",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Customer email" }
+      "label": {
+        "value": "Customer email"
+      }
     },
     {
       "id": "policyNumber",
@@ -59,7 +65,9 @@
       "name": "policyNumber",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Policy number" }
+      "label": {
+        "value": "Policy number"
+      }
     },
     {
       "id": "policySummary",
@@ -67,7 +75,9 @@
       "name": "policySummary",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Policy" }
+      "label": {
+        "value": "Policy"
+      }
     },
     {
       "id": "incidentDate",
@@ -75,7 +85,9 @@
       "name": "incidentDate",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Date of the incident" }
+      "label": {
+        "value": "Date of the incident"
+      }
     },
     {
       "id": "description",
@@ -83,23 +95,39 @@
       "name": "description",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Customer's description" }
+      "label": {
+        "value": "Customer's description"
+      }
     },
     {
-      "id": "aiSummary",
+      "id": "assessmentSummary",
       "fieldType": "multiline-input",
-      "name": "aiSummary",
+      "name": "assessmentSummary",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Damage assessment (AI)" }
+      "label": {
+        "value": "Damage assessment"
+      }
     },
     {
-      "id": "aiEstimate",
+      "id": "assessmentEstimate",
       "fieldType": "number-input",
-      "name": "aiEstimate",
+      "name": "assessmentEstimate",
       "type": "number",
       "readOnly": true,
-      "label": { "value": "AI repair estimate (USD)" }
+      "label": {
+        "value": "Estimated repair cost (USD)"
+      }
+    },
+    {
+      "id": "assessmentSource",
+      "fieldType": "text-input",
+      "name": "assessmentSource",
+      "type": "string",
+      "readOnly": true,
+      "label": {
+        "value": "Assessment made by"
+      }
     },
     {
       "id": "fraudSummary",
@@ -107,7 +135,9 @@
       "name": "fraudSummary",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Acme Fraud Check" }
+      "label": {
+        "value": "Acme Fraud Check (customer agent)"
+      }
     },
     {
       "id": "reviewReasons",
@@ -115,7 +145,9 @@
       "name": "reviewReasons",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Why this claim needs a review" }
+      "label": {
+        "value": "Why this claim needs a review"
+      }
     },
     {
       "id": "photoLinks",
@@ -123,7 +155,9 @@
       "name": "photoLinks",
       "type": "string",
       "readOnly": true,
-      "label": { "value": "Photo links" }
+      "label": {
+        "value": "Photo links"
+      }
     },
     {
       "id": "decision",
@@ -131,31 +165,49 @@
       "name": "decision",
       "type": "string",
       "required": true,
-      "enum": ["approve", "reject", "request_more_info"],
-      "enumNames": ["Approve", "Reject", "Ask the customer for more information"],
-      "label": { "value": "Decision" }
+      "enum": [
+        "approve",
+        "reject",
+        "request_more_info"
+      ],
+      "enumNames": [
+        "Approve",
+        "Reject",
+        "Ask the customer for more information"
+      ],
+      "label": {
+        "value": "Decision"
+      }
     },
     {
       "id": "approvedAmount",
       "fieldType": "number-input",
       "name": "approvedAmount",
       "type": "number",
-      "label": { "value": "Approved repair amount (USD)" }
+      "label": {
+        "value": "Approved repair amount (USD)"
+      }
     },
     {
       "id": "adjusterNotes",
       "fieldType": "multiline-input",
       "name": "adjusterNotes",
       "type": "string",
-      "label": { "value": "Notes" }
+      "label": {
+        "value": "Notes"
+      }
     },
     {
       "id": "submit",
       "fieldType": "button",
       "name": "submit",
       "buttonType": "submit",
-      "label": { "value": "Submit decision" },
-      "events": { "click": "submitForm()" }
+      "label": {
+        "value": "Submit decision"
+      },
+      "events": {
+        "click": "submitForm()"
+      }
     }
   ]
 }

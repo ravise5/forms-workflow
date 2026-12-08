@@ -1,20 +1,28 @@
-// Starts the local services: demo pages, gateway, Acme Fraud Check agent and engine simulator.
+// Starts the local services and seeds the demo connections.
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { HACKATHON_DIR, loadEnv } from '../lib/node.js';
 import ensureEnv from './init-env.js';
+import { seedDemo } from './seed.js';
 
 export const SERVICES = [
-  { name: 'web', script: 'scripts/static-server.js', portVar: 'DEMO_WEB_PORT' },
-  { name: 'gateway', script: 'gateway/server.js', portVar: 'GATEWAY_PORT' },
-  { name: 'fraud', script: 'agents/acme-fraud-check/server.js', portVar: 'ACME_FRAUD_PORT' },
-  { name: 'engine', script: 'simulator/engine.js', portVar: 'SIM_PORT' },
+  {
+    name: 'web', script: 'scripts/static-server.js', portVar: 'DEMO_WEB_PORT', health: '/hackathon/demo/',
+  },
+  {
+    name: 'gateway', script: 'gateway/server.js', portVar: 'GATEWAY_PORT', health: '/health',
+  },
+  {
+    name: 'engine', script: 'engine/server.js', portVar: 'ENGINE_PORT', health: '/health',
+  },
+  {
+    name: 'fraud', script: 'agents/acme-fraud-check/server.js', portVar: 'ACME_FRAUD_PORT', health: '/health',
+  },
+  {
+    name: 'mocks', script: 'mocks/server.js', portVar: 'MOCKS_PORT', health: '/health',
+  },
 ];
-
-const HEALTH_PATHS = {
-  web: '/hackathon/demo/', gateway: '/health', fraud: '/health', engine: '/health',
-};
 
 export function startServices({ env = process.env, quiet = false } = {}) {
   return SERVICES.map(({ name, script }) => {
@@ -41,8 +49,8 @@ export function stopServices(children) {
 
 export async function waitForServices(env = process.env, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
-  await Promise.all(SERVICES.map(async ({ name, portVar }) => {
-    const url = `http://localhost:${env[portVar]}${HEALTH_PATHS[name]}`;
+  await Promise.all(SERVICES.map(async ({ name, portVar, health }) => {
+    const url = `http://localhost:${env[portVar]}${health}`;
     for (;;) {
       try {
         // eslint-disable-next-line no-await-in-loop
@@ -55,10 +63,13 @@ export async function waitForServices(env = process.env, timeoutMs = 15000) {
       await new Promise((resolve) => { setTimeout(resolve, 200); });
     }
   }));
+  await seedDemo(env, (message) => process.stdout.write(`[seed] ${message}\n`));
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (ensureEnv()) process.stdout.write('Created hackathon/.env with new secrets.\n');
+  const { created, added } = ensureEnv();
+  if (created) process.stdout.write('Created hackathon/.env with new secrets.\n');
+  if (added.length) process.stdout.write(`Added ${added.join(', ')} to hackathon/.env.\n`);
   loadEnv();
   const children = startServices();
   const stop = () => {
@@ -69,12 +80,14 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   process.on('SIGTERM', stop);
   waitForServices().then(() => {
     const { env } = process;
+    const web = `http://localhost:${env.DEMO_WEB_PORT}`;
     process.stdout.write(`
   Demo ready
-    Maya (claim form):        http://localhost:${env.DEMO_WEB_PORT}/hackathon/demo/claim.html
-    Ana's inbox (simulator):  http://localhost:${env.SIM_PORT}/
-    Workflow gateway:         ${env.GATEWAY_PUBLIC_URL}/adobe/forms/af/
-    Acme Fraud Check (MCP):   ${env.ACME_FRAUD_MCP_URL}
+    Raj (Form Automations app):  ${web}/tools/form-automations.html#token=${env.ADMIN_DEV_TOKEN}
+    Maya (claim form):           ${web}/hackathon/demo/claim.html
+    Ana (Slack, email, Salesforce mocks): ${env.MOCKS_URL}/
+    Engine executions:           ${env.ENGINE_PUBLIC_URL}/
+    Acme Fraud Check API key (paste when registering the agent): see ACME_FRAUD_API_KEY in hackathon/.env
   Press Ctrl+C to stop.
 
 `);

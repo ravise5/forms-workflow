@@ -10,7 +10,7 @@
       "workflow": {
         "automationId": "auto_claims_fnol",
         "statusLabels": {
-          "processing": "AI reviewing",
+          "processing": "Automated review",
           "completed": "Approved"
         }
       }
@@ -36,7 +36,9 @@
       "name": "fullName",
       "type": "string",
       "required": true,
-      "label": { "value": "Full name" }
+      "label": {
+        "value": "Full name"
+      }
     },
     {
       "id": "email",
@@ -45,7 +47,9 @@
       "type": "string",
       "format": "email",
       "required": true,
-      "label": { "value": "Email" }
+      "label": {
+        "value": "Email"
+      }
     },
     {
       "id": "policyNumber",
@@ -54,7 +58,9 @@
       "type": "string",
       "required": true,
       "placeholder": "P-88231",
-      "label": { "value": "Policy number" }
+      "label": {
+        "value": "Policy number"
+      }
     },
     {
       "id": "incidentDate",
@@ -63,7 +69,9 @@
       "type": "string",
       "format": "date",
       "required": true,
-      "label": { "value": "Date of the incident" }
+      "label": {
+        "value": "Date of the incident"
+      }
     },
     {
       "id": "description",
@@ -72,24 +80,34 @@
       "type": "string",
       "required": true,
       "placeholder": "Rear-ended at a traffic light. The rear bumper is dented and the tail light is cracked.",
-      "label": { "value": "What happened?" }
+      "label": {
+        "value": "What happened?"
+      }
     },
     {
       "id": "photos",
       "fieldType": "file-input",
       "name": "photos",
       "type": "file[]",
-      "accept": ["image/*"],
+      "accept": [
+        "image/*"
+      ],
       "maxFileSize": "10MB",
-      "label": { "value": "Photos of the damage" }
+      "label": {
+        "value": "Photos of the damage"
+      }
     },
     {
       "id": "submit",
       "fieldType": "button",
       "name": "submit",
       "buttonType": "submit",
-      "label": { "value": "Submit claim" },
-      "events": { "click": "submitForm()" }
+      "label": {
+        "value": "Submit claim"
+      },
+      "events": {
+        "click": "submitForm()"
+      }
     }
   ]
 }

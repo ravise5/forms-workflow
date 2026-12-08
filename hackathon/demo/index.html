@@ -11,10 +11,16 @@
 <body>
   <h1>From Submit to Done: local demo</h1>
   <ol>
-    <li><a href="/hackathon/demo/claim.html">Maya: report a car claim</a>. Use policy <code>P-88231</code> and describe a dented rear bumper and a cracked tail light to get an adjuster review, or policy <code>P-10442</code> with a windshield chip to get auto-approved.</li>
-    <li><a href="http://localhost:8790/" target="_blank">Ana's inbox (engine simulator)</a>: Slack/email messages sent by the workflow, with the review link, and execution traces.</li>
-    <li>Ana opens the review link, records her decision and Maya's status tracker updates.</li>
+    <li><strong>Act 1, Raj:</strong> open the Form Automations app with the sign-in link that <code>npm start</code> printed
+      (<a href="/tools/form-automations.html">/tools/form-automations.html</a>). Check the connections, register Acme Fraud Check,
+      describe the workflow, test it and activate it.</li>
+    <li><strong>Act 2, Maya:</strong> <a href="/hackathon/demo/claim.html">report a car claim</a>. Use policy <code>P-88231</code> and
+      describe a dented rear bumper and a cracked tail light to get an adjuster review, or policy <code>P-10442</code> with a
+      windshield chip to get auto-approved.</li>
+    <li><strong>Act 3, Ana:</strong> open the <a href="http://localhost:8792/" target="_blank">mock Slack, email and Salesforce</a>,
+      follow the review link, record the decision, and watch Maya's tracker update.</li>
   </ol>
-  <p>Sample photos: <a href="/hackathon/demo/photos/bumper-1.svg">bumper-1.svg</a>, <a href="/hackathon/demo/photos/bumper-2.svg">bumper-2.svg</a>.</p>
+  <p>Workflow runs: <a href="http://localhost:8790/" target="_blank">local engine executions</a>.
+    Sample photos: <a href="/hackathon/demo/photos/bumper-1.svg">bumper-1.svg</a>, <a href="/hackathon/demo/photos/bumper-2.svg">bumper-2.svg</a>.</p>
 </body>
 </html>

@@ -2,7 +2,7 @@
   "name": "aem-forms-agentic-workflows-hackathon",
   "private": true,
   "version": "0.1.0",
-  "description": "Workflow gateway, mock customer agent and engine simulator for the 'From Submit to Done' hackathon demo",
+  "description": "Workflow gateway, Form Automations config API, local workflow engine, mock agent and mock apps for the 'From Submit to Done' hackathon demo",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -11,13 +11,15 @@
     "init": "node scripts/init-env.js",
     "start": "node scripts/dev.js",
     "gateway": "node gateway/server.js",
+    "engine": "node engine/server.js",
     "fraud-agent": "node agents/acme-fraud-check/server.js",
-    "engine": "node simulator/engine.js",
+    "mocks": "node mocks/server.js",
     "web": "node scripts/static-server.js",
+    "seed": "node scripts/seed.js",
     "test": "node --test \"test/*.test.js\"",
     "smoke": "node scripts/smoke.js",
     "smoke:browser": "node scripts/browser-smoke.js",
-    "reset": "node -e \"require('node:fs').rmSync('.data', { recursive: true, force: true })\"",
-    "lint": "cd .. && npx eslint --no-ignore --env node hackathon --ext .js,.json"
+    "lint": "cd .. && npx eslint --no-ignore hackathon --ext .js,.json",
+    "reset": "node -e \"require('node:fs').rmSync('.data', { recursive: true, force: true })\""
   }
 }

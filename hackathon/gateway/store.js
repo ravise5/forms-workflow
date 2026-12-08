@@ -4,7 +4,7 @@
  * (e.g. a KV namespace or Durable Object for records and an object bucket for blobs).
  *
  * `update(key, fn)` must apply `fn` atomically; the in-memory version does so because it
- * never awaits between reading and writing.
+ * never awaits between reading and writing. `list(prefix)` maps to a prefix listing (KV list).
  */
 export default class MemoryStore {
   constructor({ records = {}, onChange } = {}) {
@@ -32,6 +32,19 @@ export default class MemoryStore {
     this.records.set(key, structuredClone(next));
     this.onChange?.(this);
     return next;
+  }
+
+  async delete(key) {
+    const existed = this.records.delete(key);
+    if (existed) this.onChange?.(this);
+    return existed;
+  }
+
+  /** Values whose key starts with `prefix`. */
+  async list(prefix) {
+    return [...this.records.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, value]) => structuredClone(value));
   }
 
   async putBlob(key, bytes, meta) {

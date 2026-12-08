@@ -1,0 +1,724 @@
+/* Form Automations app (Experience Workspace fullscreen app) */
+:root {
+    --fa-blue: #1473e6;
+    --fa-blue-dark: #0d66d0;
+    --fa-text: #2c2c2c;
+    --fa-muted: #6e6e6e;
+    --fa-border: #e1e1e1;
+    --fa-surface: #fff;
+    --fa-background: #f5f5f5;
+    --fa-positive: #12805c;
+    --fa-positive-bg: #e6f4ee;
+    --fa-negative: #c9252d;
+    --fa-negative-bg: #fdecec;
+    --fa-notice: #9a5b00;
+    --fa-notice-bg: #fff3e0;
+    --fa-info: #0d66d0;
+    --fa-info-bg: #e8f1fd;
+    --fa-ai: #6c3fc9;
+    --fa-ai-bg: #f1ebfd;
+    --fa-rules: #545454;
+    --fa-rules-bg: #ececec;
+    --fa-radius: 6px;
+}
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    background: var(--fa-background);
+    color: var(--fa-text);
+    font: 14px/1.5 adobe-clean, "Source Sans Pro", system-ui, -apple-system, sans-serif;
+}
+
+a {
+    color: var(--fa-blue);
+}
+
+code,
+.fa-code,
+.fa-json {
+    font-family: "Source Code Pro", ui-monospace, monospace;
+    font-size: 12px;
+}
+
+.fa-loading,
+.fa-signin {
+    max-width: 480px;
+    margin: 10vh auto;
+    padding: 24px;
+    background: var(--fa-surface);
+    border-radius: var(--fa-radius);
+}
+
+.fa-shell {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 0 24px 48px;
+}
+
+.fa-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 16px;
+    padding: 20px 0 12px;
+}
+
+.fa-header h1 {
+    margin: 0;
+    font-size: 22px;
+}
+
+.fa-header p {
+    margin: 0;
+}
+
+.fa-user {
+    font-weight: 600;
+}
+
+.fa-tabs {
+    display: flex;
+    gap: 4px;
+    border-bottom: 2px solid var(--fa-border);
+    margin-bottom: 20px;
+}
+
+.fa-tabs a {
+    padding: 8px 16px;
+    color: var(--fa-text);
+    text-decoration: none;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -2px;
+    font-weight: 600;
+}
+
+.fa-tabs a.active {
+    border-bottom-color: var(--fa-blue);
+    color: var(--fa-blue);
+}
+
+.fa-main section {
+    margin-bottom: 32px;
+}
+
+.fa-main h2 {
+    font-size: 20px;
+    margin: 0 0 4px;
+}
+
+.fa-main h3 {
+    font-size: 15px;
+    margin: 20px 0 8px;
+}
+
+.fa-main h4 {
+    font-size: 13px;
+    margin: 12px 0 6px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--fa-muted);
+}
+
+.fa-section-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+}
+
+.fa-lead {
+    color: var(--fa-muted);
+    margin: 0 0 16px;
+    max-width: 820px;
+}
+
+.fa-muted {
+    color: var(--fa-muted);
+}
+
+.fa-error {
+    color: var(--fa-negative);
+}
+
+.fa-notice {
+    color: var(--fa-notice);
+}
+
+.fa-empty {
+    color: var(--fa-muted);
+    font-style: italic;
+}
+
+.fa-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 16px;
+}
+
+.fa-card {
+    background: var(--fa-surface);
+    border: 1px solid var(--fa-border);
+    border-radius: var(--fa-radius);
+    padding: 16px;
+}
+
+.fa-card-wide {
+    margin-bottom: 16px;
+}
+
+.fa-card-new {
+    border-style: dashed;
+}
+
+.fa-card h3 {
+    margin: 0;
+}
+
+.fa-card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.fa-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.fa-badge {
+    display: inline-block;
+    padding: 1px 8px;
+    border-radius: 10px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.fa-badge-neutral {
+    background: var(--fa-rules-bg);
+    color: var(--fa-rules);
+}
+
+.fa-badge-positive {
+    background: var(--fa-positive-bg);
+    color: var(--fa-positive);
+}
+
+.fa-badge-negative {
+    background: var(--fa-negative-bg);
+    color: var(--fa-negative);
+}
+
+.fa-badge-notice {
+    background: var(--fa-notice-bg);
+    color: var(--fa-notice);
+}
+
+.fa-badge-info {
+    background: var(--fa-info-bg);
+    color: var(--fa-info);
+}
+
+.fa-badge-ai {
+    background: var(--fa-ai-bg);
+    color: var(--fa-ai);
+}
+
+.fa-badge-rules {
+    background: var(--fa-rules-bg);
+    color: var(--fa-rules);
+    border: 1px dashed var(--fa-rules);
+}
+
+.fa-generator {
+    display: inline-flex;
+    gap: 4px;
+}
+
+.fa-button {
+    display: inline-block;
+    padding: 6px 14px;
+    border-radius: 16px;
+    border: 2px solid var(--fa-text);
+    background: transparent;
+    color: var(--fa-text);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+}
+
+.fa-button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.fa-button-primary {
+    background: var(--fa-blue);
+    border-color: var(--fa-blue);
+    color: #fff;
+}
+
+.fa-button-primary:hover:not(:disabled) {
+    background: var(--fa-blue-dark);
+}
+
+.fa-button-quiet {
+    border-color: transparent;
+    color: var(--fa-negative);
+}
+
+.fa-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+}
+
+.fa-field {
+    margin-bottom: 12px;
+}
+
+.fa-field label {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 4px;
+}
+
+.fa-field input,
+.fa-field select,
+.fa-field textarea,
+.fa-section-head select,
+.fa-table select {
+    width: 100%;
+    padding: 6px 8px;
+    border: 1px solid #b3b3b3;
+    border-radius: 4px;
+    font: inherit;
+    background: #fff;
+}
+
+.fa-section-head select {
+    width: auto;
+}
+
+.fa-field textarea.fa-code {
+    font-family: "Source Code Pro", ui-monospace, monospace;
+}
+
+.fa-help {
+    margin: 4px 0 0;
+    color: var(--fa-muted);
+    font-size: 12px;
+}
+
+.fa-form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    column-gap: 16px;
+}
+
+.fa-inline-form {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--fa-border);
+}
+
+.fa-check {
+    display: block;
+    margin: 4px 0 8px;
+}
+
+.fa-dl {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 4px 12px;
+    margin: 8px 0;
+}
+
+.fa-dl dt {
+    color: var(--fa-muted);
+}
+
+.fa-dl dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.fa-masked {
+    background: var(--fa-rules-bg);
+    padding: 1px 6px;
+    border-radius: 3px;
+}
+
+.fa-table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--fa-surface);
+    border: 1px solid var(--fa-border);
+    border-radius: var(--fa-radius);
+}
+
+.fa-table th,
+.fa-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--fa-border);
+    vertical-align: top;
+}
+
+.fa-table th {
+    font-size: 12px;
+    color: var(--fa-muted);
+    text-transform: uppercase;
+}
+
+.fa-table-click tbody tr {
+    cursor: pointer;
+}
+
+.fa-table-click tbody tr:hover {
+    background: var(--fa-info-bg);
+}
+
+.fa-plain-list {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.fa-plain-list li {
+    margin-bottom: 6px;
+}
+
+.fa-notes {
+    margin: 6px 0;
+    padding-left: 20px;
+    color: var(--fa-muted);
+}
+
+.fa-suggestions {
+    background: var(--fa-surface);
+    border: 1px dashed var(--fa-blue);
+    border-radius: var(--fa-radius);
+    padding: 12px 16px;
+    margin-bottom: 16px;
+}
+
+.fa-suggestions h3 {
+    margin-top: 0;
+}
+
+.fa-suggestion {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+}
+
+.fa-suggestion p {
+    margin: 0;
+}
+
+.fa-test-result {
+    margin-top: 12px;
+}
+
+.fa-details summary {
+    cursor: pointer;
+    color: var(--fa-blue);
+    margin: 8px 0;
+}
+
+.fa-json {
+    background: #fafafa;
+    border: 1px solid var(--fa-border);
+    padding: 8px;
+    border-radius: 4px;
+    max-height: 360px;
+    overflow: auto;
+}
+
+/* wizard */
+.fa-progress {
+    display: flex;
+    gap: 4px;
+    list-style: none;
+    padding: 0;
+    margin: 12px 0 20px;
+    counter-reset: fa-step;
+}
+
+.fa-progress li {
+    flex: 1;
+    padding-top: 8px;
+    border-top: 4px solid var(--fa-border);
+    color: var(--fa-muted);
+    counter-increment: fa-step;
+    font-weight: 600;
+}
+
+.fa-progress li::before {
+    content: counter(fa-step) ". ";
+}
+
+.fa-progress li.done {
+    border-top-color: var(--fa-positive);
+    color: var(--fa-positive);
+}
+
+.fa-progress li.current {
+    border-top-color: var(--fa-blue);
+    color: var(--fa-text);
+}
+
+.fa-wizard-body {
+    background: var(--fa-surface);
+    border: 1px solid var(--fa-border);
+    border-radius: var(--fa-radius);
+    padding: 20px;
+}
+
+.fa-prompt-input {
+    font-size: 15px;
+}
+
+.fa-prompt {
+    margin: 12px 0;
+    padding: 8px 12px;
+    border-left: 4px solid var(--fa-blue);
+    background: var(--fa-surface);
+}
+
+.fa-banner {
+    padding: 10px 14px;
+    border-radius: var(--fa-radius);
+    margin-bottom: 12px;
+}
+
+.fa-banner p {
+    margin: 4px 0 0;
+}
+
+.fa-banner-ai {
+    background: var(--fa-ai-bg);
+}
+
+.fa-banner-rules {
+    background: var(--fa-rules-bg);
+}
+
+.fa-banner-success {
+    background: var(--fa-positive-bg);
+    margin-top: 12px;
+}
+
+.fa-sentences {
+    list-style: none;
+    padding: 0;
+}
+
+.fa-sentences li {
+    padding: 6px 10px;
+    margin-bottom: 4px;
+    border-left: 4px solid var(--fa-positive);
+    background: #fafafa;
+}
+
+.fa-sentences li.unhandled {
+    border-left-color: var(--fa-negative);
+}
+
+.fa-sentences q {
+    display: block;
+    margin-bottom: 4px;
+}
+
+.fa-requirements {
+    list-style: none;
+    padding: 0;
+}
+
+.fa-requirements li {
+    padding: 6px 0;
+    border-bottom: 1px solid var(--fa-border);
+}
+
+.fa-requirements li.ok {
+    color: var(--fa-positive);
+}
+
+.fa-requirements li.missing {
+    color: var(--fa-negative);
+}
+
+.fa-requirements strong {
+    color: var(--fa-text);
+}
+
+/* workflow steps */
+.fa-steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.fa-step {
+    position: relative;
+    margin: 0 0 8px;
+    padding: 8px 12px;
+    background: var(--fa-surface);
+    border: 1px solid var(--fa-border);
+    border-left: 4px solid var(--fa-blue);
+    border-radius: 4px;
+}
+
+.fa-step-ai-assess {
+    border-left-color: var(--fa-ai);
+}
+
+.fa-step-agent {
+    border-left-color: var(--fa-positive);
+}
+
+.fa-step-decision {
+    border-left-color: var(--fa-notice);
+}
+
+.fa-step-human-review {
+    border-left-color: #b4448a;
+}
+
+.fa-step-update-status {
+    border-left-color: var(--fa-rules);
+}
+
+.fa-step-head {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+}
+
+.fa-step-type {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--fa-muted);
+    min-width: 92px;
+}
+
+.fa-step-detail {
+    margin-left: 100px;
+    color: var(--fa-muted);
+}
+
+.fa-branch {
+    margin: 8px 0 0 100px;
+    padding-left: 12px;
+    border-left: 2px dashed var(--fa-border);
+}
+
+.fa-branch-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fa-muted);
+    margin-bottom: 4px;
+}
+
+/* runs */
+.fa-columns {
+    display: grid;
+    grid-template-columns: minmax(240px, 1fr) 2fr;
+    gap: 24px;
+}
+
+.fa-history {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.fa-history li {
+    margin-bottom: 4px;
+}
+
+.fa-public-message {
+    font-style: italic;
+}
+
+.fa-trace {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.fa-trace li {
+    padding: 6px 0 6px 10px;
+    border-left: 3px solid var(--fa-positive);
+    margin-bottom: 4px;
+}
+
+.fa-trace li.fa-trace-waiting {
+    border-left-color: var(--fa-notice);
+}
+
+.fa-trace li.fa-trace-failed {
+    border-left-color: var(--fa-negative);
+}
+
+.fa-trace li.fa-trace-running {
+    border-left-color: var(--fa-info);
+}
+
+.fa-trace-detail {
+    margin: 2px 0 0;
+    color: var(--fa-muted);
+}
+
+.fa-test-run {
+    margin-top: 16px;
+}
+
+/* toasts */
+.fa-toasts {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 10;
+}
+
+.fa-toast {
+    padding: 10px 16px;
+    border-radius: var(--fa-radius);
+    color: #fff;
+    background: var(--fa-positive);
+    box-shadow: 0 2px 8px rgb(0 0 0 / 20%);
+    max-width: 420px;
+}
+
+.fa-toast-negative {
+    background: var(--fa-negative);
+}
+
+@media (width <= 800px) {
+    .fa-columns {
+        grid-template-columns: 1fr;
+    }
+
+    .fa-step-detail,
+    .fa-branch {
+        margin-left: 0;
+    }
+}

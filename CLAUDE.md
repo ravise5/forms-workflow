@@ -57,6 +57,9 @@ blocks/form/
 ├── integrations/
 │   └── recaptcha.js                  — Google reCAPTCHA integration
 └── models/                           — JSON schema fragments for authoring
+
+tools/form-automations.html + tools/form-automations/ — EW "Form Automations" app (DA App SDK)
+hackathon/                            — Standalone Node package: workflow gateway, local engine, mocks
 ```
 
 ## Detailed Context Files
@@ -67,7 +70,7 @@ blocks/form/
 | [`worker-sync-protocol.md`](docs/context/worker-sync-protocol.md) | Message types, field change phases, sync mechanism | Debugging sync issues, adding message types, field change phases |
 | [`form-block-components.md`](docs/context/form-block-components.md) | Renderers, component decorator, subscription system | Adding or modifying components, rendering pipeline |
 | [`rules-engine.md`](docs/context/rules-engine.md) | Model internals, afb-runtime, event system, custom functions | Debugging rule evaluation, model state, custom functions |
-| [`workflow-submission.md`](docs/context/workflow-submission.md) | `workflow` submit action, resume forms, status tracker, gateway contract | Changing workflow submission or the hackathon gateway (`hackathon/`) |
+| [`workflow-submission.md`](docs/context/workflow-submission.md) | `workflow` submit action, resume forms, status tracker, gateway contract, Form Automations app | Changing workflow submission, `tools/form-automations/` or the hackathon services (`hackathon/`) |
 
 ## Coding Conventions
 

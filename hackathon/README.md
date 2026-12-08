@@ -1,121 +1,250 @@
-# From Submit to Done: runtime path (hackathon)
+# From Submit to Done: agentic workflows for AEM Forms (hackathon)
 
-Local, engine-neutral implementation of the runtime path for agentic workflows on AEM Forms (EDS):
-an EDS form submission starts an external workflow that runs AI agents (including the customer's
-own agents) and human-in-the-loop steps that are themselves AEM forms.
+An EDS form submission starts an external workflow that runs agents (including the customer's own)
+and human-in-the-loop steps that are themselves AEM forms. Business users set it up in the
+**Form Automations** app in Experience Workspace by describing the workflow in plain language.
 
-Demo use case: Maya reports a car claim with photos. The workflow runs an AI damage assessor, a
-policy lookup and the customer-owned **Acme Fraud Check** agent (MCP). Claims under $2,000 with low
-risk are auto-approved; otherwise Ana, an adjuster, gets a link to a prefilled AEM review form. Her
-submit resumes the workflow and Maya's status tracker moves to **Approved**.
+Demo use case: Raj sets up the automation for the "Report a car claim" form (Act 1). Maya submits a
+claim with photos (Act 2). The workflow assesses the damage, looks up the policy and calls the
+customer-owned **Acme Fraud Check** agent over MCP. Claims under $2,000 with low risk are
+auto-approved; otherwise Ana, an adjuster, gets a Slack message with a link to a prefilled AEM
+review form. Her decision resumes the workflow and Maya's tracker moves to **Approved** (Act 3).
 
-Everything here is mock data. No secrets are committed; `.env` is generated locally.
+Everything runs locally with mock data. No secrets are committed; `.env` is generated locally.
+Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-labeling).
 
-## What's here
+## What's real and what's mocked
 
-| Part | Where | Stands in for |
+| Part | Where | Status |
 |---|---|---|
-| `workflow` submit action, status tracker, resume mode | `../blocks/form/workflow.js` (form block) | Production code path in the boilerplate |
-| Workflow gateway | `gateway/` | FSS `workflow` submit type + workflow consumer + Status & Resume API |
-| Automation config | `config/automations.json` | Automation Config Store + secrets manager |
-| Acme Fraud Check | `agents/acme-fraud-check/` | A customer-owned agent exposed over MCP (and plain HTTP) |
-| Engine simulator | `simulator/` | The workflow engine (e.g. a Workfront Fusion scenario) |
-| Demo pages and forms | `demo/` | Claim form (Maya) and review form (Ana) on an EDS site |
-
-The gateway (`gateway/handler.js`) only uses Web APIs (Request/Response, Web Crypto, fetch), so it
-can be deployed as an edge worker; `gateway/server.js` is the Node adapter. Nothing in this folder
-is n8n- or Fusion-specific: the gateway delivers a signed event to the webhook URL configured for
-an automation.
+| `workflow` submit action, status tracker, resume forms | `../blocks/form/workflow.js` | Real (form block code) |
+| Form Automations app (EW fullscreen app) | `../tools/form-automations.html`, `../tools/form-automations/` | Real UI. Local mode tested; Experience Workspace mode (DA App SDK, IMS token, DA admin API) not run |
+| Workflow gateway: submissions, status, resume, attachments, signed delivery | `gateway/` | Real, local stand-in for the Forms Submission Service |
+| Config API: automations, agents, connections, secrets, generation, test runs, runs | `gateway/admin.js` | Real; local dev-token auth. IMS validation written but unverified |
+| Secret store (write-only, AES-256-GCM at rest, masked) | `gateway/secrets.js` | Real; master key from env instead of a secrets manager |
+| Workflow definitions and generic interpreter | `workflow/`, `engine/` | Real |
+| Local workflow engine (management API, webhooks, test runs, run history) | `engine/` | Real, stand-in for Workfront Fusion |
+| Workfront Fusion engine adapter | `gateway/engines/fusion.js` | **Stub**: documents the Fusion API v3 mapping and its gaps |
+| Text to workflow: rule-based template | `gateway/generator/claim-triage.js` | Real, deterministic, labeled "no AI" |
+| Text to workflow and "Assess" steps with an LLM | `gateway/generator/llm.js`, `engine/steps.js`, `lib/llm.js` | Real code for any OpenAI-compatible endpoint, **off by default**; tested against a fake endpoint only |
+| Damage assessment without an LLM | `engine/steps.js` | Rule-based estimator (keywords in the description, photos not analyzed), labeled "no AI" |
+| Agent registry, MCP discovery and calls, test panel | `gateway/agents.js`, `lib/mcp-client.js` | Real (MCP Streamable HTTP, JSON responses) |
+| Acme Fraud Check | `agents/acme-fraud-check/` | Mock MCP/HTTP server, deterministic (demo claim: `low_risk`, 0.91), no AI |
+| Slack, email, Salesforce | `mocks/` | Mock apps. The Slack and Salesforce connectors call real API shapes (incoming webhook, REST sObject create); email uses a simple HTTP API |
+| Policy lookup | `demo/data/policies.json` | Mock data table |
+| Claim PDF | — | Not built; the generator says so when asked |
 
 ## Run the demo
 
-Requires Node 22+. No dependencies to install for the services.
+Requires Node 22+. The services have no dependencies. The browser test needs `npm install` in the
+repository root (Playwright).
 
 ```bash
 cd hackathon
-npm start          # creates .env with fresh secrets on first run, starts all services
+npm start    # creates or updates .env, starts everything, seeds the demo connections
 ```
 
-| URL | What |
-|---|---|
-| http://localhost:3001/hackathon/demo/ | Demo index |
-| http://localhost:3001/hackathon/demo/claim.html | Maya's claim form |
-| http://localhost:8790/ | "Inbox": Slack/email messages the workflow sent, plus execution traces |
-| http://localhost:8787/adobe/forms/af/ | Workflow gateway |
-| http://localhost:8791/mcp | Acme Fraud Check (MCP) |
+`npm start` prints the links, including one that signs you into the app:
 
-Walkthrough:
+| URL | Who | What |
+|---|---|---|
+| `http://localhost:3001/tools/form-automations.html#token=…` | Raj | Form Automations app (local mode) |
+| http://localhost:3001/hackathon/demo/claim.html | Maya | Claim form |
+| http://localhost:8792/ | Ana | Mock Slack, email inbox and Salesforce cases |
+| http://localhost:8790/ | everyone | Local engine executions |
 
-1. Open the claim form. Use policy `P-88231`, describe "the rear bumper is dented and the tail light
-   is cracked" and attach the sample photos from `demo/photos/`. Submit.
-2. The thank-you message shows a live tracker: Received, AI reviewing, In review. The inbox shows
-   the execution steps (damage assessor $3,400, policy active, Acme Fraud Check `low_risk (0.91)`)
-   and a Slack message to Ana with a **Review claim** link.
-3. Open the link. The review form is prefilled with the claim and the AI findings. Approve $3,150.
-   Ana's own tracker shows her decision being recorded.
-4. Maya's tracker flips to **Approved** ("We'll pay $2,650 after your $500 deductible").
+If an older `npm start` is still running, stop it first (Ctrl+C); the ports are the same.
 
-Auto-approve path: policy `P-10442` and "a stone chipped the windshield" ($450).
-Other mock policies: `P-66666` (fraud watchlist, high risk), `P-30017` (lapsed).
+**Act 1: Raj builds the automation** (Form Automations app)
 
-`SIM_STEP_DELAY_MS` in `.env` controls how fast the simulated steps run. `npm run reset` clears
-stored submissions.
+1. **Connections**: Slack, Email and Salesforce show *Connected* by "Acme admin", credentials
+   masked. The LLM card says whether a provider is configured.
+2. **Agents → Ready to register → Acme Fraud Check → Use**. Paste the API key
+   (`ACME_FRAUD_API_KEY` in `hackathon/.env`), **Register agent**. The app discovers the MCP tool
+   `check_claim_fraud`. **Test** with the sample request: `low_risk`, confidence 0.91.
+3. **Automations → New automation → Report a car claim → Use the demo description → Generate
+   workflow**. With no LLM configured, the badge says **Generated by rules (no AI)** and every
+   sentence shows what was understood; the PDF part is flagged as unsupported. Review the steps
+   and the field mapping, **Save draft and continue**.
+4. **Check**: agents, connections and fields are all ✓. **Test** runs the workflow once in the engine
+   with sample data and photos; the timeline stops at "Waiting at Adjuster review" (messages are
+   marked [TEST]).
+5. **Activate**: the workflow goes live in the engine and the claim form's
+   `fd:submit.workflow.automationId` is set to the new automation. Toast: "Form now submits to
+   workflow".
+
+**Act 2: Maya submits.** Policy `P-88231`, "The rear bumper is dented and the tail light is
+cracked", the photos from `demo/photos/`. The tracker shows Received → Automated review → In review.
+
+**Act 3: Ana reviews.** In the mock Slack, *Claim #1043 needs review: $3,400, low risk* → **Review
+claim**. The review form is prefilled, including **Assessment made by: Rule-based estimator (no
+AI)**. Approve $3,150. Maya's tracker flips to **Approved** ("We'll pay $2,650 after your $500
+deductible"); the mock inbox shows her email and the Salesforce case. **Runs** in the app shows the
+full timeline: each step, what it ran on, and every agent and connection call.
+
+Without Act 1, the claim form uses the pre-configured automation `auto_claims_fnol`
+(`config/automations.json`), which runs the same workflow (`workflows/claims-triage.json`).
+Auto-approve path: policy `P-10442` and "a stone chipped the windshield" ($450). Other mock
+policies: `P-66666` (fraud watchlist), `P-30017` (lapsed). `npm run reset` clears all local state
+(submissions, secrets, registered agents, app-created automations, form bindings).
 
 ## Tests
 
 ```bash
-npm test               # unit tests (node:test): signing, gateway, fraud agent
-npm run smoke          # end-to-end over HTTP against freshly started services (ports +10000)
-npm run smoke:browser  # end-to-end in Chromium through the real form block (needs `npm install`
-                       # in the repository root for Playwright)
-npm run lint           # root ESLint rules with the Node environment
+npm test               # unit tests (node:test)
+npm run smoke          # HTTP end to end: pre-configured path, and the app flow over the admin API
+npm run smoke:browser  # Chromium end to end: Act 1 in the app, Act 2 and Act 3 through the form block
+npm run lint           # repository ESLint rules (Node environment, see .eslintrc.cjs)
 ```
 
-The form block changes are covered by `../test/unit/workflow.test.js` (`npm run test:unit` in the
-repository root).
+The smoke tests start their own services on ports +10000 with a temporary data folder, and never
+call an LLM. Form block tests live in `../test/unit/workflow.test.js`.
 
-## How it works
+## Architecture
 
 ```mermaid
-sequenceDiagram
-  participant F as Form block
-  participant G as Gateway
-  participant E as Engine (simulator / Fusion)
-  participant A as Acme Fraud Check (MCP)
-  F->>G: POST submit/{form}?automationId=… (multipart: data + photos)
-  G-->>F: 201 {submissionId, statusUrl}
-  G->>E: signed CloudEvent submission.created (attachment URLs)
-  E->>G: PATCH submissions/{id} PROCESSING
-  E->>A: tools/call check_claim_fraud (agent task contract)
-  E->>G: PATCH IN_REVIEW, POST resume-links
-  E-->>E: Slack/email Ana the review link
-  F->>G: GET resume/{token} (prefill), POST submit/{form}?resume=…
-  G->>E: signed CloudEvent submission.resumed (correlation.resumeOf)
-  E->>G: PATCH original COMPLETED
-  F->>G: GET statusUrl (polling)
+flowchart LR
+  subgraph Site["EDS site (local: scripts/static-server.js)"]
+    F[Form block<br/>workflow submit]
+    APP[Form Automations app<br/>tools/form-automations]
+  end
+  subgraph GW["Gateway (stand-in for FSS + config API)"]
+    RT[Runtime API<br/>submit, status, resume]
+    ADM[Admin API]
+    SEC[(Secret store<br/>AES-GCM)]
+    BR[Agent and connection broker]
+  end
+  ENG[Engine<br/>local now, Fusion later]
+  AG[Customer agents<br/>MCP / HTTP]
+  APPS[Slack, email, Salesforce]
+  LLM[(Optional LLM)]
+  F -->|submit, poll status| RT
+  APP -->|IMS or dev token| ADM
+  APP -->|bind automation| Site
+  ADM --> SEC
+  ADM -->|engine adapter| ENG
+  ADM -.-> LLM
+  RT -->|signed CloudEvent| ENG
+  ENG -->|engine key: status, resume links| RT
+  ENG -->|engine key: invoke, actions| BR
+  ENG -.-> LLM
+  BR --> SEC
+  BR --> AG
+  BR --> APPS
 ```
 
-### Form block
+Secrets stay in the gateway. The engine gets only the per-automation webhook secret and engine key
+it needs to verify events and call back; it reaches agents and apps through the gateway's broker
+routes, which inject the stored credentials. The browser never receives a stored secret: the API
+returns masked values and secret ids only.
 
-A form opts in through its definition; it only references an automation:
+### Workflow definitions
 
-```json
-"properties": {
-  "fd:submit": {
-    "actionName": "workflow",
-    "workflow": { "automationId": "auto_claims_fnol", "statusLabels": { "completed": "Approved" } }
-  }
-}
-```
+App-created automations and the pre-configured one are `forms-workflow/v1` JSON definitions
+(`workflow/definition.js`), run by the generic interpreter (`engine/interpreter.js`):
 
-The gateway base URL comes from `setWorkflowGatewayUrl()`, the `workflow-gateway` page metadata or
-defaults to `https://forms.adobe.com/adobe/forms/af/`. See
-[`docs/context/workflow-submission.md`](../docs/context/workflow-submission.md).
+| Step | Does |
+|---|---|
+| `update_status` | Sets the submission's status and public message (and outputs) |
+| `ai_assess` | Runs a task with the LLM provider; without one, the task's rule-based fallback (labeled) |
+| `lookup` | Reads a row from a data table (mock `policies`) |
+| `agent` | Calls a registered agent with the agent task contract |
+| `decision` | `when` condition → `then` / `else` steps; records the reasons a condition failed |
+| `human_review` | Creates a prefilled resume link, notifies a reviewer, waits; continues with `on[<decision>]`, then the steps after it |
+| `notify` | Sends a message through a connection (Slack, email) |
+| `create_record` | Creates a record through a connection (Salesforce) |
+
+Values use a small expression language (`lib/expressions.js`): `{{ steps.damage.output.estimate | usd }}`,
+`{{ review.data.approvedAmount | default: steps.damage.output.estimate }}`. No `eval`; roots and
+filters are fixed. Conditions are JSON (`{"all": [{"path", "op", "value", "reason"}]}`), so they can
+be validated, generated and explained.
+
+### Text to workflow
+
+`POST /admin/automations/generate` returns a definition, the field mapping (inside `inputs`), the
+requirements and `generatedBy`:
+
+- **Rule-based template** (default; no AI): keyword rules for the "Claim triage" template. It
+  reports, per sentence, what it understood, what isn't supported (PDF, SMS, Teams) and what it
+  didn't understand. Agents are matched by name; an unregistered agent becomes a placeholder and a
+  missing requirement.
+- **LLM** (when configured): the model gets the schema, the registered agents and connections, the
+  form's fields and an example; its output is validated and its references checked. Invalid output
+  is rejected; in automatic mode the template is used instead and the UI says why.
+
+`generatedBy` is set by the gateway from its stored generation, never by the client, and edits
+after generation are marked.
+
+### AI labeling
+
+- The app header shows "No LLM: rule-based, no AI" or the configured model.
+- Generated workflows carry **Generated by rules (no AI)** or **Generated by AI** (model and host).
+- Each run step records what it ran on: `Rule-based estimator (no AI)`, `AI: <model> via <host>`,
+  `Agent …`, `Mock data table …`. The review form shows it as "Assessment made by".
+- The claim tracker's step is "Automated review", which is true either way.
+
+### Agents, connections and secrets
+
+- **Agents** (`/admin/agents`): MCP (Streamable HTTP) or HTTP, auth by Bearer token or a custom
+  header. Registering stores the key in the secret store; discovery lists MCP tools; the test panel
+  sends an agent task request and checks the response against the contract. Engines call
+  `POST /agents/{id}/invoke` with the engine key; the gateway checks the automation may use that
+  agent, injects the key and records the call (decision, confidence, contract warnings) on the
+  submission.
+- **Connections** (`/admin/connections`): typed (Slack incoming webhook, HTTP email API,
+  Salesforce), shared by all automations, connected by an admin. Engines call
+  `POST /connections/{id}/actions/{notify|create_record}`. Test runs prefix messages with [TEST].
+- **Secrets** (`/admin/secrets`): write-only (`PUT …/credential {value}`), AES-256-GCM with
+  `SECRETS_MASTER_KEY`, bound to their record id, listed with a masked value and owner. Automation
+  webhook secrets, engine keys and engine webhook URLs live here too.
+
+### Engine adapter
+
+`gateway/engines/index.js` defines the interface: `createWorkflow`, `updateWorkflow`, `activate`,
+`deactivate`, `testRun`, `listRuns`, `getRun`. `ENGINE_TYPE` selects the adapter:
+
+- `local` (default): `engine/`, over its management API (`/api/workflows/{id}`, `/api/runs`).
+  Workflow secrets are encrypted at rest with `ENGINE_MASTER_KEY`.
+- `fusion`: a stub. See [Connecting Workfront Fusion](#connecting-workfront-fusion).
+
+### Binding an automation to a form
+
+Activating writes only `fd:submit.workflow.automationId` (and `actionName: workflow`) into the form
+definition. The app does it with the user's credentials:
+
+- **Local**: the dev server's `/dev-content/source/{path}` (a subset of the DA admin API), which
+  stores the change in `.data/content/` as an override of the committed fixture.
+- **Experience Workspace** (not run): `GET https://admin.da.live/source/{org}/{site}/{path}.json`,
+  set the property, `POST` it back as multipart `data` with the IMS token, then preview and publish
+  (`https://admin.hlx.page/preview|live/{org}/{site}/main/{path}`). This assumes the form definition
+  is a JSON file in DA. Universal Editor forms keep `fd:submit` in AEM instead, so binding them
+  means writing the property through AEM (for example the UE/Sling API) rather than DA.
+
+## Gateway API
+
+All routes are under `/adobe/forms/af`, mirroring the FSS layout.
+
+| Method | Path | Caller | Purpose |
+|---|---|---|---|
+| POST | `/submit/{base64(formPath)}?automationId=…` | Browser | New submission (multipart or JSON); files stored, sent as expiring signed URLs |
+| POST | `/submit/{base64(formPath)}?resume={token}` | Browser | Resumed submission; single-use token, released again if delivery fails |
+| GET | `/submissions/{id}/status?token=…` | Browser | `{status, publicMessage, history, updatedAt}` |
+| GET | `/submissions/{id}/attachments/{attachmentId}?expires=…&sig=…` | Signed URL | Attachment download |
+| GET | `/resume/{token}` | Browser | `{submissionId, data, expiresAt}`; 404 unknown, 410 used or expired |
+| PATCH | `/submissions/{id}` | Engine | `{status?, publicMessage?, outputs?, executionRef?}` |
+| POST | `/resume-links` | Engine | `{submissionId, formUrl, prefill, expiresIn?}` → `{token, url, expiresAt}` |
+| POST | `/agents/{agentId}/invoke` | Engine | Agent task request → response |
+| POST | `/connections/{id}/actions/{action}` | Engine | `{submissionId, …}`; `notify` or `create_record` |
+| * | `/admin/…` | App | Config API, see `gateway/admin.js` |
+
+Engine calls use `Authorization: Bearer <engine key>` of the automation that owns the submission.
+Admin calls use the dev token locally or an IMS token in Experience Workspace.
 
 ### Event contract
 
-CloudEvents 1.0, structured mode, sent as `application/json` (per automation:
-`target.contentType`).
+CloudEvents 1.0, structured mode, `application/json`. Types `com.adobe.forms.submission.created`
+and `com.adobe.forms.submission.resumed` (`correlation.resumeOf` = the original submission). Test
+runs add `"test": true` to `data`.
 
 ```json
 {
@@ -123,15 +252,13 @@ CloudEvents 1.0, structured mode, sent as `application/json` (per automation:
   "type": "com.adobe.forms.submission.created",
   "source": "urn:adobe:forms:acme/insurance/hackathon/demo/forms/claim",
   "id": "evt_…",
-  "time": "2026-12-07T10:15:00.000Z",
   "subject": "sub_…",
   "datacontenttype": "application/json",
   "dataschema": "https://forms.adobe.com/schemas/submission/v1",
   "data": {
     "submissionId": "sub_…",
-    "automationId": "auto_claims_fnol",
+    "automationId": "auto_…",
     "form": { "id": "hackathon/demo/forms/claim", "locale": "en" },
-    "site": { "origin": "http://localhost:3001", "hostname": null },
     "data": { "policyNumber": "P-88231", "photos": [{ "attachmentId": "att_…", "name": "bumper-1.svg", "url": "…" }] },
     "attachments": [{ "id": "att_…", "field": "photos", "name": "bumper-1.svg", "contentType": "image/svg+xml",
       "size": 860, "url": "…?expires=…&sig=…", "expiresAt": "…" }],
@@ -141,121 +268,90 @@ CloudEvents 1.0, structured mode, sent as `application/json` (per automation:
 }
 ```
 
-`com.adobe.forms.submission.resumed` has the same shape, with `correlation.resumeOf` set to the
-original submission and `correlation.executionRef` copied from it.
+Headers ([Standard Webhooks](https://www.standardwebhooks.com)): `webhook-id` (stable across
+retries), `webhook-timestamp`, `webhook-signature: v1,<base64 HMAC-SHA256(id.timestamp.body)>`,
+`Idempotency-Key: <submissionId>`. At-least-once delivery: 5xx, 408, 429 and network errors are
+retried with back-off; other 4xx fail fast. Redirects aren't followed.
 
-Headers ([Standard Webhooks](https://www.standardwebhooks.com)): `webhook-id` (the event id, stable
-across retries), `webhook-timestamp`, `webhook-signature: v1,<base64 HMAC-SHA256(id.timestamp.body)>`
-with the base64 key from the `whsec_…` secret, and `Idempotency-Key: <submissionId>`. Delivery is
-at-least-once: 5xx, 408, 429 and network errors are retried with exponential back-off; other 4xx
-fail fast (`DELIVERY_FAILED`). `lib/webhooks.js` signs and verifies; it is tested against the
-Standard Webhooks reference vector.
-
-### Gateway API
-
-All routes are under `/adobe/forms/af`, mirroring the FSS layout.
-
-| Method | Path | Caller | Purpose |
-|---|---|---|---|
-| POST | `/submit/{base64(formPath)}?automationId=…` | Browser | New submission (multipart or JSON); files are stored and sent as expiring signed URLs |
-| POST | `/submit/{base64(formPath)}?resume={token}` | Browser | Resumed submission; the token is single use, but released again if delivery fails |
-| GET | `/submissions/{id}/status?token=…` | Browser | `{status, publicMessage, history, updatedAt}` |
-| PATCH | `/submissions/{id}` | Engine | `{status?, publicMessage?, outputs?, executionRef?}` |
-| POST | `/resume-links` | Engine | `{submissionId, formUrl, prefill, expiresIn?}` → `{token, url, expiresAt}` |
-| GET | `/resume/{token}` | Browser | `{submissionId, data, expiresAt}`; 404 unknown, 410 used or expired |
-| GET | `/submissions/{id}/attachments/{attachmentId}?expires=…&sig=…` | Signed URL | Attachment download |
-
-Engine calls use `Authorization: Bearer <engine key>` for the automation that owns the submission.
-Statuses: `QUEUED, DELIVERED, PROCESSING, AWAITING_INPUT, IN_REVIEW, COMPLETED, REJECTED, FAILED,
-DELIVERY_FAILED`; engines can set `PROCESSING` through `FAILED`. A form must be listed in the
-automation's `forms` to submit to it.
-
-### Agents
-
-Every agent step uses the agent task contract:
+### Agent task contract
 
 - request `{task, instructions, submission: {id, form, data, attachments[]}, context}`
 - response `{decision, confidence, summary, fields, nextAction: continue|needs_human|request_more_info|reject, audit}`
 
-Acme Fraud Check exposes it as the MCP tool `check_claim_fraud` (`POST /mcp`, Streamable HTTP with
-JSON responses, `outputSchema` + `structuredContent`) and over plain HTTP (`POST /agent`). It is
-deterministic: the demo claim returns `low_risk` with confidence 0.91. Calls require
-`Authorization: Bearer $ACME_FRAUD_API_KEY`.
+## Configuration
 
-## Configuration and secrets
+`.env` (from `.env.example`; `npm start` or `npm run init` generates secrets and adds new keys to an
+existing file). Main settings: `SECRETS_MASTER_KEY`, `ENGINE_MASTER_KEY` (32-byte base64 keys),
+`ADMIN_DEV_TOKEN`, `ENGINE_TYPE`, `ENGINE_ADMIN_KEY`, `LLM_*` (optional), mock app tokens, ports.
+`GATEWAY_ALLOW_LOCAL_TARGETS=true` allows `http://` and localhost targets for local development;
+without it, every outgoing target must be HTTPS and not a private address (checked by name, not DNS).
+Services listen on `127.0.0.1` unless `BIND_HOST` is set.
 
-`config/automations.json` maps an automationId to its target and **references** its secrets:
+`config/automations.json` holds the pre-configured automation, with `env:` references only; the
+gateway refuses literal secrets in it.
 
-```json
-"auto_claims_fnol": {
-  "forms": ["/hackathon/demo/forms/claim"],
-  "target": { "url": "env:AUTO_CLAIMS_FNOL_WEBHOOK_URL", "contentType": "application/json" },
-  "secretRef": "env:AUTO_CLAIMS_FNOL_WEBHOOK_SECRET",
-  "engineKeyRef": "env:AUTO_CLAIMS_FNOL_ENGINE_KEY"
-}
-```
+## Connecting Workfront Fusion
 
-The gateway refuses literal secrets in this file. Form definitions are publicly readable, so they
-only carry the automationId. Values live in `.env` (see `.env.example`; `npm run init` generates
-them). The webhook URL can be a reference too, because engine webhook URLs often act as credentials.
-`GATEWAY_ALLOW_LOCAL_TARGETS=true` lets the gateway deliver to the local simulator; without it,
-targets must be HTTPS and not resolve to private addresses by name. Redirects from targets are not
-followed. Services listen on `127.0.0.1` unless `BIND_HOST` is set.
+The adapter (`gateway/engines/fusion.js`) is a stub because the sandbox isn't provisioned. From the
+published Fusion API v3 (experimental, `https://fusion.adobe.io/api/v3`):
 
-## Connecting a real engine (Workfront Fusion custom webhook)
+| Adapter method | Fusion API v3 | Status |
+|---|---|---|
+| auth | OAuth Server-to-Server token (`ims/token/v3`), headers `x-api-key`, `x-gw-region`, `x-organization-id` | Documented |
+| `createWorkflow` | `POST /hooks/{id}/clone` for a new custom webhook, then `POST /scenarios/{templateId}/clone` with a hook replacement | Documented, untested |
+| `updateWorkflow` | No update endpoint; re-clone and `DELETE /scenarios/{id}` | Workaround |
+| `activate` / `deactivate` | Not in the API | Manual in Fusion, or via the Adobe Fusion connector (unverified) |
+| `testRun` | Not in the API | Post the signed sample event to the hook while the scenario runs |
+| `listRuns` / `getRun` | `GET /logs?scenarioId=…`, `GET /logs/{executionId}/details` | Documented, untested |
 
-1. **Expose the gateway.** The engine calls back (PATCH, resume links) and downloads attachments,
-   so the gateway needs a public HTTPS URL: deploy `gateway/handler.js` as an edge worker, or use
-   an approved tunnel. Set `GATEWAY_PUBLIC_URL` to it; status, attachment and resume URLs are built
-   from it, and the demo pages served by `npm start` pick it up. On an EDS site, set the
-   `workflow-gateway` page metadata to `<public URL>/adobe/forms/af/`.
-2. **Create the webhook.** In Fusion, add a scenario starting with *Webhooks > Custom webhook*.
-   Enable **JSON pass-through** (raw body) and **Get request headers**. Put its URL in
-   `AUTO_CLAIMS_FNOL_WEBHOOK_URL` and set `GATEWAY_ALLOW_LOCAL_TARGETS=false`.
-3. **Verify signatures.** Compute HMAC-SHA256 of `{{webhook-id}}.{{webhook-timestamp}}.{{raw body}}`
-   with the base64 key (the secret without `whsec_`) and compare it with the value after `v1,`;
-   also check the timestamp is recent. Check in the sandbox that Fusion's `sha256()` accepts a
-   base64-encoded HMAC key; if it can't, verify in a small proxy in front of Fusion.
-4. **Respond quickly.** Optionally use a *Webhook response* module returning 202 and
-   `{"executionId": "…"}`; the gateway stores it as `executionRef`.
-5. **Rebuild the flow.** Mirror `simulator/claims-workflow.js` with HTTP modules (or Fusion's AI
-   and MCP modules): `PATCH /submissions/{id}` with `Authorization: Bearer <engine key>`, call Acme
-   Fraud Check (MCP, or `POST /agent`), then `POST /resume-links` and send the link via Slack or
-   email. Fusion has no wait-for-form step, so route `submission.resumed` events (same webhook,
-   router on `type`) and look up the claim by `correlation.resumeOf`.
-6. Stop the simulator (or leave it running; it only receives events sent to its own URL).
+The API can't create a scenario from a blueprint (`POST /scenarios/validate` only validates), so a
+`forms-workflow/v1` definition can't be uploaded as is. What's needed:
+
+1. A provisioned Fusion sandbox and an OAuth Server-to-Server credential with access to a team.
+2. A template scenario per workflow template (claim triage first), built by hand: custom webhook
+   with **JSON pass-through** and **Get request headers**, signature check, then HTTP modules calling
+   the gateway with the engine key (`PATCH /submissions/{id}`, `POST /agents/{id}/invoke`,
+   `POST /connections/{id}/actions/{action}`, `POST /resume-links`). Parameters (threshold, agent
+   id, connection ids, review form URL) come from a data store keyed by automationId, or from the
+   event. Fusion has no "wait for form": route `submission.resumed` (same webhook, router on `type`)
+   and look up the claim by `correlation.resumeOf`.
+3. Check whether Fusion's `sha256()` accepts a base64-decoded HMAC key; if not, verify signatures in a
+   small proxy in front of Fusion.
+4. Implement the adapter with the calls above, set `ENGINE_TYPE=fusion`, and expose the gateway on
+   public HTTPS (`GATEWAY_PUBLIC_URL`) so Fusion can call back and download attachments.
+
+## Using a real LLM provider
+
+1. Pick a provider approved for this data (e.g. an Adobe-approved Azure OpenAI deployment).
+2. Set on the gateway and the engine (`.env`): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`; for
+   Azure also `LLM_API_KEY_HEADER=api-key` and `LLM_QUERY=api-version=…`. `LLM_VISION=true` sends
+   PNG, JPEG, WebP and GIF photos (not the SVG samples) to the model.
+3. Restart. The app header, the generator and every assessment step then show the model; the
+   template stays as the fallback.
+
+Still to do with a real provider: prompt tuning and evaluation against sample prompts, and checking
+the generated workflows a model produces for other forms (the template only covers claim triage).
 
 ## Production mapping
 
 | Hackathon | Production |
 |---|---|
-| `POST /submit/…` in the gateway | FSS collector; `workflow` validator in `aem-forms-shared`'s `aem-forms-submissionconfig-reader`, which reads `fd:submit` from the published form instead of trusting `?automationId` |
+| Gateway runtime routes | FSS collector + `workflow` validator in `aem-forms-shared`'s `aem-forms-submissionconfig-reader` (reads `fd:submit` from the published form instead of trusting `?automationId`) |
 | In-process delivery with retries | SNS → SQS FIFO workflow queue (filter on `submit-route`), workflow consumer Lambda, DLQ |
-| `MemoryStore` / `FileStore` | Submission Store (retention, encryption at rest) |
-| `config/automations.json` + `.env` | Automation Config Store + secrets manager |
-| Status, PATCH, resume routes | Status & Resume API on forms.adobe.com |
+| `MemoryStore` / `FileStore` | Submission Store and Automation Config Store |
+| Secret store with `SECRETS_MASTER_KEY` | Secrets manager / KMS |
+| Admin API with dev token | Config API with IMS auth and org/site permissions |
+| Local engine | Workfront Fusion (or another engine) behind the adapter |
 
 ## Limitations
 
-- Single process store; `update()` is atomic only in memory. Use a Durable Object or similar at the edge.
-- No captcha, rate limiting or per-tenant concurrency caps; CORS allows any origin by default.
-- Only the `full` payload mode; no `thin`/`masked` modes, no attachment URL re-issue endpoint and
-  no DLQ replay.
-- Resume tokens are opaque random tokens stored hashed (not JWTs) and aren't tied to the user.
-- The SSRF check is name-based; it doesn't resolve DNS.
-- Workflow submit is for adaptive (JSON) forms; document-based (sheet) forms aren't supported yet.
-- The review form lists photo links rather than thumbnails.
-
-## Next: Form Automations app (Experience Workspace)
-
-The app writes the same pieces this phase reads:
-
-- An authenticated config API over the automation store (create, enable, list) and a secrets store;
-  the app never persists secrets.
-- Writing `fd:submit` (`actionName: workflow`, `automationId`) into the form when an automation is
-  activated.
-- An engine adapter once the engine is decided (e.g. Fusion: create a scenario from a template and
-  its custom webhook, then store the webhook URL and generated secret as references).
-- Agent registry (name, MCP/A2A/HTTP URL, auth reference) and a test call using the agent task
-  contract; Acme Fraud Check is ready to register.
-- Runs view from the submission store (`history`, `outputs`, `delivery`, `executionRef`).
+- Single-process store; `update()` is atomic only in memory.
+- No captcha, rate limiting or per-tenant caps; CORS allows any origin by default.
+- Only the `full` payload mode; no attachment URL re-issue endpoint, no DLQ replay.
+- Resume tokens are random, stored hashed, not tied to the user.
+- The SSRF check is name-based and doesn't resolve DNS.
+- Admin auth is a single dev token locally; IMS validation (`gateway/auth.js`) is unverified, needs
+  `ADMIN_ALLOWED_EMAIL_DOMAINS`, and there are no per-user permissions.
+- One generator template (claim triage). The step language has no loops or parallel branches.
+- The Experience Workspace mode of the app (SDK handshake, DA list/source calls) hasn't been run.
+- Workflow submit is for adaptive (JSON) forms; document-based forms aren't supported.

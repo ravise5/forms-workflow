@@ -1,7 +1,7 @@
 {
   "automations": {
     "auto_claims_fnol": {
-      "name": "Report a car claim: AI triage, fraud check, adjuster review",
+      "name": "Report a car claim: triage, fraud check, adjuster review (pre-configured)",
       "enabled": true,
       "org": "acme",
       "site": "insurance",
@@ -12,7 +12,18 @@
         "contentType": "application/json"
       },
       "secretRef": "env:AUTO_CLAIMS_FNOL_WEBHOOK_SECRET",
-      "engineKeyRef": "env:AUTO_CLAIMS_FNOL_ENGINE_KEY"
+      "engineKeyRef": "env:AUTO_CLAIMS_FNOL_ENGINE_KEY",
+      "connections": ["slack", "email", "salesforce"],
+      "agents": {
+        "acme-fraud-check": {
+          "name": "Acme Fraud Check",
+          "protocol": "mcp",
+          "url": "env:ACME_FRAUD_MCP_URL",
+          "tool": "check_claim_fraud",
+          "auth": { "type": "bearer" },
+          "credentialRef": "env:ACME_FRAUD_API_KEY"
+        }
+      }
     }
   }
 }

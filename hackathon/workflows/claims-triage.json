@@ -1,0 +1,270 @@
+{
+  "schema": "forms-workflow/v1",
+  "name": "Report a car claim: triage",
+  "description": "Triage a claim: assess it, check it with agents, auto-approve small low-risk claims and send the rest to a human reviewer.",
+  "inputs": {
+    "fullName": {
+      "field": "fullName",
+      "label": "Customer name",
+      "required": false
+    },
+    "email": {
+      "field": "email",
+      "label": "Customer email",
+      "required": true
+    },
+    "policyNumber": {
+      "field": "policyNumber",
+      "label": "Policy number",
+      "required": true
+    },
+    "incidentDate": {
+      "field": "incidentDate",
+      "label": "Incident date",
+      "required": false
+    },
+    "description": {
+      "field": "description",
+      "label": "What happened",
+      "required": true
+    },
+    "photos": {
+      "field": "photos",
+      "label": "Damage photos",
+      "required": false
+    }
+  },
+  "steps": [
+    {
+      "id": "start",
+      "type": "update_status",
+      "name": "Mark as processing",
+      "status": "PROCESSING",
+      "publicMessage": "We're checking your claim and photos."
+    },
+    {
+      "id": "damage",
+      "type": "ai_assess",
+      "name": "Damage assessment",
+      "task": "estimate_vehicle_damage",
+      "mode": "auto",
+      "instructions": "Estimate the repair cost of the vehicle damage described by the customer and shown in the photos. Return estimate (USD number), summary (one sentence) and items (part, damage, cost).",
+      "input": {
+        "description": "{{ input.description }}"
+      },
+      "attachments": "{{ input.photos }}"
+    },
+    {
+      "id": "policy",
+      "type": "lookup",
+      "name": "Policy lookup",
+      "table": "policies",
+      "key": "{{ input.policyNumber }}"
+    },
+    {
+      "id": "acme_fraud_check",
+      "type": "agent",
+      "name": "Acme Fraud Check",
+      "agent": "acme-fraud-check",
+      "agentName": "Acme Fraud Check",
+      "task": "check_claim_fraud",
+      "instructions": "Assess fraud risk for this auto claim.",
+      "data": {
+        "policyNumber": "{{ input.policyNumber }}",
+        "incidentDate": "{{ input.incidentDate }}",
+        "amount": "{{ steps.damage.output.estimate }}",
+        "description": "{{ input.description }}"
+      },
+      "attachments": "{{ input.photos }}",
+      "context": {
+        "previousSteps": {
+          "damageAssessor": {
+            "estimate": "{{ steps.damage.output.estimate }}"
+          }
+        }
+      }
+    },
+    {
+      "id": "route",
+      "type": "decision",
+      "name": "Auto-approve?",
+      "when": {
+        "all": [
+          {
+            "path": "steps.damage.output.estimate",
+            "op": "lt",
+            "value": 2000,
+            "reason": "estimate {{ steps.damage.output.estimate | usd }} is $2,000 or more"
+          },
+          {
+            "path": "steps.acme_fraud_check.output.nextAction",
+            "op": "eq",
+            "value": "continue",
+            "reason": "Acme Fraud Check: {{ steps.acme_fraud_check.output.decision | replace: '_', ' ' }}"
+          },
+          {
+            "path": "steps.policy.output.status",
+            "op": "eq",
+            "value": "active",
+            "reason": "policy {{ steps.policy.output.status | default: 'not found' | replace: '_', ' ' }}"
+          }
+        ]
+      },
+      "then": [
+        {
+          "id": "approve_auto",
+          "type": "update_status",
+          "name": "Approve automatically",
+          "status": "COMPLETED",
+          "publicMessage": "Approved: we'll pay {{ steps.damage.output.estimate | minus: steps.policy.output.deductible | atLeast: 0 | usd }} after your {{ steps.policy.output.deductible | usd }} deductible.",
+          "outputs": {
+            "decision": {
+              "outcome": "approved",
+              "by": "auto",
+              "approvedAmount": "{{ steps.damage.output.estimate }}"
+            }
+          }
+        },
+        {
+          "id": "email_auto",
+          "type": "notify",
+          "name": "Email the customer",
+          "connection": "email",
+          "to": "{{ input.email }}",
+          "subject": "Claim #{{ run.number }} approved",
+          "text": "Hi {{ input.fullName }}, your claim is approved. We'll pay {{ steps.damage.output.estimate | minus: steps.policy.output.deductible | atLeast: 0 | usd }} for your repair."
+        }
+      ],
+      "else": [
+        {
+          "id": "review",
+          "type": "human_review",
+          "name": "Adjuster review",
+          "assignee": "Adjuster",
+          "form": "http://localhost:3001/hackathon/demo/review.html",
+          "prefill": {
+            "claimReference": "#{{ run.number }} ({{ submission.submissionId }})",
+            "claimantName": "{{ input.fullName }}",
+            "email": "{{ input.email }}",
+            "policyNumber": "{{ input.policyNumber }}",
+            "policySummary": "{{ steps.policy.output.status | default: 'not found' }}, {{ steps.policy.output.vehicle | default: 'unknown vehicle' }}, {{ steps.policy.output.deductible | usd }} deductible",
+            "incidentDate": "{{ input.incidentDate }}",
+            "description": "{{ input.description }}",
+            "assessmentSummary": "{{ steps.damage.output.summary }}",
+            "assessmentEstimate": "{{ steps.damage.output.estimate }}",
+            "assessmentSource": "{{ steps.damage.source.label }}",
+            "fraudSummary": "{{ steps.acme_fraud_check.output.decision }} (confidence {{ steps.acme_fraud_check.output.confidence }}): {{ steps.acme_fraud_check.output.summary }}",
+            "reviewReasons": "{{ steps.route.output.reasons | join: '\\n' }}",
+            "photoLinks": "{{ input.photos | map: 'url' | join: '\\n' }}",
+            "approvedAmount": "{{ steps.damage.output.estimate }}"
+          },
+          "publicMessage": "An adjuster is reviewing your claim. We will update you here.",
+          "notify": {
+            "connection": "slack",
+            "to": "Adjusters",
+            "subject": "Claim #{{ run.number }} needs review: {{ steps.damage.output.estimate | usd }}, {{ steps.acme_fraud_check.output.decision | replace: '_', ' ' }}",
+            "text": "*Claim #{{ run.number }} needs review*: {{ steps.damage.output.estimate | usd }}, {{ steps.acme_fraud_check.output.decision | replace: '_', ' ' }}\nEstimate: {{ steps.damage.output.summary }} ({{ steps.damage.source.label }})\nAcme Fraud Check: {{ steps.acme_fraud_check.output.summary }}\nWhy: {{ steps.route.output.reasons | join: '; ' }}",
+            "linkText": "Review claim"
+          },
+          "decisionField": "decision",
+          "ackMessage": "Decision recorded.",
+          "on": {
+            "approve": [
+              {
+                "id": "approve_review",
+                "type": "update_status",
+                "name": "Approve",
+                "status": "COMPLETED",
+                "publicMessage": "Approved: {{ review.data.approvedAmount | default: steps.damage.output.estimate | usd }} repair estimate. We'll pay {{ review.data.approvedAmount | default: steps.damage.output.estimate | minus: steps.policy.output.deductible | atLeast: 0 | usd }} after your {{ steps.policy.output.deductible | usd }} deductible.",
+                "outputs": {
+                  "decision": {
+                    "outcome": "approved",
+                    "by": "adjuster",
+                    "approvedAmount": "{{ review.data.approvedAmount | default: steps.damage.output.estimate }}",
+                    "notes": "{{ review.data.adjusterNotes }}"
+                  }
+                }
+              },
+              {
+                "id": "email_approved",
+                "type": "notify",
+                "name": "Email the customer",
+                "connection": "email",
+                "to": "{{ input.email }}",
+                "subject": "Claim #{{ run.number }} approved",
+                "text": "Hi {{ input.fullName }}, your claim is approved. We'll pay {{ review.data.approvedAmount | default: steps.damage.output.estimate | minus: steps.policy.output.deductible | atLeast: 0 | usd }} for your repair."
+              }
+            ],
+            "reject": [
+              {
+                "id": "reject_review",
+                "type": "update_status",
+                "name": "Reject",
+                "status": "REJECTED",
+                "publicMessage": "Your claim was not approved. We have emailed you the details.",
+                "outputs": {
+                  "decision": {
+                    "outcome": "rejected",
+                    "by": "adjuster",
+                    "notes": "{{ review.data.adjusterNotes }}"
+                  }
+                }
+              },
+              {
+                "id": "email_rejected",
+                "type": "notify",
+                "name": "Email the customer",
+                "connection": "email",
+                "to": "{{ input.email }}",
+                "subject": "Claim #{{ run.number }} update",
+                "text": "{{ review.data.adjusterNotes | default: 'Your claim was not approved.' }}"
+              }
+            ],
+            "request_more_info": [
+              {
+                "id": "more_info",
+                "type": "update_status",
+                "name": "Ask for more information",
+                "status": "AWAITING_INPUT",
+                "publicMessage": "We need a bit more information. Please check your email.",
+                "outputs": {
+                  "decision": {
+                    "outcome": "more_info_requested",
+                    "by": "adjuster",
+                    "notes": "{{ review.data.adjusterNotes }}"
+                  }
+                }
+              },
+              {
+                "id": "email_more_info",
+                "type": "notify",
+                "name": "Email the customer",
+                "connection": "email",
+                "to": "{{ input.email }}",
+                "subject": "Claim #{{ run.number }}: we need more information",
+                "text": "{{ review.data.adjusterNotes }}"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "case",
+      "type": "create_record",
+      "name": "Create Salesforce case",
+      "connection": "salesforce",
+      "object": "Case",
+      "fields": {
+        "Subject": "Auto claim #{{ run.number }}: {{ input.fullName }}",
+        "Description": "{{ input.description }}",
+        "Origin": "Web form",
+        "Status": "New",
+        "Outcome__c": "{{ review.data.decision | default: 'auto-approved' }}",
+        "Policy_Number__c": "{{ input.policyNumber }}",
+        "Estimate__c": "{{ steps.damage.output.estimate }}",
+        "Fraud_Risk__c": "{{ steps.acme_fraud_check.output.decision }}"
+      }
+    }
+  ]
+}

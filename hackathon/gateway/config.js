@@ -1,17 +1,18 @@
 /*
- * Automation config. Form definitions only reference an automationId; everything else lives
- * here. Secrets are never stored in this file: `secretRef` and `engineKeyRef` must be references
- * (`env:NAME`), and `target.url` may be one too, since engine webhook URLs often act as bearer
- * credentials. In production this is the Automation Config Store backed by a secrets manager.
+ * Config-file automations (config/automations.json) and helpers shared with app-created ones.
+ * Form definitions only reference an automationId. Secrets are never stored in the config file:
+ * `secretRef`, `engineKeyRef` and agent `credentialRef` must be references (`env:NAME`), and
+ * `target.url` may be one too, since engine webhook URLs often act as bearer credentials.
+ * App-created automations (automations.js) use `secret:<id>` references to the secret store.
  */
 const REF_PREFIX = 'env:';
 
-function isRef(value) {
+export function isEnvRef(value) {
   return typeof value === 'string' && value.startsWith(REF_PREFIX);
 }
 
 export function resolveRef(value, env) {
-  return isRef(value) ? env[value.slice(REF_PREFIX.length)] : value;
+  return isEnvRef(value) ? env[value.slice(REF_PREFIX.length)] : value;
 }
 
 export function normalizeFormPath(path) {
@@ -19,7 +20,7 @@ export function normalizeFormPath(path) {
 }
 
 /**
- * Validates the raw config. Throws on literal secrets or missing fields.
+ * Validates the config file. Throws on literal secrets or missing fields.
  * @param {{automations: Object<string, Object>}} config
  * @returns {Map<string, Object>}
  */
@@ -31,38 +32,26 @@ export function parseAutomations(config) {
       throw new Error(`${where}: target.url is required`);
     }
     ['secretRef', 'engineKeyRef'].forEach((field) => {
-      if (!isRef(automation[field])) {
+      if (!isEnvRef(automation[field])) {
         throw new Error(`${where}: ${field} must reference a secret (e.g. "env:NAME"), never contain one`);
+      }
+    });
+    Object.entries(automation.agents || {}).forEach(([agentId, agent]) => {
+      if (agent.credentialRef !== undefined && !isEnvRef(agent.credentialRef)) {
+        throw new Error(`${where}: agent "${agentId}" credentialRef must reference a secret (e.g. "env:NAME")`);
       }
     });
     automations.set(id, {
       enabled: true,
+      agents: {},
+      connections: [],
       ...automation,
       id,
+      source: 'config',
       forms: (automation.forms || []).map(normalizeFormPath),
     });
   });
   return automations;
-}
-
-/**
- * Resolves an automation and its secrets for one request.
- * @returns {Object|null} Automation with `url`, `secret` and `engineKey`, or null if unusable.
- */
-export function getAutomation(automations, id, env) {
-  const automation = automations.get(id);
-  if (!automation || automation.enabled === false) {
-    return null;
-  }
-  const url = resolveRef(automation.target.url, env);
-  const secret = resolveRef(automation.secretRef, env);
-  const engineKey = resolveRef(automation.engineKeyRef, env);
-  if (!url || !secret || !engineKey) {
-    return null;
-  }
-  return {
-    ...automation, url, secret, engineKey,
-  };
 }
 
 export function isFormAllowed(automation, formPath) {

@@ -1,10 +1,13 @@
 /*
- * Browser smoke test of the form block's workflow submit path, using Playwright from the
- * repository root's devDependencies (run `npm install` in the repository root first).
- *   Maya submits the claim form with photos → status tracker shows "In review"
- *   Ana opens the review link → prefilled review form → approves → both trackers show "Approved"
+ * Browser smoke test of the whole demo (Act 1 → Act 3), with Playwright from the repository
+ * root's devDependencies (run `npm install` in the repository root first).
+ *   Act 1  Raj, in the Form Automations app: checks connections, registers and tests Acme Fraud
+ *          Check, generates the workflow from the demo description, tests it, activates it.
+ *   Act 2  Maya submits the claim form with photos; her tracker shows "In review".
+ *   Act 3  Ana opens the review link from the mock Slack, approves; Maya's tracker shows "Approved".
  * Usage: npm run smoke:browser [-- --headed] [-- --screenshots=<dir>]
  */
+/* global document */
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,6 +21,7 @@ import { testEnvironment } from './smoke.js';
 
 const screenshotDir = process.argv.find((a) => a.startsWith('--screenshots='))?.split('=')[1];
 const log = (message) => console.log(`  ✔ ${message}`); // eslint-disable-line no-console
+const RULES_LABEL = 'Rule-based estimator (no AI)';
 
 async function capture(page, name) {
   if (!screenshotDir) return;
@@ -25,84 +29,178 @@ async function capture(page, name) {
   await page.screenshot({ path: join(screenshotDir, `${name}.png`), fullPage: true });
 }
 
-async function run(env) {
+function trackErrors(page, name, errors) {
+  // the form block requests components/file/file.css, which doesn't exist (rejects with an Event)
+  page.on('pageerror', (e) => e.message !== 'Event' && errors.push(`${name}: ${e.message}`));
+}
+
+async function assertNoSecrets(page, env) {
+  const html = await page.content();
+  ['ACME_FRAUD_API_KEY', 'MOCK_SLACK_WEBHOOK_TOKEN', 'MOCK_EMAIL_API_KEY', 'MOCK_SALESFORCE_TOKEN', 'SECRETS_MASTER_KEY']
+    .forEach((name) => assert.ok(!html.includes(env[name]), `${name} must never reach the browser`));
+}
+
+async function actOne(browser, env, errors) {
   const web = `http://localhost:${env.DEMO_WEB_PORT}`;
-  const browser = await chromium.launch({ headless: !process.argv.includes('--headed') });
-  const errors = [];
-  try {
-    const maya = await browser.newPage({ viewport: { width: 480, height: 1000 } });
-    // ignore the rejected request for components/file/file.css, which doesn't exist
-    maya.on('pageerror', (e) => e.message !== 'Event' && errors.push(`claim page: ${e.message}`));
-    await maya.goto(`${web}/hackathon/demo/claim.html`);
-    await maya.waitForSelector('form[data-submit-type="workflow"]:not(.loading)');
-    await maya.fill('#fullName', 'Maya Lopez');
-    await maya.fill('#email', 'maya@example.com');
-    await maya.fill('#policyNumber', 'P-88231');
-    await maya.focus('#incidentDate');
-    await maya.fill('#incidentDate', new Date().toISOString().slice(0, 10));
-    await maya.locator('#incidentDate').blur();
-    await maya.fill('#description', 'Rear-ended at a traffic light. The rear bumper is dented and the tail light is cracked.');
-    await maya.setInputFiles('#photos', ['bumper-1.svg', 'bumper-2.svg'].map((f) => join(HACKATHON_DIR, 'demo/photos', f)));
-    await capture(maya, '1-claim-form');
-    await maya.click('#submit');
+  const raj = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  trackErrors(raj, 'app', errors);
+  await raj.goto(`${web}/tools/form-automations.html#token=${env.ADMIN_DEV_TOKEN}`);
+  await raj.waitForSelector('[data-table="automations"]');
+  assert.equal(new URL(raj.url()).hash, '#automations', 'the token is removed from the URL');
 
-    await maya.waitForSelector('.workflow-status[data-status="IN_REVIEW"]', { timeout: 20000 });
-    assert.equal(await maya.isVisible('form[data-workflow-state="submitted"]'), false, 'submitted form is hidden');
-    const states = await maya.$$eval('.workflow-status-step', (steps) => steps.map((s) => s.dataset.state));
-    assert.deepEqual(states, ['done', 'done', 'current', 'pending']);
-    await capture(maya, '2-claim-in-review');
-    log('claim form submitted, tracker shows "In review"');
+  await raj.click('a[href="#connections"]');
+  await raj.waitForSelector('[data-connection="slack"]');
+  const cards = await Promise.all(['slack', 'email', 'salesforce'].map((id) => raj.textContent(`[data-connection="${id}"]`)));
+  cards.forEach((text) => assert.match(text, /Connected.*Acme admin/s));
+  assert.match(await raj.textContent('[data-panel="llm"]'), /Not configured/);
+  await assertNoSecrets(raj, env);
+  await capture(raj, '1a-connections');
+  log('Act 1: connections are connected by Acme admin and shown masked');
 
-    const { messages } = await (await fetch(`http://localhost:${env.SIM_PORT}/api/inbox`)).json();
-    const reviewLink = messages.find((m) => m.channel === 'slack').link;
-    const ana = await browser.newPage({ viewport: { width: 900, height: 1400 } });
-    ana.on('pageerror', (e) => e.message !== 'Event' && errors.push(`review page: ${e.message}`));
-    await ana.goto(reviewLink);
-    await ana.waitForSelector('form[data-submit-type="workflow"]:not(.loading)');
-    await ana.waitForFunction(() => document.querySelector('#aiEstimate')?.value === '3400');
-    assert.match(await ana.inputValue('#claimReference'), /^#1042 /);
-    assert.equal((await ana.inputValue('#photoLinks')).split('\n').length, 2);
-    await ana.check('#decision input[value="approve"]');
-    await ana.fill('#approvedAmount', '3150');
-    await ana.fill('#adjusterNotes', 'Body shop quote verified.');
-    await capture(ana, '3-review-form');
-    await ana.click('#submit');
-    await ana.waitForSelector('.workflow-status[data-status="COMPLETED"]', { timeout: 20000 });
-    assert.equal(await ana.textContent('[data-step="completed"] .workflow-status-label'), 'Decision recorded');
-    log('review form prefilled from the resume link and submitted');
+  await raj.click('a[href="#agents"]');
+  await raj.click('[data-suggestion="Acme Fraud Check"] button');
+  await raj.fill('[data-panel="register-agent"] input[type="password"]', env.ACME_FRAUD_API_KEY);
+  await capture(raj, '1b-register-agent');
+  await raj.click('[data-panel="register-agent"] .fa-button-primary');
+  await raj.waitForSelector('[data-agent]');
+  assert.match(await raj.textContent('[data-agent]'), /check_claim_fraud/);
+  await raj.click('[data-agent] .fa-button-primary');
+  await raj.click('[data-panel="agent-test"] .fa-button-primary');
+  await raj.waitForSelector('.fa-test-result .fa-badges');
+  const testResult = await raj.textContent('.fa-test-result');
+  assert.match(testResult, /decision: low_risk.*confidence: 0\.91.*Follows the agent task contract/s);
+  await assertNoSecrets(raj, env);
+  await capture(raj, '1b-agent-test');
+  log('Act 1: Acme Fraud Check registered over MCP, tool discovered, test call returned low_risk (0.91)');
 
-    await maya.waitForSelector('.workflow-status[data-status="COMPLETED"]', { timeout: 20000 });
-    const message = await maya.textContent('.workflow-status-message');
-    assert.match(message, /We'll pay \$2,650/);
-    assert.equal(await maya.textContent('[data-step="completed"] .workflow-status-label'), 'Approved');
-    await capture(maya, '4-claim-approved');
-    log(`claim tracker shows "Approved": ${message}`);
+  await raj.click('a[href="#automations"]');
+  await raj.click('text=New automation');
+  await raj.click('[data-form="/hackathon/demo/forms/claim.json"] .fa-button-primary');
+  await raj.click('text=Use the demo description');
+  await raj.click('text=Generate workflow');
+  await raj.waitForSelector('[data-generated-by="template"]');
+  assert.match(await raj.textContent('[data-generated-by]'), /Generated by rules \(no AI\)/);
+  assert.match(await raj.textContent('.fa-sentences'), /PDF attachments aren't supported yet/);
+  assert.equal(await raj.$$eval('[data-table="mapping"] select', (s) => s.filter((x) => !x.value).length), 0, 'all fields mapped');
+  await capture(raj, '1c-generated');
+  await raj.click('text=Save draft and continue');
+  await raj.waitForSelector('[data-list="requirements"]');
+  assert.equal(await raj.$$eval('[data-list="requirements"] li.missing', (l) => l.length), 0);
+  await raj.click('text=Continue to test');
+  await raj.click('text=Run test');
+  await raj.waitForFunction(() => document.querySelector('.fa-test-run')?.textContent.includes('Waiting at'), null, { timeout: 20000 });
+  assert.match(await raj.textContent('.fa-test-run'), new RegExp(RULES_LABEL.replace(/[()]/g, '\\$&')));
+  await capture(raj, '1c-test-run');
+  log('Act 1: workflow generated from text by the rule-based template (labeled no AI), test run reached the review step');
 
-    const reused = await browser.newPage();
-    await reused.goto(reviewLink);
-    await reused.waitForSelector('form[data-workflow-state="unavailable"]');
-    assert.match(await reused.textContent('.error-message'), /expired or has already been used/);
-    await reused.goto(`${web}/hackathon/demo/review.html`);
-    await reused.waitForSelector('form[data-workflow-state="unavailable"]');
-    assert.match(await reused.textContent('.error-message'), /only be opened from a review link/);
-    log('used and missing resume links are explained');
-    assert.deepEqual(errors, []);
-  } finally {
-    await browser.close();
-  }
+  await raj.click('text=Continue to activate');
+  await raj.click('.fa-wizard-body .fa-button-primary');
+  await raj.waitForSelector('[data-state="activated"]');
+  await capture(raj, '1d-activated');
+  const automationId = await raj.$eval('[data-state="activated"] a[href^="#automations/"]', (a) => a.getAttribute('href').split('/')[1]);
+  const served = await (await fetch(`${web}/hackathon/demo/forms/claim.json`)).json();
+  assert.equal(served.properties['fd:submit'].workflow.automationId, automationId);
+  log(`Act 1: activated; the claim form now submits to ${automationId}`);
+  return { raj, automationId };
+}
+
+async function actTwoAndThree(browser, env, errors) {
+  const web = `http://localhost:${env.DEMO_WEB_PORT}`;
+  const maya = await browser.newPage({ viewport: { width: 480, height: 1000 } });
+  trackErrors(maya, 'claim page', errors);
+  await maya.goto(`${web}/hackathon/demo/claim.html`);
+  await maya.waitForSelector('form[data-submit-type="workflow"]:not(.loading)');
+  await maya.fill('#fullName', 'Maya Lopez');
+  await maya.fill('#email', 'maya@example.com');
+  await maya.fill('#policyNumber', 'P-88231');
+  await maya.focus('#incidentDate');
+  await maya.fill('#incidentDate', new Date().toISOString().slice(0, 10));
+  await maya.locator('#incidentDate').blur();
+  await maya.fill('#description', 'Rear-ended at a traffic light. The rear bumper is dented and the tail light is cracked.');
+  await maya.setInputFiles('#photos', ['bumper-1.svg', 'bumper-2.svg'].map((f) => join(HACKATHON_DIR, 'demo/photos', f)));
+  const submittedAt = Date.now() - 1000;
+  await capture(maya, '2-claim-form');
+  await maya.click('#submit');
+  await maya.waitForSelector('.workflow-status[data-status="IN_REVIEW"]', { timeout: 20000 });
+  const states = await maya.$$eval('.workflow-status-step', (steps) => steps.map((s) => s.dataset.state));
+  assert.deepEqual(states, ['done', 'done', 'current', 'pending']);
+  assert.equal(await maya.textContent('[data-step="processing"] .workflow-status-label'), 'Automated review');
+  await capture(maya, '2-claim-in-review');
+  log('Act 2: Maya submitted the claim; her tracker shows "In review"');
+
+  const { slack } = await (await fetch(`${env.MOCKS_URL}/api/messages`)).json();
+  const message = slack.find((m) => Date.parse(m.at) >= submittedAt && !m.text.startsWith('[TEST]'));
+  assert.match(message.text, /needs review\*: \$3,400, low risk/);
+  const inbox = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  await inbox.goto(env.MOCKS_URL);
+  await capture(inbox, '3-slack');
+
+  const ana = await browser.newPage({ viewport: { width: 900, height: 1400 } });
+  trackErrors(ana, 'review page', errors);
+  await ana.goto(message.link);
+  await ana.waitForSelector('form[data-submit-type="workflow"]:not(.loading)');
+  await ana.waitForFunction(() => document.querySelector('#assessmentEstimate')?.value === '3400');
+  assert.equal(await ana.inputValue('#assessmentSource'), RULES_LABEL);
+  assert.match(await ana.inputValue('#fraudSummary'), /^low_risk \(confidence 0\.91\)/);
+  assert.equal((await ana.inputValue('#photoLinks')).split('\n').length, 2);
+  await ana.check('#decision input[value="approve"]');
+  await ana.fill('#approvedAmount', '3150');
+  await ana.fill('#adjusterNotes', 'Body shop quote verified.');
+  await capture(ana, '3-review-form');
+  await ana.click('#submit');
+  await ana.waitForSelector('.workflow-status[data-status="COMPLETED"]', { timeout: 20000 });
+  assert.equal(await ana.textContent('[data-step="completed"] .workflow-status-label'), 'Decision recorded');
+  log('Act 3: Ana opened the prefilled review form from Slack (assessment labeled rule-based, no AI) and approved');
+
+  await maya.waitForSelector('.workflow-status[data-status="COMPLETED"]', { timeout: 20000 });
+  assert.match(await maya.textContent('.workflow-status-message'), /We'll pay \$2,650/);
+  assert.equal(await maya.textContent('[data-step="completed"] .workflow-status-label'), 'Approved');
+  await capture(maya, '3-claim-approved');
+  await inbox.reload();
+  assert.match(await inbox.textContent('#email'), /approved/);
+  assert.match(await inbox.textContent('#salesforce'), /Auto claim #\d+: Maya Lopez/);
+  await capture(inbox, '3-email-and-salesforce');
+  log('Act 3: Maya\'s tracker shows "Approved"; approval email and Salesforce case created');
+
+  const reused = await browser.newPage();
+  await reused.goto(message.link);
+  await reused.waitForSelector('form[data-workflow-state="unavailable"]');
+  assert.match(await reused.textContent('.error-message'), /expired or has already been used/);
+  await reused.goto(`${web}/hackathon/demo/review.html`);
+  await reused.waitForSelector('form[data-workflow-state="unavailable"]');
+  assert.match(await reused.textContent('.error-message'), /only be opened from a review link/);
+  log('used and missing review links are explained');
+}
+
+async function checkRuns(raj) {
+  await raj.click('a[href="#runs"]');
+  await raj.waitForSelector('[data-table="runs"]');
+  await raj.click('[data-table="runs"] tbody tr:has-text("submission"):not(:has-text("test")) a');
+  await raj.waitForSelector('.fa-timeline .fa-trace');
+  const timeline = await raj.textContent('.fa-timeline');
+  assert.match(timeline, /Rule-based estimator \(no AI\)/);
+  assert.match(timeline, /Adjuster review: decision received/);
+  await capture(raj, '4-run-timeline');
+  log('Runs: the claim\'s timeline shows each step and what it ran on');
 }
 
 const dataDir = mkdtempSync(join(tmpdir(), 'forms-workflow-browser-'));
-const env = { ...testEnvironment(dataDir), SIM_STEP_DELAY_MS: '300' };
+const env = testEnvironment(dataDir);
 const children = startServices({ env, quiet: !process.argv.includes('--verbose') });
+const browser = await chromium.launch({ headless: !process.argv.includes('--headed') });
+const errors = [];
 try {
   await waitForServices(env);
-  await run(env);
+  const { raj } = await actOne(browser, env, errors);
+  await actTwoAndThree(browser, env, errors);
+  await checkRuns(raj);
+  assert.deepEqual(errors, []);
   console.log('Browser smoke test passed.'); // eslint-disable-line no-console
 } catch (e) {
   console.error('Browser smoke test failed:', e); // eslint-disable-line no-console
   process.exitCode = 1;
 } finally {
+  await browser.close();
   stopServices(children);
   rmSync(dataDir, { recursive: true, force: true });
 }

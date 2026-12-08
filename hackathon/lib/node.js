@@ -1,5 +1,9 @@
 // Node-only helpers shared by the local services.
-import { existsSync } from 'node:fs';
+import {
+  existsSync, mkdirSync, readFileSync, renameSync, writeFileSync,
+} from 'node:fs';
+import http from 'node:http';
+import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const HACKATHON_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -55,4 +59,45 @@ export function createLogger(name) {
     // eslint-disable-next-line no-console
     console.log(`${time} [${name}] ${message}${details ? ` ${JSON.stringify(details)}` : ''}`);
   };
+}
+
+/**
+ * Serves a Web-standard handler (Request → Response) with node:http.
+ */
+export function serveHandler(handle, {
+  port, log, maxBodyBytes = 25 * 1024 * 1024, onListen,
+}) {
+  return http.createServer(async (req, res) => {
+    try {
+      const body = ['GET', 'HEAD', 'OPTIONS'].includes(req.method) ? undefined : await readBody(req, maxBodyBytes);
+      const headers = new Headers();
+      Object.entries(req.headers).forEach(([name, value]) => {
+        if (typeof value === 'string') headers.set(name, value);
+      });
+      const request = new Request(new URL(req.url, `http://${req.headers.host || 'localhost'}`), {
+        method: req.method, headers, body,
+      });
+      const response = await handle(request);
+      res.writeHead(response.status, Object.fromEntries(response.headers));
+      res.end(Buffer.from(await response.arrayBuffer()));
+    } catch (e) {
+      if (e.status !== 413) log('request failed', { message: e.message });
+      sendJson(res, e.status || 500, { error: e.status === 413 ? 'payload_too_large' : 'internal_error' });
+    }
+  }).listen(port, bindHost(), onListen);
+}
+
+export function readJsonFile(path, fallback) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch (e) {
+    return fallback;
+  }
+}
+
+export function writeJsonFile(path, value) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, JSON.stringify(value, null, 2));
+  renameSync(tmp, path);
 }

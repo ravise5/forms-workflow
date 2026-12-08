@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createGateway } from '../gateway/handler.js';
 import MemoryStore from '../gateway/store.js';
+import { generateKey } from '../lib/crypto-box.js';
 import { generateSecret, verify } from '../lib/webhooks.js';
 
 const ENV = {
@@ -11,6 +12,7 @@ const ENV = {
   HOOK_SECRET: generateSecret(),
   ENGINE_KEY: 'engine-key',
   DELIVERY_RETRY_BASE_MS: '1',
+  SECRETS_MASTER_KEY: generateKey(),
 };
 
 const CONFIG = {
@@ -28,11 +30,11 @@ const CONFIG = {
 
 const CLAIM_REF = btoa('/forms/claim.json');
 
-function setup({ respond = () => new Response('{"executionId":"exec_1"}', { status: 202 }), env = {} } = {}) {
+async function setup({ respond = () => new Response('{"executionId":"exec_1"}', { status: 202 }), env = {} } = {}) {
   const deliveries = [];
   const pending = [];
   const store = new MemoryStore();
-  const gateway = createGateway({
+  const gateway = await createGateway({
     config: CONFIG,
     store,
     env: { ...ENV, ...env },
@@ -73,7 +75,7 @@ async function submitClaim(ctx) {
 }
 
 test('delivers a signed CloudEvent with attachment URLs for a new submission', async () => {
-  const ctx = setup();
+  const ctx = await setup();
   const { submissionId, statusUrl } = await submitClaim(ctx);
 
   assert.equal(ctx.deliveries.length, 1);
@@ -103,7 +105,7 @@ test('delivers a signed CloudEvent with attachment URLs for a new submission', a
 });
 
 test('rejects submissions for unknown automations or forms not connected to them', async () => {
-  const ctx = setup();
+  const ctx = await setup();
   let response = await ctx.call(`/submit/${CLAIM_REF}?automationId=nope`, { method: 'POST', body: claimBody() });
   assert.equal(response.status, 404);
   response = await ctx.call(`/submit/${btoa('/forms/other')}?automationId=auto_test`, { method: 'POST', body: claimBody() });
@@ -111,13 +113,13 @@ test('rejects submissions for unknown automations or forms not connected to them
 });
 
 test('retries server errors and fails fast on client errors', async () => {
-  let ctx = setup({ respond: (n) => new Response('', { status: n < 3 ? 503 : 202 }) });
+  let ctx = await setup({ respond: (n) => new Response('', { status: n < 3 ? 503 : 202 }) });
   let { submissionId } = await submitClaim(ctx);
   assert.equal(ctx.deliveries.length, 3);
   assert.equal((await ctx.store.get(`submission:${submissionId}`)).status, 'DELIVERED');
   assert.equal(ctx.deliveries[0].init.headers['webhook-id'], ctx.deliveries[2].init.headers['webhook-id']);
 
-  ctx = setup({ respond: () => new Response('', { status: 404 }) });
+  ctx = await setup({ respond: () => new Response('', { status: 404 }) });
   ({ submissionId } = await submitClaim(ctx));
   assert.equal(ctx.deliveries.length, 1);
   const record = await ctx.store.get(`submission:${submissionId}`);
@@ -127,7 +129,7 @@ test('retries server errors and fails fast on client errors', async () => {
 });
 
 test('does not follow redirects from the target', async () => {
-  const ctx = setup({ respond: () => new Response('', { status: 307, headers: { location: 'http://169.254.169.254/' } }) });
+  const ctx = await setup({ respond: () => new Response('', { status: 307, headers: { location: 'http://169.254.169.254/' } }) });
   const { submissionId } = await submitClaim(ctx);
   assert.equal(ctx.deliveries.length, 1);
   const record = await ctx.store.get(`submission:${submissionId}`);
@@ -136,14 +138,14 @@ test('does not follow redirects from the target', async () => {
 });
 
 test('refuses non-HTTPS or private targets unless local targets are allowed', async () => {
-  const ctx = setup({ env: { HOOK_URL: 'http://127.0.0.1:8790/webhook' } });
+  const ctx = await setup({ env: { HOOK_URL: 'http://127.0.0.1:8790/webhook' } });
   const { submissionId } = await submitClaim(ctx);
   assert.equal(ctx.deliveries.length, 0);
   assert.equal((await ctx.store.get(`submission:${submissionId}`)).status, 'DELIVERY_FAILED');
 });
 
 test('does not let a late delivery receipt overwrite a status set by the engine', async () => {
-  const ctx = setup({
+  const ctx = await setup({
     respond: async (n, init) => {
       const { subject } = JSON.parse(init.body);
       await ctx.engine('PATCH', `/submissions/${subject}`, { status: 'PROCESSING' });
@@ -155,7 +157,7 @@ test('does not let a late delivery receipt overwrite a status set by the engine'
 });
 
 test('requires the automation engine key to update a submission', async () => {
-  const ctx = setup();
+  const ctx = await setup();
   const { submissionId } = await submitClaim(ctx);
   let response = await ctx.call(`/submissions/${submissionId}`, {
     method: 'PATCH', headers: { authorization: 'Bearer wrong' }, body: '{"status":"COMPLETED"}',
@@ -171,7 +173,7 @@ test('requires the automation engine key to update a submission', async () => {
 });
 
 test('resume links prefill a form once and emit submission.resumed', async () => {
-  const ctx = setup();
+  const ctx = await setup();
   const claim = await submitClaim(ctx);
   const link = await (await ctx.engine('POST', '/resume-links', {
     submissionId: claim.submissionId, formUrl: 'https://site.test/review?x=1', prefill: { aiEstimate: 3400 },
@@ -200,7 +202,7 @@ test('resume links prefill a form once and emit submission.resumed', async () =>
 });
 
 test('releases the resume link when the resumed submission cannot be delivered', async () => {
-  const ctx = setup({ respond: (n) => new Response('', { status: n === 1 ? 202 : 400 }) });
+  const ctx = await setup({ respond: (n) => new Response('', { status: n === 1 ? 202 : 400 }) });
   const claim = await submitClaim(ctx);
   const { token } = await (await ctx.engine('POST', '/resume-links', {
     submissionId: claim.submissionId, formUrl: 'https://site.test/review',
@@ -216,7 +218,7 @@ test('releases the resume link when the resumed submission cannot be delivered',
 test('expired resume links are refused', async () => {
   let now = Date.now();
   const store = new MemoryStore();
-  const gateway = createGateway({
+  const gateway = await createGateway({
     config: CONFIG, store, env: ENV, now: () => now, fetchImpl: async () => new Response('', { status: 202 }),
   });
   const call = (path, init) => gateway.handle(new Request(`https://gw.test/adobe/forms/af${path}`, init));
@@ -232,12 +234,12 @@ test('expired resume links are refused', async () => {
   assert.equal((await response.json()).error, 'resume_link_expired');
 });
 
-test('never accepts literal secrets in the automation config', () => {
+test('never accepts literal secrets in the automation config', async () => {
   const config = { automations: { a: { target: { url: 'https://x.test' }, secretRef: 'whsec_abc', engineKeyRef: 'env:K' } } };
-  assert.throws(() => createGateway({ config, store: new MemoryStore(), env: ENV }), /must reference a secret/);
+  await assert.rejects(createGateway({ config, store: new MemoryStore(), env: ENV }), /must reference a secret/);
 });
 
-test('refuses to start with a webhook secret that is not in Standard Webhooks format', () => {
+test('refuses to start with a webhook secret that is not in Standard Webhooks format', async () => {
   const env = { ...ENV, HOOK_SECRET: 'plain-shared-secret' };
-  assert.throws(() => createGateway({ config: CONFIG, store: new MemoryStore(), env }), /whsec_/);
+  await assert.rejects(createGateway({ config: CONFIG, store: new MemoryStore(), env }), /whsec_/);
 });

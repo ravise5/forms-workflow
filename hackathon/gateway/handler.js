@@ -1,21 +1,39 @@
 /*
- * Workflow gateway: a stand-in for the Forms Submission Service workflow consumer plus the
- * Status & Resume API. Written against Web APIs only (Request/Response, URL, Web Crypto,
- * fetch) so it can run in Node (see server.js) or be deployed as an edge worker.
+ * Workflow gateway: a stand-in for the Forms Submission Service workflow consumer, the Status &
+ * Resume API and the automation config API. Written against Web APIs only (Request/Response,
+ * URL, Web Crypto, fetch) so it can run in Node (see server.js) or be deployed as an edge worker.
  *
  * Routes (under /adobe/forms/af, mirroring the FSS path layout):
- *   POST  /submit/{formRef}?automationId=…  browser  new submission → submission.created
- *   POST  /submit/{formRef}?resume=…        browser  resumed submission → submission.resumed
- *   GET   /submissions/{id}/status?token=…  browser  public status
- *   PATCH /submissions/{id}                 engine   status, public message, outputs
- *   GET   /submissions/{id}/attachments/{a} signed   attachment download (expiring URL)
- *   POST  /resume-links                     engine   create a resume link with prefill
- *   GET   /resume/{token}                   browser  prefill for a resume form
+ *   POST  /submit/{formRef}?automationId=…   browser  new submission → submission.created
+ *   POST  /submit/{formRef}?resume=…         browser  resumed submission → submission.resumed
+ *   GET   /submissions/{id}/status?token=…   browser  public status
+ *   PATCH /submissions/{id}                  engine   status, public message, outputs
+ *   GET   /submissions/{id}/attachments/{a}  signed   attachment download (expiring URL)
+ *   POST  /resume-links                      engine   create a resume link with prefill
+ *   GET   /resume/{token}                    browser  prefill for a resume form
+ *   POST  /agents/{id}/invoke                engine   call a registered agent (agent task contract)
+ *   POST  /connections/{id}/actions/{action} engine   use a connection (notify, create_record)
+ *   *     /admin/...                         admin    config API for the Form Automations app
+ * Engine calls use the engine key of the automation that owns the submission.
  */
-import { bytesToBase64, isWebhookSecret, signHeaders } from '../lib/webhooks.js';
+import { createLlm } from '../lib/llm.js';
+import { own } from '../lib/own.js';
+import { isWebhookSecret, signHeaders } from '../lib/webhooks.js';
+import { createAdminApi } from './admin.js';
+import { callAgent, checkTaskRequest, createAgents } from './agents.js';
+import { createAuthenticator } from './auth.js';
+import { createAutomations } from './automations.js';
+import { checkTargetUrl, isFormAllowed, normalizeFormPath } from './config.js';
+import { createConnections } from './connections.js';
+import { createEngineAdapter } from './engines/index.js';
+import { createGenerator } from './generator/index.js';
 import {
-  checkTargetUrl, getAutomation, isFormAllowed, normalizeFormPath, parseAutomations, resolveRef,
-} from './config.js';
+  base64Url, bearerToken, HttpError, hmac, iso, isPlainObject, json, randomId, readJson, safeEqual,
+  sha256, sleep,
+} from './http.js';
+import { createSecretStore } from './secrets.js';
+
+export { HttpError } from './http.js';
 
 export const API_PREFIX = '/adobe/forms/af';
 
@@ -24,57 +42,7 @@ export const STATUSES = ['QUEUED', 'DELIVERED', 'PROCESSING', 'AWAITING_INPUT', 
 const ENGINE_STATUSES = ['PROCESSING', 'AWAITING_INPUT', 'IN_REVIEW', 'COMPLETED', 'REJECTED', 'FAILED'];
 const MAX_RESUME_TTL_SECONDS = 7 * 24 * 3600;
 const MAX_FILES = 20;
-const ID_ALPHABET = '0123456789abcdefghijklmnopqrstuvwxyz';
-const encoder = new TextEncoder();
-
-export class HttpError extends Error {
-  constructor(status, code, message) {
-    super(message);
-    this.status = status;
-    this.code = code;
-  }
-}
-
-const iso = (ms) => new Date(ms).toISOString();
-const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
-
-function base64Url(bytes) {
-  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function randomId(prefix, length = 20) {
-  const bytes = crypto.getRandomValues(new Uint8Array(length));
-  return `${prefix}_${Array.from(bytes, (b) => ID_ALPHABET[b % ID_ALPHABET.length]).join('')}`;
-}
-
-async function hmac(secret, message) {
-  const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  return base64Url(await crypto.subtle.sign('HMAC', key, encoder.encode(message)));
-}
-
-async function sha256(message) {
-  return base64Url(await crypto.subtle.digest('SHA-256', encoder.encode(message)));
-}
-
-function safeEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
-    return false;
-  }
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    // eslint-disable-next-line no-bitwise
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-function json(status, body, headers = {}) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers },
-  });
-}
+const MAX_AUDIT = 100;
 
 function transition(record, status, at, { onlyFrom } = {}) {
   if (onlyFrom && !onlyFrom.includes(record.status)) {
@@ -136,21 +104,11 @@ function parseJsonPart(value, name) {
   }
 }
 
-async function readJson(request) {
-  try {
-    const body = await request.json();
-    if (!isPlainObject(body)) throw new Error('not an object');
-    return body;
-  } catch (e) {
-    throw new HttpError(400, 'invalid_body', 'Expected a JSON object');
-  }
-}
-
 /**
  * Reads a submission body: multipart (af-core default: `data`, `submitMetadata` and one part
  * per file named `/{field}/{fileName}`) or JSON (`{data, submitMetadata}`).
  */
-async function readSubmission(request) {
+export async function readSubmission(request) {
   const type = (request.headers.get('content-type') || '').toLowerCase();
   let data;
   let submitMetadata;
@@ -196,36 +154,33 @@ function decodeFormRef(ref) {
 
 /**
  * @param {Object} options
- * @param {Object} options.config - Parsed automations config (see config/automations.json)
+ * @param {Object} options.config - Config-file automations (config/automations.json)
  * @param {Object} options.store - Storage, see store.js
  * @param {Object} options.env - Environment (secrets referenced by the config, settings)
- * @param {Function} [options.fetchImpl] - fetch used for webhook deliveries
+ * @param {Function} [options.fetchImpl] - fetch used for outgoing calls
+ * @param {Object} [options.engine] - Engine adapter (default: from ENGINE_TYPE)
+ * @param {Object|null} [options.llm] - LLM provider (default: from LLM_* env)
  * @param {Function} [options.now] - Clock, in ms
  * @param {Function} [options.log] - Logger: log(message, details)
  * @param {Function} [options.waitUntil] - Keeps background work (deliveries) alive
  */
-export function createGateway({
+export async function createGateway({
   config,
   store,
   env = {},
   fetchImpl = (...args) => fetch(...args),
+  engine,
+  llm,
   now = () => Date.now(),
   log = () => {},
   waitUntil = (promise) => {
     promise.catch((e) => log('background task failed', { message: e.message }));
   },
 }) {
-  const automations = parseAutomations(config);
   const signingSecret = env.GATEWAY_SIGNING_SECRET;
   if (!signingSecret) {
     throw new Error('GATEWAY_SIGNING_SECRET is required');
   }
-  automations.forEach(({ id, secretRef }) => {
-    const secret = resolveRef(secretRef, env);
-    if (secret && !isWebhookSecret(secret)) {
-      throw new Error(`automation "${id}": the webhook secret must use the Standard Webhooks format "whsec_<base64>"`);
-    }
-  });
   const settings = {
     allowLocalTargets: env.GATEWAY_ALLOW_LOCAL_TARGETS === 'true',
     corsOrigins: (env.CORS_ALLOWED_ORIGINS || '*').split(',').map((o) => o.trim()),
@@ -234,6 +189,25 @@ export function createGateway({
     retryBaseMs: Number(env.DELIVERY_RETRY_BASE_MS || 1000),
     timeoutMs: Number(env.DELIVERY_TIMEOUT_MS || 10000),
   };
+  const checkUrl = (url) => checkTargetUrl(url, { allowLocal: settings.allowLocalTargets });
+  const secrets = await createSecretStore({ store, masterKey: env.SECRETS_MASTER_KEY, now });
+  const automations = createAutomations({
+    config, store, secrets, env,
+  });
+  await Promise.all(automations.staticIds().map(async (id) => {
+    const { secret } = await automations.resolve(id);
+    if (secret && !isWebhookSecret(secret)) {
+      throw new Error(`automation "${id}": the webhook secret must use the Standard Webhooks format "whsec_<base64>"`);
+    }
+  }));
+  const agents = createAgents({
+    store, secrets, checkUrl, fetchImpl, now,
+  });
+  const connections = createConnections({
+    store, secrets, checkUrl, fetchImpl, now,
+  });
+  const engineAdapter = engine || createEngineAdapter(env, { fetchImpl });
+  const llmProvider = llm === undefined ? createLlm(env, { fetchImpl }) : llm;
 
   const publicBase = (request) => `${(env.GATEWAY_PUBLIC_URL || new URL(request.url).origin).replace(/\/$/, '')}${API_PREFIX}`;
   const statusToken = (id) => hmac(signingSecret, `status:${id}`);
@@ -293,6 +267,7 @@ export function createGateway({
           self: `${base}/submissions/${record.id}`,
           status: await statusUrl(base, record.id),
         },
+        ...(record.test && { test: true }),
       },
     };
   }
@@ -300,9 +275,9 @@ export function createGateway({
   async function attemptDelivery(automation, event, body) {
     try {
       const headers = {
-        'content-type': automation.target.contentType || 'application/json',
+        'content-type': automation.target?.contentType || 'application/json',
         'idempotency-key': event.data.submissionId,
-        'user-agent': 'aem-forms-workflow-gateway/0.1',
+        'user-agent': 'aem-forms-workflow-gateway/0.2',
         ...await signHeaders(automation.secret, { id: event.id, body, now: now() }),
       };
       // redirects are not followed: they could lead to targets that bypass checkTargetUrl
@@ -334,7 +309,7 @@ export function createGateway({
 
   async function attemptAll(key, event, automation) {
     const body = JSON.stringify(event);
-    const blocked = checkTargetUrl(automation.url, { allowLocal: settings.allowLocalTargets });
+    const blocked = checkUrl(automation.url);
     if (blocked) {
       return { ok: false, error: blocked };
     }
@@ -357,13 +332,29 @@ export function createGateway({
     return outcome;
   }
 
+  // Test runs go straight to the engine adapter (the workflow may not be active yet).
+  async function attemptTestRun(key, event, automation) {
+    try {
+      const { runId } = await engineAdapter.testRun(automation.engine.workflowId, event);
+      await store.update(key, (r) => ({
+        ...r,
+        delivery: {
+          eventId: event.id, attempts: 1, lastStatus: 202, lastError: null, via: 'engine-test',
+        },
+      }));
+      return { ok: true, status: 202, executionRef: runId };
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  }
+
   // At-least-once delivery with exponential back-off; 4xx (except 408/429) fails fast.
   // If a resumed submission can't be delivered, its resume link is released so it can be resent.
-  async function deliver(submissionId, event, automation, { resumeKey } = {}) {
+  async function deliver(submissionId, event, automation, { resumeKey, test = false } = {}) {
     const key = `submission:${submissionId}`;
     let outcome;
     try {
-      outcome = await attemptAll(key, event, automation);
+      outcome = test ? await attemptTestRun(key, event, automation) : await attemptAll(key, event, automation);
     } catch (e) {
       outcome = { ok: false, error: e.message };
     }
@@ -374,13 +365,14 @@ export function createGateway({
         r.executionRef = r.executionRef || outcome.executionRef;
         return transition(r, 'DELIVERED', at, { onlyFrom: ['QUEUED'] });
       });
-      log(`delivered ${event.type}`, { submissionId, status: outcome.status, target: automation.url });
+      log(`delivered ${event.type}${test ? ' (test run)' : ''}`, { submissionId, status: outcome.status });
     } else {
       await store.update(key, (r) => {
         if (r.status !== 'QUEUED') return r;
         r.publicMessage = resumeKey
           ? "We couldn't pass this on to the workflow. Open your link again to resend it."
           : "We received your submission but couldn't start processing it yet.";
+        r.delivery = { ...r.delivery, lastError: r.delivery?.lastError || outcome.error };
         return transition(r, 'DELIVERY_FAILED', at);
       });
       if (resumeKey) {
@@ -390,6 +382,46 @@ export function createGateway({
       }
       log(`delivery failed for ${event.type}`, { submissionId, error: outcome.error });
     }
+    return outcome;
+  }
+
+  /**
+   * Stores a submission and builds its event.
+   * @returns {Promise<{record, event, base}>}
+   */
+  async function createSubmission({
+    request, automation, formPath, type, data, submitMetadata, files = [], original = null, test = false,
+  }) {
+    const id = randomId('sub');
+    const attachments = await saveAttachments(id, files);
+    const createdAt = iso(now());
+    const record = {
+      id,
+      type,
+      automationId: automation.id,
+      formPath,
+      resumeOf: original?.id || null,
+      executionRef: original?.executionRef || null,
+      status: 'QUEUED',
+      publicMessage: null,
+      outputs: {},
+      audit: [],
+      history: [{ status: 'QUEUED', at: createdAt }],
+      data: linkAttachments(data, attachments),
+      attachments,
+      locale: submitMetadata?.lang || null,
+      site: {
+        origin: request.headers.get('origin'),
+        hostname: request.headers.get('x-adobe-form-hostname'),
+      },
+      test: Boolean(test),
+      createdAt,
+      updatedAt: createdAt,
+      delivery: { attempts: 0 },
+    };
+    await store.put(`submission:${id}`, record);
+    const base = publicBase(request);
+    return { record, event: await buildEvent(record, automation, base), base };
   }
 
   async function loadResumeLink(token) {
@@ -409,13 +441,18 @@ export function createGateway({
 
   async function authorizeEngine(request, submissionId) {
     const record = typeof submissionId === 'string' ? await store.get(`submission:${submissionId}`) : null;
-    const automation = record && getAutomation(automations, record.automationId, env);
-    const header = request.headers.get('authorization') || '';
-    const key = header.startsWith('Bearer ') ? header.slice(7) : request.headers.get('x-api-key');
-    if (!automation || !safeEqual(key, automation.engineKey)) {
+    const automation = record && await automations.resolve(record.automationId);
+    const key = bearerToken(request) || request.headers.get('x-api-key');
+    if (!automation?.engineKey || !safeEqual(key, automation.engineKey)) {
       throw new HttpError(401, 'unauthorized', 'Invalid engine credentials');
     }
     return { record, automation };
+  }
+
+  async function addAudit(submissionId, entry) {
+    await store.update(`submission:${submissionId}`, (r) => ({
+      ...r, audit: [...(r.audit || []), { ...entry, at: iso(now()) }].slice(-MAX_AUDIT),
+    }));
   }
 
   async function submit(request, url, formRef) {
@@ -428,18 +465,20 @@ export function createGateway({
       const { key, link } = await loadResumeLink(token);
       resumeKey = key;
       original = await store.get(`submission:${link.submissionId}`);
-      automation = original && getAutomation(automations, original.automationId, env);
+      // a paused automation still finishes the reviews it started
+      automation = original && await automations.resolve(original.automationId);
     } else {
       const automationId = url.searchParams.get('automationId');
       if (!automationId) {
         throw new HttpError(400, 'missing_automation', 'automationId is required');
       }
-      automation = getAutomation(automations, automationId, env);
+      automation = await automations.resolve(automationId, { requireEnabled: true });
       if (automation && !isFormAllowed(automation, formPath)) {
         throw new HttpError(403, 'form_not_allowed', 'This form is not connected to the automation');
       }
     }
-    if (!automation) {
+    const test = Boolean(original?.test);
+    if (!automation || (!test && (!automation.url || !automation.secret))) {
       throw new HttpError(404, 'automation_not_found', 'Automation not found, disabled or missing secrets');
     }
     const { data, submitMetadata, files } = await readSubmission(request);
@@ -456,48 +495,22 @@ export function createGateway({
         throw new HttpError(410, 'resume_link_used', 'Resume link was already used');
       }
     }
-
-    const id = randomId('sub');
-    const attachments = await saveAttachments(id, files);
-    const createdAt = iso(now());
-    const record = {
-      id,
-      type: token ? 'resumed' : 'created',
-      automationId: automation.id,
-      formPath,
-      resumeOf: original?.id || null,
-      executionRef: original?.executionRef || null,
-      status: 'QUEUED',
-      publicMessage: null,
-      outputs: {},
-      history: [{ status: 'QUEUED', at: createdAt }],
-      data: linkAttachments(data, attachments),
-      attachments,
-      locale: submitMetadata?.lang || null,
-      site: {
-        origin: request.headers.get('origin'),
-        hostname: request.headers.get('x-adobe-form-hostname'),
-      },
-      createdAt,
-      updatedAt: createdAt,
-      delivery: { attempts: 0 },
-    };
-    await store.put(`submission:${id}`, record);
+    const { record, event, base } = await createSubmission({
+      request, automation, formPath, type: token ? 'resumed' : 'created', data, submitMetadata, files, original, test,
+    });
     if (token) {
-      await store.update(resumeKey, (link) => ({ ...link, resumedSubmissionId: id }));
+      await store.update(resumeKey, (link) => ({ ...link, resumedSubmissionId: record.id }));
     }
-    const base = publicBase(request);
-    const event = await buildEvent(record, automation, base);
-    waitUntil(deliver(id, event, automation, { resumeKey }));
-    log(`accepted ${record.type} submission`, {
-      submissionId: id,
+    waitUntil(deliver(record.id, event, automation, { resumeKey, test }));
+    log(`accepted ${record.type} submission${test ? ' (test)' : ''}`, {
+      submissionId: record.id,
       automationId: automation.id,
       form: formPath,
-      attachments: attachments.length,
+      attachments: record.attachments.length,
     });
     return json(201, {
-      submissionId: id,
-      statusUrl: await statusUrl(base, id),
+      submissionId: record.id,
+      statusUrl: await statusUrl(base, record.id),
       ...(original && { resumeOf: original.id }),
     });
   }
@@ -623,6 +636,84 @@ export function createGateway({
     });
   }
 
+  async function invokeAgent(request, agentId) {
+    const body = await readJson(request);
+    const errors = checkTaskRequest(body);
+    if (errors.length) throw new HttpError(400, 'invalid_task_request', errors.join('; '));
+    const { record, automation } = await authorizeEngine(request, body.submission.id);
+    if (!automation.agentIds.includes(agentId)) {
+      throw new HttpError(403, 'agent_not_allowed', 'This automation may not use that agent');
+    }
+    const inline = own(automation.inlineAgents, agentId);
+    let result;
+    try {
+      result = inline
+        ? await callAgent(inline, automations.resolveInlineCredential(inline), body, { fetchImpl, checkUrl })
+        : await agents.call(agentId, body);
+    } catch (e) {
+      await addAudit(record.id, {
+        type: 'agent', agentId, task: body.task, ok: false, error: e.message,
+      });
+      throw e;
+    }
+    const { response } = result;
+    await addAudit(record.id, {
+      type: 'agent',
+      agentId,
+      task: body.task,
+      ok: true,
+      decision: response?.decision ?? null,
+      confidence: response?.confidence ?? null,
+      nextAction: response?.nextAction ?? null,
+      durationMs: result.durationMs,
+      warnings: result.warnings,
+      agentAudit: response?.audit ?? null,
+    });
+    log(`agent ${inline?.name || agentId}: ${response?.decision}`, { submissionId: record.id });
+    return json(200, response);
+  }
+
+  async function connectionAction(request, connectionId, action) {
+    const { submissionId, ...input } = await readJson(request);
+    const { record, automation } = await authorizeEngine(request, submissionId);
+    if (!automation.connectionIds.includes(connectionId)) {
+      throw new HttpError(403, 'connection_not_allowed', 'This automation may not use that connection');
+    }
+    let result;
+    try {
+      result = await connections.perform(connectionId, action, input, { test: record.test });
+    } catch (e) {
+      await addAudit(record.id, {
+        type: 'connection', connectionId, action, ok: false, error: e.message,
+      });
+      throw e;
+    }
+    await addAudit(record.id, {
+      type: 'connection', connectionId, action, ok: true, id: result.id ?? null,
+    });
+    return json(200, result);
+  }
+
+  const admin = createAdminApi({
+    store,
+    env,
+    now,
+    log,
+    secrets,
+    automations,
+    agents,
+    connections,
+    engine: engineAdapter,
+    llm: llmProvider,
+    generator: createGenerator({ llm: llmProvider }),
+    auth: createAuthenticator({ env, fetchImpl, now }),
+    publicBase,
+    statusUrl,
+    readSubmission,
+    createSubmission,
+    deliver,
+  });
+
   async function route(request) {
     const url = new URL(request.url);
     const { method } = request;
@@ -637,12 +728,15 @@ export function createGateway({
     const match = (verb, ...shape) => method === verb && parts.length === shape.length
       && shape.every((segment, i) => segment === '*' || segment === parts[i]);
 
+    if (parts[0] === 'admin') return admin.route(request, url, parts.slice(1));
     if (match('POST', 'submit', '*')) return submit(request, url, id);
     if (match('GET', 'submissions', '*', 'status')) return getStatus(url, id);
     if (match('PATCH', 'submissions', '*')) return patchSubmission(request, id);
     if (match('GET', 'submissions', '*', 'attachments', '*')) return getAttachment(url, id, subId);
     if (match('POST', 'resume-links')) return createResumeLink(request);
     if (match('GET', 'resume', '*')) return getResume(id);
+    if (match('POST', 'agents', '*', 'invoke')) return invokeAgent(request, id);
+    if (match('POST', 'connections', '*', 'actions', '*')) return connectionAction(request, id, subId);
     throw new HttpError(404, 'not_found', 'Not found');
   }
 
@@ -662,8 +756,8 @@ export function createGateway({
         status: 204,
         headers: {
           ...cors,
-          'access-control-allow-methods': 'GET, POST, OPTIONS',
-          'access-control-allow-headers': 'content-type',
+          'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+          'access-control-allow-headers': 'content-type, authorization',
           'access-control-max-age': '600',
         },
       });
@@ -673,7 +767,7 @@ export function createGateway({
       response = await route(request);
     } catch (e) {
       if (e instanceof HttpError) {
-        response = json(e.status, { error: e.code, message: e.message });
+        response = json(e.status, { error: e.code, message: e.message, ...(e.details && { details: e.details }) });
       } else {
         log('unexpected error', { message: e.message });
         response = json(500, { error: 'internal_error', message: 'Unexpected error' });
@@ -683,5 +777,7 @@ export function createGateway({
     return response;
   }
 
-  return { handle };
+  return {
+    handle, secrets, connections, agents, automations,
+  };
 }

@@ -81,3 +81,12 @@ Step states are exposed as `data-state` (`done`, `current`, `pending`, `skipped`
 
 The engine side of the contract (CloudEvents, signatures, status updates, resume links) is documented
 in `hackathon/README.md`.
+
+## Setting it up: Form Automations app
+
+`tools/form-automations.html` (+ `tools/form-automations/`) is an Experience Workspace fullscreen app
+(DA App SDK) that creates automations from a plain-language description, registers agents, stores
+connection credentials (write-only, through the gateway's admin API) and shows runs. Activating an
+automation writes only `fd:submit.workflow.automationId` (and `actionName: workflow`) into the form
+definition. Without the SDK (page opened directly) it runs in local mode against the hackathon
+gateway; see `hackathon/README.md`.

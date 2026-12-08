@@ -1,0 +1,368 @@
+// New automation wizard: form → describe → review → check → test → activate.
+import {
+  badge, busy, button, definitionList, empty, field, generatorBadge, h, setContent,
+} from '../dom.js';
+import { renderRunTimeline } from './runs.js';
+import { renderSteps } from './steps.js';
+
+export const DEMO_PROMPT = 'When a claim comes in, use AI to assess the damage photos and check the policy. '
+  + 'Run Acme Fraud Check. If the estimate is under $2,000 and low risk, auto-approve. '
+  + 'Otherwise ask an adjuster in Slack to approve. Create a Salesforce case and email the customer a PDF.';
+
+const STEPS = [
+  ['form', 'Pick a form'],
+  ['describe', 'Describe'],
+  ['review', 'Review'],
+  ['check', 'Check'],
+  ['test', 'Test'],
+  ['activate', 'Activate'],
+];
+
+const SAMPLE_VALUES = {
+  fullName: 'Maya Lopez',
+  email: 'maya@example.com',
+  policyNumber: 'P-88231',
+  incidentDate: () => new Date().toISOString().slice(0, 10),
+  description: 'Rear-ended at a traffic light. The rear bumper is dented and the tail light is cracked.',
+};
+const SAMPLE_PHOTOS = ['bumper-1.svg', 'bumper-2.svg'];
+
+function progress(current) {
+  const index = STEPS.findIndex(([id]) => id === current);
+  const stateOf = (i) => {
+    if (i < index) return 'done';
+    return i === index ? 'current' : '';
+  };
+  return h('ol', { class: 'fa-progress' }, STEPS.map(([, label], i) => h(
+    'li',
+    { class: stateOf(i), 'aria-current': i === index ? 'step' : null },
+    label,
+  )));
+}
+
+async function chooseForm(app, state, go) {
+  const forms = await app.content.listForms();
+  return [
+    h('p', { class: 'fa-lead' }, `Forms from ${app.content.location}. The form keeps only a reference to the automation; secrets never go into form content.`),
+    h('div', { class: 'fa-grid' }, forms.map((form) => h(
+      'article',
+      { class: 'fa-card', dataset: { form: form.path } },
+      h('header', { class: 'fa-card-head' }, h('h3', {}, form.title), form.resumeOnly ? badge('Review form', 'neutral', 'Opened from review links only') : null),
+      h('p', {}, h('code', {}, form.path)),
+      definitionList([
+        ['Fields', form.fields.map((f) => f.label).join(', ')],
+        ['Submits to', form.actionName === 'workflow' ? `workflow${form.automationId ? ` (${form.automationId})` : ''}` : form.actionName || 'default'],
+      ]),
+      h('div', { class: 'fa-actions' }, button('Select', () => {
+        Object.assign(state, {
+          form,
+          reviewFormUrl: state.reviewFormUrl || forms.find((f) => f.resumeOnly)?.pageUrl || '',
+        });
+        go('describe');
+      }, { kind: form.resumeOnly ? 'secondary' : 'primary' })),
+    ))),
+  ];
+}
+
+function describe(app, state, go) {
+  const { llm } = app.session;
+  const prompt = h('textarea', { rows: 6, placeholder: DEMO_PROMPT, class: 'fa-prompt-input' });
+  prompt.value = state.prompt || '';
+  const generator = h(
+    'select',
+    { value: state.generator || 'auto' },
+    h('option', { value: 'auto' }, llm.configured ? `Automatic: AI (${llm.model}), rule-based template as fallback` : 'Automatic: rule-based template (no LLM configured)'),
+    h('option', { value: 'template' }, 'Rule-based template (no AI)'),
+    h('option', { value: 'llm', disabled: !llm.configured }, llm.configured ? `AI only (${llm.model})` : 'AI (not configured)'),
+  );
+  const reviewUrl = h('input', { type: 'url', value: state.reviewFormUrl || '' });
+  const generate = button('Generate workflow', null, { kind: 'primary' });
+  generate.addEventListener('click', busy(generate, async () => {
+    if (!prompt.value.trim()) throw new Error('Describe what should happen');
+    Object.assign(state, {
+      prompt: prompt.value, generator: generator.value, reviewFormUrl: reviewUrl.value,
+    });
+    const { form } = state;
+    const result = await app.api.post('automations/generate', {
+      prompt: state.prompt,
+      form: { path: form.path, title: form.title, fields: form.fields },
+      reviewFormUrl: state.reviewFormUrl || undefined,
+      generator: state.generator,
+    });
+    Object.assign(state, {
+      generation: result,
+      definition: result.definition,
+      name: result.definition.name,
+      automation: null,
+      test: null,
+    });
+    go('review');
+  }, app));
+  return [
+    h('p', { class: 'fa-lead' }, `What should happen when "${state.form.title}" is submitted?`),
+    field('Describe the workflow in plain language', prompt),
+    h('div', { class: 'fa-actions' }, button('Use the demo description', () => { prompt.value = DEMO_PROMPT; })),
+    field('Generator', generator, llm.configured
+      ? `AI generation uses ${llm.label}.`
+      : 'No LLM provider is configured, so the rule-based template reads your description with keyword rules and reports which sentences it understood. Nothing is labeled as AI.'),
+    field('Review form page', reviewUrl, 'Where reviewers decide. The workflow sends them a prefilled link to this page.'),
+    h('div', { class: 'fa-actions' }, button('Back', () => go('form')), generate),
+  ];
+}
+
+function sentenceReport(generation) {
+  if (!generation?.sentences?.length) return null;
+  return h('ul', { class: 'fa-sentences' }, generation.sentences.map((s) => {
+    const handled = s.matched.length > 0;
+    return h(
+      'li',
+      { class: handled ? 'handled' : 'unhandled' },
+      h('q', {}, s.text),
+      h(
+        'div',
+        { class: 'fa-badges' },
+        s.matched.map((m) => badge(m, 'positive')),
+        s.unsupported.map((m) => badge(m, 'notice')),
+        !handled && !s.unsupported.length ? badge('Not understood', 'negative') : null,
+      ),
+    );
+  }));
+}
+
+async function review(app, state, go) {
+  const [{ agents }, { connections }] = await Promise.all([app.api.get('agents'), app.api.get('connections')]);
+  const { generation, definition, form } = state;
+  const generatedBy = state.automation?.generatedBy || generation?.generatedBy;
+  const name = h('input', { value: state.name || definition.name });
+  const mapping = h('table', { class: 'fa-table', dataset: { table: 'mapping' } }, h('thead', {}, h('tr', {}, ['Workflow input', 'Form field'].map((c) => h('th', {}, c)))), h('tbody', {}, Object.entries(definition.inputs).map(([input, spec]) => {
+    const select = h(
+      'select',
+      { value: spec.field || '', dataset: { input } },
+      h('option', { value: '' }, 'Not mapped'),
+      form.fields.map((f) => h('option', { value: f.name }, `${f.label} (${f.name})`)),
+    );
+    select.addEventListener('change', () => {
+      definition.inputs[input].field = select.value || null;
+    });
+    return h('tr', {}, h('td', {}, spec.label || input, spec.required ? [' ', badge('required', 'neutral')] : null), h('td', {}, select));
+  })));
+  const save = button(state.automation ? 'Save and continue' : 'Save draft and continue', null, { kind: 'primary' });
+  save.addEventListener('click', busy(save, async () => {
+    state.name = name.value;
+    state.automation = state.automation
+      ? await app.api.patch(`automations/${state.automation.id}`, { name: state.name, definition })
+      : await app.api.post('automations', {
+        name: state.name,
+        form: { path: form.path, title: form.title, fields: form.fields },
+        prompt: state.prompt,
+        definition,
+        generationId: generation?.generationId,
+      });
+    state.definition = state.automation.definition;
+    go('check');
+  }, app));
+  const report = state.automation?.generation || generation;
+  const shown = new Set((report?.sentences || []).flatMap((s) => s.unsupported));
+  const notes = (report?.notes || []).filter((n) => !shown.has(n));
+  return [
+    h(
+      'div',
+      { class: `fa-banner fa-banner-${generatedBy?.type === 'llm' ? 'ai' : 'rules'}`, dataset: { generatedBy: generatedBy?.type } },
+      generatorBadge(generatedBy, state.automation?.edited),
+      h('span', {}, ` ${generatedBy?.label}`),
+      generatedBy?.fallbackReason ? h('p', {}, `The LLM was tried first: ${generatedBy.fallbackReason}`) : null,
+    ),
+    sentenceReport(report),
+    notes.length ? h('ul', { class: 'fa-notes' }, notes.map((n) => h('li', {}, n))) : null,
+    h('h3', {}, 'Steps'),
+    renderSteps(definition.steps, { llm: app.session.llm, agents, connections }),
+    h('h3', {}, 'Field mapping'),
+    h('p', { class: 'fa-muted' }, 'Mapped automatically by field name, label and type. Change anything that\'s wrong.'),
+    mapping,
+    field('Automation name', name),
+    h('div', { class: 'fa-actions' }, button('Back', () => go('describe')), save),
+  ];
+}
+
+function check(app, state, go) {
+  const { automation } = state;
+  const recheck = button('Re-check', null);
+  recheck.addEventListener('click', busy(recheck, async () => {
+    // saving again resolves agents registered since the workflow was generated
+    state.automation = await app.api.patch(`automations/${automation.id}`, { definition: automation.definition });
+    state.definition = state.automation.definition;
+    go('check');
+  }, app));
+  const linkFor = (r) => {
+    if (r.ok) return null;
+    if (r.kind === 'agent') return h('a', { href: '#agents' }, 'Register it');
+    if (r.kind === 'connection') return h('a', { href: '#connections' }, 'Connect it');
+    return h('a', { href: '', onClick: (e) => { e.preventDefault(); go('review'); } }, 'Map it');
+  };
+  return [
+    h('p', { class: 'fa-lead' }, 'Everything the workflow needs: agents, connections and form fields.'),
+    h('ul', { class: 'fa-requirements', dataset: { list: 'requirements' } }, automation.requirements.map((r) => h(
+      'li',
+      { class: r.ok ? 'ok' : 'missing' },
+      r.ok ? '✓ ' : '✗ ',
+      h('strong', {}, `${r.kind === 'field' ? 'Field' : r.kind[0].toUpperCase() + r.kind.slice(1)}: ${r.name}`),
+      ` ${r.message} `,
+      linkFor(r),
+    ))),
+    automation.ready ? null : h('p', { class: 'fa-notice' }, `Fix the items above, then re-check. Your draft is saved; continue later from Automations → ${automation.name}.`),
+    h('div', { class: 'fa-actions' }, button('Back', () => go('review')), recheck, button('Continue to test', () => go('test'), { kind: 'primary', disabled: !automation.ready })),
+  ];
+}
+
+async function samplePhotos() {
+  const files = await Promise.all(SAMPLE_PHOTOS.map(async (name) => {
+    const response = await fetch(`${window.location.origin}/hackathon/demo/photos/${name}`);
+    return response.ok ? new File([await response.blob()], name, { type: 'image/svg+xml' }) : null;
+  }));
+  return files.filter(Boolean);
+}
+
+function test(app, state, go) {
+  const { automation } = state;
+  const inputs = automation.definition.inputs || {};
+  const photosField = inputs.photos?.field;
+  const sample = Object.fromEntries(Object.entries(inputs)
+    .filter(([name, spec]) => spec.field && SAMPLE_VALUES[name])
+    .map(([name, spec]) => [spec.field, typeof SAMPLE_VALUES[name] === 'function' ? SAMPLE_VALUES[name]() : SAMPLE_VALUES[name]]));
+  const data = h('textarea', { rows: 9, class: 'fa-code', spellcheck: 'false' });
+  data.value = state.sample || JSON.stringify(sample, null, 2);
+  const photos = h('input', { type: 'checkbox', checked: Boolean(photosField) });
+  const result = h('div', { class: 'fa-test-run' });
+  const showRun = async (submissionId) => {
+    const run = await app.api.get(`runs/${submissionId}`);
+    result.replaceChildren(renderRunTimeline(run));
+    if (!run.engineRun || run.engineRun.status === 'running') app.later(() => showRun(submissionId), 1200);
+  };
+  const next = button(state.test ? 'Continue to activate' : 'Skip to activate', () => go('activate'), { kind: state.test ? 'primary' : 'secondary' });
+  const run = button('Run test', null, { kind: 'primary' });
+  run.addEventListener('click', busy(run, async () => {
+    let values;
+    try {
+      values = JSON.parse(data.value);
+    } catch (e) {
+      throw new Error('The sample must be valid JSON');
+    }
+    state.sample = data.value;
+    const files = photos.checked && photosField ? await samplePhotos() : [];
+    const body = new FormData();
+    body.append('data', JSON.stringify({
+      ...values,
+      ...(files.length && {
+        [photosField]: files.map((f) => ({
+          name: f.name, size: f.size, mediaType: f.type, data: '[object File]',
+        })),
+      }),
+    }));
+    body.append('submitMetadata', JSON.stringify({ lang: 'en' }));
+    files.forEach((f) => body.append(`/${photosField}/${f.name}`, f, f.name));
+    result.replaceChildren(h('p', { class: 'fa-muted' }, 'Running…'));
+    const outcome = await app.api.postForm(`automations/${automation.id}/test`, body);
+    state.test = outcome;
+    next.textContent = 'Continue to activate';
+    next.className = 'fa-button fa-button-primary';
+    await showRun(outcome.submissionId);
+  }, app));
+  return [
+    h('p', { class: 'fa-lead' }, 'Runs the workflow once in the engine with sample data, before it goes live. It really calls the agent and connected apps; their messages and records are marked [TEST].'),
+    field('Sample submission', data),
+    photosField ? h('label', { class: 'fa-check' }, photos, ' Attach the sample damage photos') : null,
+    h('div', { class: 'fa-actions' }, button('Back', () => go('check')), run, next),
+    result,
+  ];
+}
+
+function activate(app, state) {
+  const { automation, form } = state;
+  const done = h('div', {});
+  const go = button('Activate', null, { kind: 'primary' });
+  go.addEventListener('click', busy(go, async () => {
+    state.automation = await app.api.post(`automations/${automation.id}/activate`);
+    let bound;
+    try {
+      bound = await app.content.bindAutomation(form.path, automation.id);
+    } catch (e) {
+      done.replaceChildren(h('p', { class: 'fa-error' }, `The automation is active, but the form couldn't be updated: ${e.message}`));
+      return;
+    }
+    app.toast('Form now submits to workflow');
+    go.replaceWith(badge('Active', 'positive'));
+    done.replaceChildren(h(
+      'div',
+      { class: 'fa-banner fa-banner-success', dataset: { state: 'activated' } },
+      h('strong', {}, `"${form.title}" now submits to this workflow. `),
+      bound.note,
+      h(
+        'div',
+        { class: 'fa-actions' },
+        form.pageUrl ? h('a', {
+          class: 'fa-button fa-button-secondary', href: form.pageUrl, target: '_blank', rel: 'noopener',
+        }, 'Open the form') : null,
+        h('a', { class: 'fa-button fa-button-secondary', href: `#runs?automation=${automation.id}` }, 'Watch runs'),
+        h('a', { class: 'fa-button fa-button-secondary', href: `#automations/${automation.id}` }, 'View automation'),
+      ),
+    ));
+  }, app));
+  return [
+    h('p', { class: 'fa-lead' }, 'Activating deploys the workflow to the engine, turns it on and points the form at it.'),
+    definitionList([
+      ['Automation', automation.name],
+      ['Form', `${form.title} (${form.path})`],
+      ['Generated by', [generatorBadge(automation.generatedBy, automation.edited), ' ', automation.generatedBy?.label]],
+      ['Engine', app.session.engine.label],
+      ['Tested', state.test ? `yes (${state.test.submissionId})` : 'no'],
+    ]),
+    h('div', { class: 'fa-actions' }, go),
+    done,
+  ];
+}
+
+const RENDERERS = {
+  form: chooseForm, describe, review, check, test, activate,
+};
+
+export default async function renderWizard(app, root, automationId) {
+  if (!app.wizard || app.wizard.key !== (automationId || 'new')) {
+    app.wizard = { key: automationId || 'new', step: 'form' };
+    if (automationId) {
+      const automation = await app.api.get(`automations/${automationId}`);
+      Object.assign(app.wizard, {
+        automation,
+        definition: automation.definition,
+        name: automation.name,
+        prompt: automation.prompt,
+        form: await app.content.getForm(automation.form.path),
+        step: automation.ready ? 'test' : 'check',
+      });
+    }
+  }
+  const state = app.wizard;
+  const body = h('div', { class: 'fa-wizard-body' });
+  const go = async (step) => {
+    state.step = step;
+    window.scrollTo(0, 0);
+    body.replaceChildren(h('p', { class: 'fa-muted' }, 'Loading…'));
+    try {
+      setContent(body, await RENDERERS[step](app, state, go));
+    } catch (e) {
+      body.replaceChildren(h('p', { class: 'fa-error' }, e.message));
+    }
+    root.querySelector('.fa-progress')?.replaceWith(progress(step));
+  };
+  root.replaceChildren(h(
+    'section',
+    { class: 'fa-wizard', dataset: { wizard: state.key } },
+    h('p', {}, h('a', { href: '#automations' }, '← Automations')),
+    h('h2', {}, state.automation ? `Set up: ${state.automation.name}` : 'New automation'),
+    progress(state.step),
+    state.form ? h('p', { class: 'fa-muted' }, `Form: ${state.form.title} (${state.form.path})`) : null,
+    body,
+  ));
+  if (!state.form && state.step !== 'form') state.step = 'form';
+  await go(state.step);
+  if (!body.childElementCount) body.append(empty('Nothing to show.'));
+}
