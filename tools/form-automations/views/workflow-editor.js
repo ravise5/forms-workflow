@@ -80,13 +80,12 @@ function changeList(changes, before, after) {
  * @param {Object} options.app
  * @param {Object} options.state - wizard state: definition, history, refinementIds, refinements,
  *   selected, generator, reviewFormUrl
- * @param {Array} options.agents
  * @param {Array} options.connections
  * @param {Object} options.form - {path, title, fields}
  * @param {Function} options.onChange - ({valid, pending, errors}) => void
  */
 export function createWorkflowEditor({
-  app, state, agents, connections, form, onChange = () => {},
+  app, state, connections, form, onChange = () => {},
 }) {
   state.history = state.history || [];
   state.refinementIds = state.refinementIds || [];
@@ -111,7 +110,6 @@ export function createWorkflowEditor({
   let diagram;
   const ctx = {
     get definition() { return state.definition; },
-    agents,
     connections,
     llm: app.session.llm,
     ruleTasks: app.session.assess?.ruleTasks,
@@ -127,7 +125,7 @@ export function createWorkflowEditor({
         const { list, index } = inserting;
         const target = listAt(state.definition, list, false) || [];
         const step = createStep(type, state.definition, {
-          agents, connections, reviewFormUrl: state.reviewFormUrl, before: target[index]?.id,
+          connections, reviewFormUrl: state.reviewFormUrl, before: target[index]?.id,
         });
         inserting = null;
         apply((def) => insertStep(def, list, index, step), {
@@ -321,7 +319,6 @@ export function createWorkflowEditor({
     mode: 'edit',
     llm: app.session.llm,
     ruleTasks: app.session.assess?.ruleTasks,
-    agents,
     connections,
     formTitle: form.title,
     onSelect: (id) => select(state.selected === id && !inserting ? null : id),

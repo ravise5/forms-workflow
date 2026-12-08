@@ -1,9 +1,11 @@
 /*
  * Browser smoke test of the whole demo (Act 1 → Act 3), with Playwright from the repository
- * root's devDependencies (run `npm install` in the repository root first).
- *   Act 1  Raj, in the Form Automations app: checks connections, registers and tests Acme Fraud
- *          Check, generates the workflow from the demo description, reviews it as a diagram
- *          (refine, edit validation, undo), tests it, activates it.
+ * root's devDependencies (run `npm install` in the repository root first). The LLM is the
+ * scripted test LLM (deterministic, not AI), so agent steps run their MCP tool-use loop.
+ *   Act 1  Raj, in the Form Automations app: checks connections, tests the Acme Fraud Check MCP
+ *          tool, generates the workflow from the demo description plus "Add the customer to
+ *          HubSpot", adds the HubSpot MCP connection when told it's missing, generates again,
+ *          reviews it as a diagram (refine, edit validation, undo), tests it, activates it.
  *   Act 2  Maya submits the claim form with photos; her tracker shows "In review".
  *   Act 3  Ana opens the review link from the mock Slack, approves; Maya's tracker shows "Approved".
  * Usage: npm run smoke:browser [-- --headed] [-- --screenshots=<dir>]
@@ -17,12 +19,13 @@ import { join } from 'node:path';
 // eslint-disable-next-line import/no-extraneous-dependencies
 import { chromium } from '@playwright/test';
 import { HACKATHON_DIR } from '../lib/node.js';
+import { DEMO_PROMPT } from '../gateway/generator/demo.js';
 import { startServices, stopServices, waitForServices } from './dev.js';
-import { testEnvironment } from './smoke.js';
+import { SCRIPTED_MODEL } from './scripted-llm.js';
+import { startTestLlm, testEnvironment } from './smoke.js';
 
 const screenshotDir = process.argv.find((a) => a.startsWith('--screenshots='))?.split('=')[1];
 const log = (message) => console.log(`  ✔ ${message}`); // eslint-disable-line no-console
-const RULES_LABEL = 'Rule-based estimator (no AI)';
 
 async function capture(page, name) {
   if (!screenshotDir) return;
@@ -37,7 +40,7 @@ function trackErrors(page, name, errors) {
 
 async function assertNoSecrets(page, env) {
   const html = await page.content();
-  ['ACME_FRAUD_API_KEY', 'MOCK_SLACK_WEBHOOK_TOKEN', 'MOCK_EMAIL_API_KEY', 'MOCK_SALESFORCE_TOKEN', 'SECRETS_MASTER_KEY']
+  ['ACME_FRAUD_API_KEY', 'MOCK_SLACK_WEBHOOK_TOKEN', 'MOCK_EMAIL_API_KEY', 'MOCK_SALESFORCE_TOKEN', 'MOCK_HUBSPOT_TOKEN', 'SECRETS_MASTER_KEY']
     .forEach((name) => assert.ok(!html.includes(env[name]), `${name} must never reach the browser`));
 }
 
@@ -50,45 +53,61 @@ async function actOne(browser, env, errors) {
   assert.equal(new URL(raj.url()).hash, '#automations', 'the token is removed from the URL');
 
   await raj.click('a[href="#connections"]');
-  await raj.waitForSelector('[data-connection="slack"]');
+  await raj.waitForSelector('[data-connection="acme-fraud-check"][data-type="mcp"]');
   const cards = await Promise.all(['slack', 'email', 'salesforce'].map((id) => raj.textContent(`[data-connection="${id}"]`)));
   cards.forEach((text) => assert.match(text, /Connected.*Acme admin/s));
-  assert.match(await raj.textContent('[data-panel="llm"]'), /Not configured/);
+  assert.match(await raj.textContent('[data-connection="acme-fraud-check"]'), /Connected.*check_claim_fraud.*get_claim_history/s);
+  assert.match(await raj.textContent('[data-panel="llm"]'), new RegExp(`Configured.*${SCRIPTED_MODEL}`, 's'));
   await assertNoSecrets(raj, env);
   await capture(raj, '1a-connections');
-  log('Act 1: connections are connected by Acme admin and shown masked');
+  log('Act 1: MCP servers and app connections are connected by Acme admin and shown masked');
 
-  await raj.click('a[href="#agents"]');
-  await raj.click('[data-suggestion="Acme Fraud Check"] button');
-  await raj.fill('[data-panel="register-agent"] input[type="password"]', env.ACME_FRAUD_API_KEY);
-  await capture(raj, '1b-register-agent');
-  await raj.click('[data-panel="register-agent"] .fa-button-primary');
-  await raj.waitForSelector('[data-agent]');
-  assert.match(await raj.textContent('[data-agent]'), /check_claim_fraud/);
-  await raj.click('[data-agent] .fa-button-primary');
-  await raj.click('[data-panel="agent-test"] .fa-button-primary');
-  await raj.waitForSelector('.fa-test-result .fa-badges');
-  const testResult = await raj.textContent('.fa-test-result');
-  assert.match(testResult, /decision: low_risk.*confidence: 0\.91.*Follows the agent task contract/s);
+  await raj.click('[data-connection="acme-fraud-check"] >> text=Test a tool');
+  await raj.selectOption('[data-panel="mcp-test"] select', 'check_claim_fraud');
+  await raj.click('[data-panel="mcp-test"] >> text=Call tool');
+  await raj.waitForSelector('[data-panel="mcp-test"] .fa-test-result .fa-badges');
+  assert.match(await raj.textContent('[data-panel="mcp-test"] .fa-test-result'), /OK.*low_risk.*0\.91/s);
   await assertNoSecrets(raj, env);
-  await capture(raj, '1b-agent-test');
-  log('Act 1: Acme Fraud Check registered over MCP, tool discovered, test call returned low_risk (0.91)');
+  await capture(raj, '1b-mcp-test');
+  log('Act 1: the Acme Fraud Check MCP tool was called through the gateway: low_risk (0.91)');
 
   await raj.click('a[href="#automations"]');
   await raj.click('text=New automation');
   await raj.click('[data-form="/hackathon/demo/forms/claim.json"] .fa-button-primary');
-  await raj.click('text=Use the demo description');
+  await raj.fill('.fa-prompt-input', `${DEMO_PROMPT} Add the customer to HubSpot.`);
+  await raj.selectOption('.fa-wizard-body select >> nth=0', 'template');
   await raj.click('text=Generate workflow');
   await raj.waitForSelector('[data-generated-by="template"]');
   assert.match(await raj.textContent('[data-generated-by]'), /Generated by rules \(no AI\)/);
   assert.match(await raj.textContent('.fa-sentences'), /PDF attachments aren't supported yet/);
+  assert.match(await raj.textContent('[data-panel="services"] [data-service="HubSpot"].missing'), /HubSpot isn't connected → Add MCP connection/);
+  await capture(raj, '1c-hubspot-missing');
+  log('Act 1: "Add the customer to HubSpot": the wizard says HubSpot isn\'t connected');
+
+  await raj.click('[data-add-connection="HubSpot"]');
+  await raj.waitForSelector('[data-panel="add-mcp"]');
+  await raj.fill('[data-panel="add-mcp"] input[type="password"]:visible', env.MOCK_HUBSPOT_TOKEN);
+  await raj.click('[data-panel="add-mcp"] >> text=Add and discover tools');
+  await raj.waitForSelector('[data-panel="services"] [data-service="HubSpot"].warning');
+  await raj.click('[data-panel="services"] >> text=Generate again');
+  await raj.waitForSelector('[data-panel="services"] [data-service="HubSpot"].ok');
+  const hubspotNode = '[data-diagram="edit"] [data-step-type="agent"]:has-text("HubSpot")';
+  assert.match(await raj.textContent(hubspotNode), /HubSpot · (all tools|2 tools)/);
+  log('Act 1: HubSpot added as an MCP connection; generating again added a HubSpot agent step');
+
   assert.equal(await raj.$$eval('[data-table="mapping"] select', (s) => s.filter((x) => !x.value).length), 0, 'all fields mapped');
   await raj.waitForSelector('.fa-validation[data-valid="true"]');
   assert.equal(await raj.getAttribute('[data-diagram="edit"] [data-step-id="damage"]', 'data-step-type'), 'ai_assess');
-  assert.match(await raj.textContent('[data-diagram="edit"] [data-step-id="damage"]'), /rules \(no AI\)/);
+  assert.match(await raj.textContent('[data-diagram="edit"] [data-step-id="damage"]'), new RegExp(`AI: ${SCRIPTED_MODEL}, rules if it fails`));
+  const fraudNode = await raj.textContent('[data-diagram="edit"] [data-step-id="acme_fraud_check"]');
+  assert.match(fraudNode, new RegExp(`AI: ${SCRIPTED_MODEL}.*Acme Fraud Check · 2 tools`, 's'));
   assert.deepEqual(await raj.$$eval('[data-diagram="edit"] [data-owner="route"]', (l) => l.map((x) => x.textContent)), ['Auto-approve', 'Needs adjuster']);
+  await raj.click('[data-diagram="edit"] [data-step-id="acme_fraud_check"]');
+  assert.equal(await raj.inputValue('[data-editing="acme_fraud_check"] select[aria-label="Tools of Acme Fraud Check"]'), 'selected');
+  assert.equal(await raj.inputValue('[data-editing="acme_fraud_check"] [data-path="onError"]'), 'human_review');
   await capture(raj, '1c-generated');
-  log('Act 1: the generated workflow is shown as a diagram, its assessment labeled "rules (no AI)"');
+  await raj.click('[data-editing="acme_fraud_check"] [aria-label="Close"]');
+  log('Act 1: the diagram shows the agent step with its model and MCP tools; its settings open in the side panel');
 
   await raj.fill('.fa-refine-input', 'Auto-approve under $1,500 instead.');
   await raj.click('.fa-refine button');
@@ -119,11 +138,12 @@ async function actOne(browser, env, errors) {
   await raj.click('text=Continue to test');
   await raj.click('text=Run test');
   await raj.waitForFunction(() => document.querySelector('.fa-test-run')?.textContent.includes('Waiting at'), null, { timeout: 20000 });
-  assert.match(await raj.textContent('.fa-test-run'), new RegExp(RULES_LABEL.replace(/[()]/g, '\\$&')));
+  assert.match(await raj.textContent('.fa-test-run'), /2 tool calls/);
   await raj.waitForSelector('.fa-test-run [data-step-id="review"][data-state="waiting"]');
   assert.equal(await raj.getAttribute('.fa-test-run [data-step-id="approve_auto"]', 'data-state'), 'skipped');
+  assert.equal(await raj.getAttribute('.fa-test-run [data-step-id="acme_fraud_check"]', 'data-state'), 'done');
   await capture(raj, '1c-test-run');
-  log('Act 1: workflow generated from text by the rule-based template (labeled no AI), test run reached the review step');
+  log('Act 1: test run: the Acme agent called its MCP tools and the run reached the review step');
 
   await raj.click('text=Continue to activate');
   await raj.click('.fa-wizard-body .fa-button-primary');
@@ -172,7 +192,7 @@ async function actTwoAndThree(browser, env, errors) {
   await ana.goto(message.link);
   await ana.waitForSelector('form[data-submit-type="workflow"]:not(.loading)');
   await ana.waitForFunction(() => document.querySelector('#assessmentEstimate')?.value === '3400');
-  assert.equal(await ana.inputValue('#assessmentSource'), RULES_LABEL);
+  assert.match(await ana.inputValue('#assessmentSource'), new RegExp(`^AI: ${SCRIPTED_MODEL}`));
   assert.match(await ana.inputValue('#fraudSummary'), /^low_risk \(confidence 0\.91\)/);
   assert.equal((await ana.inputValue('#photoLinks')).split('\n').length, 2);
   await ana.check('#decision input[value="approve"]');
@@ -182,7 +202,7 @@ async function actTwoAndThree(browser, env, errors) {
   await ana.click('#submit');
   await ana.waitForSelector('.workflow-status[data-status="COMPLETED"]', { timeout: 20000 });
   assert.equal(await ana.textContent('[data-step="completed"] .workflow-status-label'), 'Decision recorded');
-  log('Act 3: Ana opened the prefilled review form from Slack (assessment labeled rule-based, no AI) and approved');
+  log('Act 3: Ana opened the prefilled review form from Slack (assessment labeled with the model that made it) and approved');
 
   await maya.waitForSelector('.workflow-status[data-status="COMPLETED"]', { timeout: 20000 });
   assert.match(await maya.textContent('.workflow-status-message'), /We'll pay \$2,650/);
@@ -211,17 +231,31 @@ async function checkRuns(raj) {
   await raj.waitForSelector('.fa-run-view [data-step-id="review"][data-state="done"]');
   const states = await raj.$$eval('.fa-run-view [data-step-id]', (nodes) => Object.fromEntries(nodes.map((n) => [n.dataset.stepId, n.dataset.state])));
   ['start', 'damage', 'policy', 'acme_fraud_check', 'route', 'review', 'approve_review', 'email_approved', 'case'].forEach((id) => assert.equal(states[id], 'done', id));
+  const agents = await raj.$$eval('.fa-run-view [data-step-type="agent"]', (nodes) => nodes.map((n) => [n.dataset.stepId, n.dataset.state]));
+  assert.equal(agents.length, 2);
+  agents.forEach(([id, state]) => assert.equal(state, 'done', id));
   ['approve_auto', 'email_auto', 'reject_review', 'more_info'].forEach((id) => assert.equal(states[id], 'skipped', id));
   assert.match(await raj.getAttribute('.fa-run-view .fa-edge-label[data-owner="route"][data-branch="else"]', 'class'), /fa-edge-label-taken/);
   assert.equal(await raj.$$eval('.fa-run-view .fa-edge-taken', (l) => l.length) > 10, true, 'the path taken is highlighted');
   await raj.click('.fa-run-view [data-step-id="damage"]');
   const detail = await raj.textContent('[data-detail="damage"]');
-  assert.match(detail, /Rule-based estimator \(no AI\)/);
+  assert.match(detail, new RegExp(`AI: ${SCRIPTED_MODEL}`));
   assert.match(detail, /Duration/);
   assert.match(detail, /Inputs.*Outputs/s);
   await raj.click('.fa-run-view [data-step-id="route"]');
   assert.match(await raj.textContent('[data-detail="route"]'), /Needs adjuster.*estimate \$3,400 is \$2,000 or more/s);
   await capture(raj, '4-run-diagram');
+  await raj.click('.fa-run-view [data-step-id="acme_fraud_check"]');
+  await raj.waitForSelector('[data-agent-trace="acme_fraud_check"] .fa-call');
+  assert.deepEqual(await raj.$$eval('[data-agent-trace="acme_fraud_check"] .fa-call', (l) => l.map((c) => [c.dataset.connection, c.dataset.tool])), [
+    ['acme-fraud-check', 'check_claim_fraud'], ['acme-fraud-check', 'get_claim_history'],
+  ]);
+  const trace = await raj.textContent('[data-agent-trace="acme_fraud_check"]');
+  assert.match(trace, new RegExp(`AI: ${SCRIPTED_MODEL}.*Acme Fraud Check.*check_claim_fraud.*low_risk.*low risk.*91%`, 's'));
+  await raj.click('[data-agent-trace="acme_fraud_check"] .fa-call >> nth=0 >> summary:has-text("Result")');
+  await capture(raj, '4-agent-trace');
+  assert.match(await raj.textContent('.fa-audit'), /MCP tool.*Acme Fraud Check › check_claim_fraud/s);
+  log('Runs: the agent step shows its tool calls (connection, tool, arguments, result, duration) and its result');
   const timeline = await raj.textContent('.fa-timeline');
   assert.match(timeline, /Adjuster review: decision received/);
   log('Runs: the run diagram shows each step\'s state, the path taken and step inputs, outputs and duration');
@@ -229,6 +263,7 @@ async function checkRuns(raj) {
 
 const dataDir = mkdtempSync(join(tmpdir(), 'forms-workflow-browser-'));
 const env = testEnvironment(dataDir);
+const llm = startTestLlm(env);
 const children = startServices({ env, quiet: !process.argv.includes('--verbose') });
 const browser = await chromium.launch({ headless: !process.argv.includes('--headed') });
 const errors = [];
@@ -245,5 +280,6 @@ try {
 } finally {
   await browser.close();
   stopServices(children);
+  llm.close();
   rmSync(dataDir, { recursive: true, force: true });
 }

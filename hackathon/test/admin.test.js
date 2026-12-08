@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { handleRpc } from '../agents/acme-fraud-check/mcp.js';
+import { server as acme } from '../agents/acme-fraud-check/mcp.js';
 import { createGateway } from '../gateway/handler.js';
 import MemoryStore from '../gateway/store.js';
 import { DEMO_FORM, DEMO_PROMPT } from '../gateway/generator/demo.js';
@@ -22,8 +22,21 @@ function fakeFetch(log) {
     log.push({ url, init });
     if (url === 'https://acme.test/mcp') {
       if (init.headers.authorization !== `Bearer ${ACME_KEY}`) return new Response('', { status: 401 });
-      const reply = handleRpc(JSON.parse(init.body));
+      const reply = await acme.handleRpc(JSON.parse(init.body));
       return reply ? Response.json(reply) : new Response(null, { status: 202 });
+    }
+    if (url === 'https://crm.test/mcp') {
+      if (init.headers['x-api-key'] !== 'crm-key-1' || init.headers['x-tenant'] !== 'acme') return new Response('', { status: 401 });
+      if (init.method === 'DELETE') return new Response(null, { status: 204 });
+      const message = JSON.parse(init.body);
+      if (message.method === 'initialize') {
+        return Response.json(
+          { jsonrpc: '2.0', id: message.id, result: { protocolVersion: '2025-06-18', serverInfo: { name: 'crm' }, capabilities: {} } },
+          { headers: { 'mcp-session-id': 'crm-session-1' } },
+        );
+      }
+      if (message.method === 'tools/list') return Response.json({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'create_contact', inputSchema: { type: 'object' } }] } });
+      return new Response(null, { status: 202 });
     }
     if (url.startsWith('https://hooks.test/') || url.startsWith('https://mail.test/') || url.startsWith('https://sf.test/')) {
       return Response.json({ id: 'x', success: true });
@@ -119,34 +132,79 @@ test('connection credentials are write-only and encrypted', async () => {
   ['secret-slack-token', 'mail-key-0123456789', 'sf-token-0123456789'].forEach((value) => assert.ok(!everything.includes(value)));
 });
 
-test('registers an MCP agent, discovers its tools and test-calls it', async () => {
+async function connectAcme(call) {
+  const response = await call('POST', 'connections', {
+    type: 'mcp', id: 'acme-fraud-check', name: 'Acme Fraud Check', url: 'https://acme.test/mcp', auth: { type: 'bearer' }, credential: ACME_KEY,
+  });
+  await call('POST', 'connections/acme-fraud-check/discover');
+  return response;
+}
+
+test('registers an MCP connection, discovers its tools and test-calls one; the credential is write-only', async () => {
+  const { call, store, fetchLog } = await setup();
+  const { status, body: created } = await connectAcme(call);
+  assert.equal(status, 201);
+  assert.deepEqual([created.type, created.connected, created.credential.masked], ['mcp', true, '••••••••7890']);
+  assert.equal((await call('POST', 'connections', { type: 'mcp', name: 'Acme Fraud Check', url: 'https://acme.test/mcp' })).status, 409);
+  const { body: discovered } = await call('GET', 'connections');
+  const acmeConnection = discovered.connections.find((c) => c.id === 'acme-fraud-check');
+  assert.deepEqual(acmeConnection.tools.map((t) => t.name), ['check_claim_fraud', 'get_claim_history', 'get_policy']);
+  assert.equal(acmeConnection.server.name, 'acme-fraud-check');
+  const { body: result } = await call('POST', 'connections/acme-fraud-check/test', { tool: 'get_policy', arguments: { policyNumber: 'P-88231' } });
+  assert.deepEqual([result.isError, result.result.deductible, result.connection.lastTest.ok], [false, 500, true]);
+  const { body: toolError } = await call('POST', 'connections/acme-fraud-check/test', { tool: 'check_claim_fraud', arguments: {} });
+  assert.equal(toolError.isError, true, 'tool errors are answers, not failures');
+
+  // custom headers: the values are stored as one secret, shown as header names
+  const { body: crm } = await call('POST', 'connections', {
+    type: 'mcp', name: 'CRM', url: 'https://crm.test/mcp', auth: { type: 'headers', headers: ['X-Api-Key', 'x-tenant'] }, credential: { 'x-api-key': 'crm-key-1', 'X-Tenant': 'acme' },
+  });
+  assert.deepEqual([crm.id, crm.credential.masked], ['crm', 'x-api-key: ••••, x-tenant: ••••']);
+  assert.equal((await call('POST', 'connections/crm/discover')).body.tools[0].name, 'create_contact');
+  const closed = fetchLog.filter((c) => c.init.method === 'DELETE');
+  assert.deepEqual(closed.map((c) => [c.url, c.init.headers['mcp-session-id']]), [['https://crm.test/mcp', 'crm-session-1']], 'MCP sessions are ended');
+  assert.equal((await call('POST', 'connections', {
+    type: 'mcp', name: 'Bad', url: 'https://crm.test/mcp', auth: { type: 'headers', headers: ['content-type'] },
+  })).status, 400);
+  const everything = JSON.stringify([(await call('GET', 'connections')).body, (await call('GET', 'secrets')).body, store.toJSON()]);
+  [ACME_KEY, 'crm-key-1'].forEach((value) => assert.ok(!everything.includes(value)));
+});
+
+test('moving an MCP connection to another server drops its credential', async () => {
+  const { call, fetchLog } = await setup();
+  await connectAcme(call);
+  const { body: moved } = await call('PATCH', 'connections/acme-fraud-check', { url: 'https://other.test/mcp' });
+  assert.deepEqual([moved.connected, moved.credential, moved.tools], [false, null, []]);
+  assert.equal((await call('POST', 'connections/acme-fraud-check/discover')).status, 409);
+  assert.ok(!fetchLog.some((c) => c.url.startsWith('https://other.test/')), 'the old token never reaches the new server');
+  const { body: renamed } = await call('PATCH', 'connections/acme-fraud-check', { url: 'https://other.test/mcp', name: 'Acme', credential: 'new-key' });
+  assert.equal(renamed.connected, true, 'a credential sent with the new URL is kept');
+});
+
+test('generating again updates the saved draft, with the new generation\'s labels', async () => {
   const { call } = await setup();
-  const { body: agent } = await call('POST', 'agents', {
-    name: 'Acme Fraud Check', protocol: 'mcp', url: 'https://acme.test/mcp', auth: { type: 'bearer' }, credential: ACME_KEY,
+  await connect(call);
+  await connectAcme(call);
+  const generate = async (prompt) => (await call('POST', 'automations/generate', { prompt, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' })).body;
+  const first = await generate(DEMO_PROMPT);
+  const { body: draft } = await call('POST', 'automations', {
+    name: 'Claims', form: DEMO_FORM, definition: first.definition, generationId: first.generationId,
   });
-  assert.ok(!JSON.stringify(agent).includes(ACME_KEY));
-  assert.equal((await call('POST', 'agents', { name: 'acme fraud check', protocol: 'mcp', url: 'https://acme.test/mcp' })).status, 409);
-  const { body: discovered } = await call('POST', `agents/${agent.id}/discover`);
-  assert.equal(discovered.tool, 'check_claim_fraud');
-  assert.equal(discovered.server.name, 'acme-fraud-check');
-  const { body: result } = await call('POST', `agents/${agent.id}/test`, {
-    request: { task: 'check_claim_fraud', submission: { data: { incidentDate: new Date().toISOString().slice(0, 10) }, attachments: [{ url: 'u' }] } },
-  });
-  assert.equal(result.response.decision, 'low_risk');
-  assert.deepEqual(result.warnings, []);
-  assert.equal(result.agent.lastTest.ok, true);
+  const second = await generate(`${DEMO_PROMPT} Auto-approve under $1,500.`);
+  assert.equal((await call('PATCH', `automations/${draft.id}`, { generationId: second.generationId })).status, 400);
+  const { body: updated } = await call('PATCH', `automations/${draft.id}`, { definition: second.definition, generationId: second.generationId });
+  assert.deepEqual([updated.id, updated.prompt, updated.generation.id, updated.edited], [draft.id, `${DEMO_PROMPT} Auto-approve under $1,500.`, second.generationId, false]);
+  assert.equal((await call('GET', 'automations')).body.automations.length, 1);
 });
 
 test('generates, saves, tests and activates an automation', async () => {
   const { call, engine, gateway } = await setup();
   await connect(call);
-  const { body: agent } = await call('POST', 'agents', {
-    name: 'Acme Fraud Check', protocol: 'mcp', url: 'https://acme.test/mcp', auth: { type: 'bearer' }, credential: ACME_KEY,
-  });
-  await call('POST', `agents/${agent.id}/discover`);
+  await connectAcme(call);
   const { body: generated } = await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
   assert.equal(generated.generatedBy.type, 'template');
-  assert.ok(generated.requirements.every((r) => r.ok));
+  assert.deepEqual(generated.requirements.filter((r) => !r.ok).map((r) => [r.kind, r.blocking]), [['llm', false]], 'no LLM is a warning');
+  assert.ok(generated.definition.steps.some((s) => s.type === 'agent' && s.tools[0].connection === 'acme-fraud-check'));
 
   // the client can't claim a different generator: the label comes from the stored generation
   const { body: draft } = await call('POST', 'automations', {
@@ -202,15 +260,50 @@ test('generates, saves, tests and activates an automation', async () => {
 
 test('activation is refused until requirements are met', async () => {
   const { call } = await setup();
-  const { body: generated } = await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
+  const { body: generated } = await call('POST', 'automations/generate', {
+    prompt: `${DEMO_PROMPT} Add the customer to HubSpot.`, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review',
+  });
   const missing = generated.requirements.filter((r) => !r.ok).map((r) => r.kind).sort();
-  assert.deepEqual(missing, ['agent', 'connection', 'connection', 'connection']);
+  assert.deepEqual(missing, ['connection', 'connection', 'connection']);
+  // services the description names that aren't connected: no steps, and the wizard offers to connect them
+  assert.deepEqual(generated.services.filter((s) => !s.connected).map((s) => s.name), ['Slack', 'Salesforce', 'HubSpot', 'Acme Fraud Check']);
   const { body: draft } = await call('POST', 'automations', {
     name: 'Claims', form: DEMO_FORM, definition: generated.definition, generationId: generated.generationId,
   });
   const { status, body } = await call('POST', `automations/${draft.id}/activate`);
   assert.equal(status, 409);
-  assert.match(body.message, /isn't registered/);
+  assert.match(body.message, /doesn't exist/);
+});
+
+test('engines reach MCP tools only through the gateway, scoped to what the workflow uses', async () => {
+  const { call, gateway, engine } = await setup();
+  await connect(call);
+  await connectAcme(call);
+  const { body: generated } = await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
+  const { body: draft } = await call('POST', 'automations', {
+    name: 'Claims', form: DEMO_FORM, definition: generated.definition, generationId: generated.generationId,
+  });
+  const form = new FormData();
+  form.append('data', JSON.stringify({ policyNumber: 'P-88231' }));
+  const { body: testRun } = await call('POST', `automations/${draft.id}/test`, null, { form });
+  const [, spec] = engine.calls.find(([kind]) => kind === 'create');
+  const broker = async (method, path, body, key = spec.engineKey) => {
+    const response = await gateway.handle(new Request(`https://gw.test/adobe/forms/af/connections/${path}`, {
+      method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: body && JSON.stringify(body),
+    }));
+    return { status: response.status, body: await response.json() };
+  };
+  const { body: listed } = await broker('GET', `acme-fraud-check/tools?submissionId=${testRun.submissionId}`);
+  assert.deepEqual(listed.tools.map((t) => t.name), ['check_claim_fraud', 'get_claim_history'], 'only the tools the agent step selected');
+  const { status, body: called } = await broker('POST', 'acme-fraud-check/tools/check_claim_fraud', {
+    submissionId: testRun.submissionId, stepId: 'acme_fraud_check', arguments: { policyNumber: 'P-88231', incidentDate: '2026-12-05', photoCount: 1 },
+  });
+  assert.deepEqual([status, called.isError, called.result.decision], [200, false, 'low_risk']);
+  assert.equal((await broker('POST', 'acme-fraud-check/tools/get_policy', { submissionId: testRun.submissionId, arguments: {} })).status, 403);
+  assert.equal((await broker('GET', `slack/tools?submissionId=${testRun.submissionId}`)).status, 403);
+  assert.equal((await broker('POST', 'acme-fraud-check/tools/check_claim_fraud', { submissionId: testRun.submissionId }, 'wrong-key')).status, 401);
+  const { body: run } = await call('GET', `runs/${testRun.submissionId}`);
+  assert.deepEqual(run.audit.filter((a) => a.type === 'tool').map((a) => [a.connectionName, a.tool, a.stepId, a.ok]), [['Acme Fraud Check', 'check_claim_fraud', 'acme_fraud_check', true]]);
 });
 
 test('the LLM generator is used when configured, and falls back honestly', async () => {
@@ -244,23 +337,27 @@ test('the LLM generator is used when configured, and falls back honestly', async
     definition: {
       ...reply.definition,
       steps: [{
-        id: 'x', type: 'agent', agent: 'agt_invented', task: 't',
+        id: 'x', type: 'agent', instructions: 'Add a contact', tools: [{ connection: 'hubspot', mode: 'all' }],
       }],
     },
   };
   const fallback = await generate(base);
   assert.equal(fallback.generatedBy.type, 'template');
-  assert.match(fallback.generatedBy.fallbackReason, /unknown agent "agt_invented"/);
+  assert.match(fallback.generatedBy.fallbackReason, /unknown connection "hubspot"/);
+  assert.equal(fallback.generatedBy.label, 'LLM failed (invalid workflow) → Rule-based template "Claim triage" (no AI)');
   assert.match(fallback.notes[0], /so the rule-based template was used/);
 });
 
 test('validates edited workflows and reports problems by step', async () => {
   const { call } = await setup();
   await connect(call);
+  await connectAcme(call);
   const { body: generated } = await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
   const ok = await call('POST', 'automations/validate', { definition: generated.definition, form: DEMO_FORM });
-  assert.deepEqual([ok.status, ok.body.valid, ok.body.errors], [200, true, []]);
-  assert.ok(ok.body.requirements.some((r) => r.kind === 'agent' && !r.ok), 'the fraud agent is not registered in this test');
+  assert.deepEqual([ok.status, ok.body.valid, ok.body.errors, ok.body.ready], [200, true, [], true]);
+  assert.deepEqual(ok.body.requirements.filter((r) => !r.ok).map((r) => r.message), [
+    'Agent steps require an LLM, and none is configured: they will hand runs to a person (or follow their onError setting)',
+  ]);
 
   const moved = structuredClone(generated.definition);
   const [damage] = moved.steps.splice(1, 1);

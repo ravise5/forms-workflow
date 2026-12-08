@@ -85,8 +85,9 @@ in `hackathon/README.md`.
 ## Setting it up: Form Automations app
 
 `tools/form-automations.html` (+ `tools/form-automations/`) is an Experience Workspace fullscreen app
-(DA App SDK) that creates automations from a plain-language description, registers agents, stores
-connection credentials (write-only, through the gateway's admin API) and shows runs. Activating an
+(DA App SDK) that creates automations from a plain-language description, registers MCP servers as
+connections (tools discovered and tested through the gateway), stores connection credentials
+(write-only, through the gateway's admin API) and shows runs. Activating an
 automation writes only `fd:submit.workflow.automationId` (and `actionName: workflow`) into the form
 definition.
 
@@ -99,5 +100,10 @@ which returns a step-level diff). Edits are pure functions on the definition
 save. In Runs (and the wizard's test step) the engine's trace is overlaid on the diagram: per-step
 state, the path taken, and step inputs, outputs and durations; it polls while the run is live.
 Labels stay honest: assessment steps say "rules (no AI)" unless an LLM is configured, and generated
-or refined workflows say whether rules or an LLM produced them. Without the SDK (page opened directly) it runs in local mode against the hackathon
+or refined workflows say whether rules or an LLM produced them. `agent` steps run an LLM tool-use
+loop over the MCP connections they're allowed to use (the engine calls tools only through the
+gateway's broker routes, which hold the credentials); without an LLM they're never faked: they hand
+the run to a human_review step (or follow `onError`). Their node shows the model and tool chips, and
+the run details show each tool call (connection, tool, arguments, result, duration) and the
+structured result. Without the SDK (page opened directly) it runs in local mode against the hackathon
 gateway; see `hackathon/README.md`.

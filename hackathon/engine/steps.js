@@ -66,7 +66,7 @@ const OUTPUT_SHAPES = {
 
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
 
-async function imageParts(attachments, fetchImpl) {
+export async function imageParts(attachments, fetchImpl) {
   const parts = [];
   await Promise.all((attachments || []).slice(0, 4).map(async (file) => {
     if (!file?.url || !IMAGE_TYPES.includes(file.contentType)) return;

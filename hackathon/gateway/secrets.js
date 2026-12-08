@@ -14,7 +14,20 @@ export const SECRET_KINDS = {
   'webhook-secret': { label: 'Webhook signing secret' },
   'engine-key': { label: 'Engine API key' },
   'target-url': { label: 'Engine webhook URL', url: true },
+  // a JSON object of header values; masked as the header names
+  headers: { label: 'Custom headers', headers: true },
 };
+
+function mask(plain, kind) {
+  if (SECRET_KINDS[kind].headers) {
+    try {
+      return Object.keys(JSON.parse(plain)).map((name) => `${name}: ••••`).join(', ');
+    } catch (e) {
+      return '••••••••';
+    }
+  }
+  return maskSecret(plain, { url: SECRET_KINDS[kind].url });
+}
 
 const MAX_LENGTH = 8192;
 
@@ -54,7 +67,7 @@ export async function createSecretStore({ store, masterKey, now = () => Date.now
         name,
         kind,
         owner,
-        masked: maskSecret(plain, { url: SECRET_KINDS[kind].url }),
+        masked: mask(plain, kind),
         createdAt: at,
         updatedAt: at,
         updatedBy: user || null,
@@ -72,7 +85,7 @@ export async function createSecretStore({ store, masterKey, now = () => Date.now
       const updated = await store.update(key(id), (r) => ({
         ...r,
         enc,
-        masked: maskSecret(plain, { url: SECRET_KINDS[r.kind].url }),
+        masked: mask(plain, r.kind),
         updatedAt: iso(now()),
         updatedBy: user || null,
       }));

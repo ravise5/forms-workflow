@@ -8,8 +8,8 @@ import {
   assessLabel, DEFAULT_RULE_TASKS, humanize, icon, TYPE_INFO,
 } from './diagram.js';
 import {
-  availablePaths, canMove, countSteps, formatValue, getPath, locate, moveStep, parseValue,
-  removeStep, setPath, STEP_TYPE_OPTIONS, updateStep,
+  availablePaths, canMove, countSteps, escalationTarget, formatValue, getPath, locate, moveStep,
+  parseValue, removeStep, reviewsAfter, setPath, STEP_TYPE_OPTIONS, updateStep,
 } from './workflow-edit.js';
 
 const STATUSES = [
@@ -60,6 +60,201 @@ function selectField(ctx, step, path, label, options, help) {
   );
   control.addEventListener('change', () => edit(ctx, step.id, path, control.value));
   return field(label, control, help);
+}
+
+const OUTPUT_TYPES = ['string', 'number', 'integer', 'boolean', 'array', 'object'];
+const TOOL_MODES = [['all', 'All tools'], ['selected', 'Only selected tools'], ['except', 'All except selected']];
+
+function numberField(ctx, step, path, label, { min, max, help }) {
+  const control = h('input', {
+    type: 'number', min, max, step: 1, value: getPath(step, path) ?? '', dataset: { path },
+  });
+  control.addEventListener('input', () => {
+    const value = control.value === '' ? undefined : Number(control.value);
+    edit(ctx, step.id, path, Number.isFinite(value) ? value : undefined);
+  });
+  return field(label, control, help);
+}
+
+const structural = (ctx, id, mutate) => ctx.apply(
+  (def) => updateStep(def, id, mutate),
+  { structural: true },
+);
+
+/** Which MCP servers an agent step may use, and which of their tools. */
+function toolsEditor(ctx, step) {
+  const mcp = ctx.connections.filter((c) => c.type === 'mcp');
+  const used = (step.tools || []).map((t) => t.connection);
+  const rows = (step.tools || []).map((entry, index) => {
+    const connection = mcp.find((c) => c.id === entry.connection);
+    const mode = entry.mode || 'all';
+    const names = entry.names || [];
+    const toggle = (name, on) => structural(ctx, step.id, (s) => {
+      const t = s.tools[index];
+      const current = t.names || [];
+      t.names = on ? [...new Set([...current, name])] : current.filter((n) => n !== name);
+    });
+    const label = connection?.name || entry.connection;
+    const modeSelect = h(
+      'select',
+      { value: mode, 'aria-label': `Tools of ${label}` },
+      TOOL_MODES.map(([v, text]) => h('option', { value: v }, text)),
+    );
+    modeSelect.addEventListener('change', () => structural(ctx, step.id, (s) => {
+      const t = s.tools[index];
+      t.mode = modeSelect.value;
+      if (t.mode === 'all') delete t.names;
+      else if (!t.names) t.names = [];
+    }));
+    const tools = connection?.tools || [];
+    const unknown = names.filter((n) => !tools.some((t) => t.name === n));
+    let status = null;
+    const addLink = `#connections?add=${encodeURIComponent(entry.connection)}`;
+    if (!connection) {
+      status = h('p', { class: 'fa-help fa-negative' }, `“${entry.connection}” isn't an MCP connection here. `, h('a', { href: addLink }, 'Add it'));
+    } else if (!connection.connected) {
+      status = h('p', { class: 'fa-help fa-negative' }, 'No credential stored yet. ', h('a', { href: '#connections' }, 'Connect it'));
+    }
+    return h(
+      'li',
+      { class: 'fa-agent-tools-item', dataset: { connection: entry.connection } },
+      h(
+        'div',
+        { class: 'fa-agent-tools-head' },
+        h('strong', {}, connection?.name || entry.connection),
+        modeSelect,
+        h('button', {
+          type: 'button',
+          class: 'fa-icon-button',
+          title: 'Remove this MCP server',
+          'aria-label': `Remove ${connection?.name || entry.connection}`,
+          onClick: () => structural(ctx, step.id, (s) => { s.tools.splice(index, 1); }),
+        }, '×'),
+      ),
+      status,
+      mode === 'all'
+        ? h('p', { class: 'fa-help' }, tools.length ? `${tools.length} tools: ${tools.map((t) => t.name).join(', ')}` : 'Tools are listed after discovery.')
+        : h('div', { class: 'fa-tool-picks' }, [...tools.map((t) => t.name), ...unknown].map((name) => {
+          const box = h('input', { type: 'checkbox', checked: names.includes(name), value: name });
+          box.addEventListener('change', () => toggle(name, box.checked));
+          const description = tools.find((t) => t.name === name)?.description;
+          return h('label', { class: `fa-tool-pick${unknown.includes(name) ? ' fa-tool-pick-unknown' : ''}`, title: description || (unknown.includes(name) ? 'Not offered by this server' : '') }, box, h('code', {}, name));
+        })),
+    );
+  });
+  const available = mcp.filter((c) => !used.includes(c.id));
+  const add = h('select', { 'aria-label': 'Add an MCP server' }, h('option', { value: '' }, '+ Add an MCP server…'), available.map((c) => h('option', { value: c.id }, `${c.name}${c.connected ? '' : ' (not connected)'}`)));
+  add.addEventListener('change', () => {
+    if (!add.value) return;
+    const id = add.value;
+    structural(ctx, step.id, (s) => { s.tools = [...(s.tools || []), { connection: id, mode: 'all' }]; });
+  });
+  return [
+    rows.length ? h('ul', { class: 'fa-agent-tools' }, rows) : h('p', { class: 'fa-help' }, 'No MCP servers: the agent can only reason over the input.'),
+    h('div', { class: 'fa-actions' }, available.length ? add : null, h('a', { href: '#connections?from=new', class: 'fa-link' }, 'Add MCP connection')),
+  ];
+}
+
+/** Extra fields the agent must return besides decision, confidence, summary and nextAction. */
+function outputFieldsEditor(ctx, step) {
+  const fields = Object.entries(step.output?.fields || {});
+  const setFields = (mutate) => structural(ctx, step.id, (s) => {
+    const entries = Object.entries(s.output?.fields || {});
+    s.output = { ...(s.output || {}), fields: Object.fromEntries(mutate(entries)) };
+  });
+  const rows = fields.map(([name, spec], index) => {
+    const nameInput = h('input', { value: name, 'aria-label': 'Field name', placeholder: 'name' });
+    nameInput.addEventListener('change', () => setFields((entries) => entries.map((e, i) => (i === index ? [nameInput.value.trim(), e[1]] : e))));
+    const type = h('select', { value: spec?.type || 'string', 'aria-label': 'Type' }, OUTPUT_TYPES.map((t) => h('option', { value: t }, t)));
+    type.addEventListener('change', () => setFields((entries) => entries.map((e, i) => (i === index ? [e[0], { ...e[1], type: type.value }] : e))));
+    const description = h('input', { value: spec?.description || '', 'aria-label': 'Description', placeholder: 'What it is' });
+    description.addEventListener('change', () => setFields((entries) => entries.map((e, i) => (i === index ? [e[0], { ...e[1], description: description.value }] : e))));
+    return h(
+      'li',
+      { class: 'fa-output-field' },
+      nameInput,
+      type,
+      description,
+      h('button', {
+        type: 'button', class: 'fa-icon-button', 'aria-label': `Remove ${name}`, onClick: () => setFields((entries) => entries.filter((e, i) => i !== index)),
+      }, '×'),
+    );
+  });
+  const addField = () => setFields((entries) => {
+    const taken = new Set(entries.map(([k]) => k));
+    const name = [...Array(entries.length + 2).keys()].map((i) => `field${i + 1}`)
+      .find((k) => !taken.has(k));
+    return [...entries, [name, { type: 'string', description: '' }]];
+  });
+  return [
+    h('p', { class: 'fa-help' }, 'Always returned: decision, confidence, summary and nextAction (continue, needs_human, request_more_info or reject). Later steps use them as steps.', h('code', {}, step.id), '.output.…'),
+    rows.length ? h('ul', { class: 'fa-output-fields' }, rows) : null,
+    h('div', { class: 'fa-actions' }, button('+ Output field', addField)),
+  ];
+}
+
+/** Data passed to the agent: name → expression. */
+function inputEditor(ctx, step) {
+  const entries = Object.entries(step.input || {});
+  const setInput = (mutate) => structural(ctx, step.id, (s) => {
+    s.input = Object.fromEntries(mutate(Object.entries(s.input || {})));
+  });
+  return h(
+    'ul',
+    { class: 'fa-kv' },
+    entries.map(([name, value]) => {
+      const valueInput = h('input', { value: formatValue(value), 'aria-label': `Value of ${name}` });
+      valueInput.addEventListener('input', () => edit(ctx, step.id, `input.${name}`, parseValue(valueInput.value)));
+      return h('li', {}, h('code', {}, name), valueInput, h('button', {
+        type: 'button', class: 'fa-icon-button', 'aria-label': `Remove ${name}`, onClick: () => setInput((list) => list.filter(([k]) => k !== name)),
+      }, '×'));
+    }),
+    h('li', {}, button('+ Input', () => {
+      // eslint-disable-next-line no-alert
+      const name = window.prompt('Name of the new input, e.g. policyNumber');
+      if (name && /^[A-Za-z_][\w]*$/.test(name)) setInput((list) => [...list, [name, `{{ input.${name} }}`]]);
+    })),
+  );
+}
+
+function agentFields(ctx, step) {
+  const llm = ctx.llm?.configured ? ctx.llm : null;
+  const reviews = reviewsAfter(ctx.definition, step.id);
+  const target = escalationTarget(ctx.definition, step);
+  const escalate = h(
+    'select',
+    { value: step.escalateTo || '', 'aria-label': 'Hand the run to' },
+    h('option', { value: '' }, reviews.length ? `The next review (${reviews[0].name || reviews[0].id})` : 'No review step after this one'),
+    reviews.map((r) => h('option', { value: r.id }, r.name || r.id)),
+  );
+  escalate.addEventListener('change', () => edit(ctx, step.id, 'escalateTo', escalate.value || undefined));
+  return [
+    h(
+      'p',
+      { class: 'fa-agent-model' },
+      'Model: ',
+      llm
+        ? badge(`AI: ${llm.model}`, 'informative', `${llm.label || llm.api || ''}`.trim() || undefined)
+        : badge('Requires an LLM', 'negative', 'No LLM is configured'),
+      llm ? null : h('span', { class: 'fa-help' }, ' None is configured, so runs follow “If it fails”. See the README to enable one.'),
+    ),
+    textField(ctx, step, 'instructions', 'Instructions', { multiline: true, rows: 6, help: 'What the agent should do, in plain language. It decides which tools to call.' }),
+    h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'MCP tools it may use'), toolsEditor(ctx, step)),
+    h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Input'), inputEditor(ctx, step)),
+    h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Output'), outputFieldsEditor(ctx, step)),
+    h(
+      'div',
+      { class: 'fa-field-row' },
+      numberField(ctx, step, 'maxToolCalls', 'Max tool calls', { min: 0, max: 50 }),
+      numberField(ctx, step, 'timeoutSeconds', 'Timeout (seconds)', { min: 5, max: 900 }),
+    ),
+    selectField(ctx, step, 'onError', 'If it fails (no LLM, error or timeout)', [
+      ['human_review', `Hand to a person${target ? ` (${target.name || target.id})` : ' (needs a review step after it)'}`],
+      ['continue', 'Continue without its result'],
+      ['fail', 'Fail the run'],
+    ], 'Also used when the agent answers needs_human or request_more_info.'),
+    field('Hand the run to', escalate, 'The review step that takes over when the agent needs a person.'),
+  ];
 }
 
 const connectionOptions = (ctx, types) => ctx.connections
@@ -210,25 +405,8 @@ function typeFields(ctx, step) {
         selectField(ctx, step, 'table', 'Table', [['policies', 'policies (mock data)']]),
         textField(ctx, step, 'key', 'Key', { help: 'An expression, e.g. {{ input.policyNumber }}' }),
       ];
-    case 'agent': {
-      const agentSelect = h(
-        'select',
-        { value: step.agent || '' },
-        step.agent ? null : h('option', { value: '' }, `${step.agentName || 'Agent'} (not registered)`),
-        ctx.agents.map((a) => h('option', { value: a.id }, `${a.name} (${String(a.protocol || '').toUpperCase()})`)),
-      );
-      agentSelect.addEventListener('change', () => {
-        const agent = ctx.agents.find((a) => a.id === agentSelect.value);
-        ctx.apply((def) => updateStep(def, step.id, (s) => {
-          Object.assign(s, { agent: agent.id, agentName: agent.name, task: agent.tool || s.task || 'invoke' });
-        }), { structural: true });
-      });
-      return [
-        field('Agent', agentSelect, step.agent ? 'Called with the agent task contract; its key stays in the gateway.' : 'Register this agent under Agents, then pick it here.'),
-        textField(ctx, step, 'task', 'Tool / task'),
-        textField(ctx, step, 'instructions', 'Instructions', { multiline: true }),
-      ];
-    }
+    case 'agent':
+      return agentFields(ctx, step);
     case 'decision':
       return [
         h(
@@ -243,10 +421,16 @@ function typeFields(ctx, step) {
       return [
         textField(ctx, step, 'assignee', 'Assignee'),
         textField(ctx, step, 'form', 'Review form page', { type: 'url', help: 'Reviewers get a prefilled link to this page.' }),
-        selectField(ctx, step, 'notify.connection', 'Send the review request via', connectionOptions(ctx, ['slack', 'email'])),
-        textField(ctx, step, 'notify.to', 'To'),
-        textField(ctx, step, 'notify.subject', 'Subject'),
-        textField(ctx, step, 'notify.text', 'Message', { multiline: true, rows: 5 }),
+        ...(step.notify?.tool ? [
+          selectField(ctx, step, 'notify.connection', 'Send the review request via (MCP)', connectionOptions(ctx, ['mcp'])),
+          textField(ctx, step, 'notify.tool', 'Tool', { help: 'Called directly, without an LLM, so reviews still go out when the LLM is down.' }),
+          h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Tool arguments'), h('ul', { class: 'fa-kv' }, Object.keys(step.notify.arguments || {}).map((name) => h('li', {}, h('code', {}, name), textControl(ctx, step, `notify.arguments.${name}`, { multiline: name === 'text' || name === 'body', rows: 4 }))))),
+        ] : [
+          selectField(ctx, step, 'notify.connection', 'Send the review request via', connectionOptions(ctx, ['slack', 'email'])),
+          textField(ctx, step, 'notify.to', 'To'),
+          textField(ctx, step, 'notify.subject', 'Subject'),
+          textField(ctx, step, 'notify.text', 'Message', { multiline: true, rows: 5 }),
+        ]),
         textField(ctx, step, 'publicMessage', 'Status message shown to the customer', { multiline: true, rows: 2 }),
         h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Decisions'), outcomesEditor(ctx, step)),
       ];
@@ -325,7 +509,7 @@ function jsonEditor(ctx, { id }) {
 }
 
 /**
- * @param {Object} ctx - {definition, apply(mutator, opts), select(id), close(), toast, agents,
+ * @param {Object} ctx - {definition, apply(mutator, opts), select(id), close(), toast,
  *   connections, llm, errors: Object<stepId, string[]>}
  */
 export function renderStepEditor(ctx, id) {

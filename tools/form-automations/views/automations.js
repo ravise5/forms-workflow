@@ -12,7 +12,7 @@ import { refinedBadge } from './workflow-editor.js';
 const BRANCH_KEYS = { decision: ['then', 'else'], human_review: ['on', 'otherwise'] };
 
 /** Read-only diagram; clicking a step shows its settings. */
-function workflowView(app, definition, { agents, connections, formTitle }) {
+function workflowView(app, definition, { connections, formTitle }) {
   const panel = h('aside', { class: 'fa-panel', 'aria-label': 'Step settings' });
   let diagram = null;
   const renderPanel = (id) => {
@@ -41,7 +41,7 @@ function workflowView(app, definition, { agents, connections, formTitle }) {
           },
         }, '×'),
       ),
-      h('p', {}, summarize(step, { agents, connections })),
+      h('p', {}, summarize(step, { connections })),
       jsonBlock(Object.fromEntries(Object.entries(step).filter(([k]) => !skip.includes(k)))),
     ));
   };
@@ -50,7 +50,6 @@ function workflowView(app, definition, { agents, connections, formTitle }) {
     mode: 'view',
     llm: app.session.llm,
     ruleTasks: app.session.assess?.ruleTasks,
-    agents,
     connections,
     formTitle,
     onSelect: (id) => {
@@ -91,9 +90,8 @@ function toggleButton(app, automation, rerender) {
 
 async function renderDetail(app, root, id) {
   const rerender = () => renderDetail(app, root, id);
-  const [automation, { agents }, { connections }, { runs }] = await Promise.all([
+  const [automation, { connections }, { runs }] = await Promise.all([
     app.api.get(`automations/${id}`),
-    app.api.get('agents'),
     app.api.get('connections'),
     app.api.get(`runs?automationId=${encodeURIComponent(id)}&limit=10`),
   ]);
@@ -124,9 +122,7 @@ async function renderDetail(app, root, id) {
         h('h3', {}, 'Workflow'),
         automation.source === 'config' ? null : h('a', { class: 'fa-button fa-button-secondary', href: `#new/${automation.id}?step=review` }, 'Edit workflow'),
       ),
-      workflowView(app, automation.definition, {
-        agents, connections, formTitle: automation.formPath,
-      }),
+      workflowView(app, automation.definition, { connections, formTitle: automation.formPath }),
       h('h3', {}, 'Field mapping'),
       h(
         'table',
@@ -137,7 +133,11 @@ async function renderDetail(app, root, id) {
     ] : h('p', { class: 'fa-muted' }, 'This automation is configured in hackathon/config/automations.json.'),
     automation.source === 'config' && automation.definition ? h('p', { class: 'fa-muted' }, 'Configured in hackathon/config/automations.json; read-only here.') : null,
     h('h3', {}, 'Requirements'),
-    h('ul', { class: 'fa-requirements' }, automation.requirements.map((r) => h('li', { class: r.ok ? 'ok' : 'missing' }, r.ok ? '✓ ' : '✗ ', h('strong', {}, r.name), ` ${r.message}`))),
+    h('ul', { class: 'fa-requirements' }, automation.requirements.map((r) => {
+      let mark = r.ok ? '✓ ' : '✗ ';
+      if (!r.ok && r.blocking === false) mark = '! ';
+      return h('li', { class: r.ok ? 'ok' : `missing${r.blocking === false ? ' warning' : ''}` }, mark, h('strong', {}, r.name), ` ${r.message}`);
+    })),
     h('h3', {}, 'Recent runs'),
     runs.length ? h('ul', { class: 'fa-plain-list' }, runs.map((r) => h(
       'li',
@@ -160,7 +160,7 @@ export default async function renderAutomations(app, root, id) {
     'section',
     {},
     h('div', { class: 'fa-section-head' }, h('h2', {}, 'Automations'), button('New automation', () => app.navigate('new'), { kind: 'primary' })),
-    h('p', { class: 'fa-lead' }, 'What happens after a form is submitted. Each automation runs as a workflow in the engine and can call your agents and connected apps.'),
+    h('p', { class: 'fa-lead' }, 'What happens after a form is submitted. Each automation runs as a workflow in the engine; its agent steps use the tools of your MCP servers.'),
     automations.length ? h(
       'table',
       { class: 'fa-table', dataset: { table: 'automations' } },

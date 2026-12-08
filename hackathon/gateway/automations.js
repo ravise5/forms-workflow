@@ -20,27 +20,24 @@ export function createAutomations({
     return isEnvRef(value) ? resolveRef(value, env) : value;
   }
 
-  function staticAgents(automation) {
-    return Object.fromEntries(Object.entries(automation.agents || {}).map(([id, agent]) => [id, {
-      ...agent,
-      id,
-      url: resolveRef(agent.url, env),
-      credentialRef: agent.credentialRef,
-    }]));
-  }
-
-  /** Agents and connections the automation may use (from its definition or config). */
+  /**
+   * Connections and MCP tools the automation may use, from its definition (both sources).
+   * toolPolicy: {<connection>: {all, allow: [names], deny: [names]}}, the union over its steps.
+   */
   function permissions(automation) {
-    if (automation.source === 'config') {
-      return {
-        agentIds: Object.keys(automation.agents || {}),
-        connectionIds: automation.connections || [],
-      };
-    }
     const refs = collectReferences(automation.definition);
+    const toolPolicy = {};
+    refs.tools.forEach(({ connection, tool, filter }) => {
+      const policy = toolPolicy[connection] || { all: false, allow: [], deny: null };
+      if (tool) policy.allow.push(tool);
+      else if (filter.mode === 'selected') policy.allow.push(...filter.names);
+      else if (filter.mode === 'except') policy.deny = policy.deny ? policy.deny.filter((n) => filter.names.includes(n)) : [...filter.names];
+      else policy.all = true;
+      toolPolicy[connection] = policy;
+    });
     return {
-      agentIds: refs.agents.map((a) => a.id).filter(Boolean),
-      connectionIds: refs.connections,
+      connectionIds: [...new Set([...refs.connections, ...(automation.source === 'config' ? automation.connections || [] : [])])],
+      toolPolicy,
     };
   }
 
@@ -74,14 +71,8 @@ export function createAutomations({
         url,
         secret,
         engineKey,
-        inlineAgents: automation.source === 'config' ? staticAgents(automation) : {},
         ...permissions(automation),
       };
-    },
-
-    /** Secret of an inline (config-file) agent. */
-    resolveInlineCredential(agent) {
-      return agent.credentialRef ? resolveRef(agent.credentialRef, env) : null;
     },
 
     async list() {

@@ -65,24 +65,39 @@
       "id": "acme_fraud_check",
       "type": "agent",
       "name": "Acme Fraud Check",
-      "agent": "acme-fraud-check",
-      "agentName": "Acme Fraud Check",
-      "task": "check_claim_fraud",
-      "instructions": "Assess fraud risk for this auto claim.",
-      "data": {
+      "instructions": "Check this auto insurance claim for fraud with Acme Fraud Check. Use the fraud check tool with the policy number, incident date, claimed amount and number of photos, and look at the claim history if a tool offers it. Report the fraud check's decision (e.g. low_risk), confidence and findings; don't change its verdict. Use nextAction \"continue\" for low risk and \"needs_human\" otherwise.",
+      "input": {
         "policyNumber": "{{ input.policyNumber }}",
         "incidentDate": "{{ input.incidentDate }}",
         "amount": "{{ steps.damage.output.estimate }}",
+        "photoCount": "{{ input.photos | count }}",
         "description": "{{ input.description }}"
       },
-      "attachments": "{{ input.photos }}",
-      "context": {
-        "previousSteps": {
-          "damageAssessor": {
-            "estimate": "{{ steps.damage.output.estimate }}"
+      "tools": [
+        {
+          "connection": "acme-fraud-check",
+          "mode": "selected",
+          "names": [
+            "check_claim_fraud",
+            "get_claim_history"
+          ]
+        }
+      ],
+      "output": {
+        "fields": {
+          "riskScore": {
+            "type": "number",
+            "description": "Risk score from the fraud check"
+          },
+          "findings": {
+            "type": "array",
+            "description": "Findings from the fraud check"
           }
         }
-      }
+      },
+      "maxToolCalls": 4,
+      "timeoutSeconds": 120,
+      "onError": "human_review"
     },
     {
       "id": "route",
@@ -157,8 +172,8 @@
             "assessmentSummary": "{{ steps.damage.output.summary }}",
             "assessmentEstimate": "{{ steps.damage.output.estimate }}",
             "assessmentSource": "{{ steps.damage.source.label }}",
-            "fraudSummary": "{{ steps.acme_fraud_check.output.decision }} (confidence {{ steps.acme_fraud_check.output.confidence }}): {{ steps.acme_fraud_check.output.summary }}",
-            "reviewReasons": "{{ steps.route.output.reasons | join: '\\n' }}",
+            "fraudSummary": "{{ steps.acme_fraud_check.output.decision | default: 'not checked' }} (confidence {{ steps.acme_fraud_check.output.confidence | default: '-' }}): {{ steps.acme_fraud_check.output.summary | default: escalation.reason }}",
+            "reviewReasons": "{{ escalation.reason | default: steps.route.output.reasons | join: '\\n' | default: 'All claims are reviewed' }}",
             "photoLinks": "{{ input.photos | map: 'url' | join: '\\n' }}",
             "approvedAmount": "{{ steps.damage.output.estimate }}"
           },
@@ -167,7 +182,7 @@
             "connection": "slack",
             "to": "Adjusters",
             "subject": "Claim #{{ run.number }} needs review: {{ steps.damage.output.estimate | usd }}, {{ steps.acme_fraud_check.output.decision | replace: '_', ' ' }}",
-            "text": "*Claim #{{ run.number }} needs review*: {{ steps.damage.output.estimate | usd }}, {{ steps.acme_fraud_check.output.decision | replace: '_', ' ' }}\nEstimate: {{ steps.damage.output.summary }} ({{ steps.damage.source.label }})\nAcme Fraud Check: {{ steps.acme_fraud_check.output.summary }}\nWhy: {{ steps.route.output.reasons | join: '; ' }}",
+            "text": "*Claim #{{ run.number }} needs review*: {{ steps.damage.output.estimate | usd }}, {{ steps.acme_fraud_check.output.decision | replace: '_', ' ' }}\nEstimate: {{ steps.damage.output.summary }} ({{ steps.damage.source.label }})\nAcme Fraud Check: {{ steps.acme_fraud_check.output.summary | default: 'not checked' }}\nWhy: {{ escalation.reason | default: steps.route.output.reasons | join: '; ' }}",
             "linkText": "Review claim"
           },
           "decisionField": "decision",

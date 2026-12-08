@@ -1,7 +1,7 @@
 /*
  * Config-file automations (config/automations.json) and helpers shared with app-created ones.
  * Form definitions only reference an automationId. Secrets are never stored in the config file:
- * `secretRef`, `engineKeyRef` and agent `credentialRef` must be references (`env:NAME`), and
+ * `secretRef` and `engineKeyRef` must be references (`env:NAME`), and
  * `target.url` may be one too, since engine webhook URLs often act as bearer credentials.
  * App-created automations (automations.js) use `secret:<id>` references to the secret store.
  */
@@ -36,14 +36,8 @@ export function parseAutomations(config) {
         throw new Error(`${where}: ${field} must reference a secret (e.g. "env:NAME"), never contain one`);
       }
     });
-    Object.entries(automation.agents || {}).forEach(([agentId, agent]) => {
-      if (agent.credentialRef !== undefined && !isEnvRef(agent.credentialRef)) {
-        throw new Error(`${where}: agent "${agentId}" credentialRef must reference a secret (e.g. "env:NAME")`);
-      }
-    });
     automations.set(id, {
       enabled: true,
-      agents: {},
       connections: [],
       ...automation,
       id,

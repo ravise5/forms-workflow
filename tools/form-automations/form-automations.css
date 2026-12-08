@@ -19,6 +19,9 @@
     --fa-ai-bg: #f1ebfd;
     --fa-rules: #545454;
     --fa-rules-bg: #ececec;
+    --fa-escalated: #c4307a;
+    --fa-escalated-bg: #fdf0f6;
+    --fa-warning: #b86e00;
     --fa-radius: 6px;
 }
 
@@ -1680,6 +1683,478 @@ button.fa-node-selected:hover {
 
 .fa-toast-negative {
     background: var(--fa-negative);
+}
+
+/* agent steps: tools on the node, escalations */
+.fa-node-type-agent .fa-node-body {
+    gap: 1px;
+}
+
+.fa-tool-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    max-height: 40px;
+    overflow: hidden;
+    margin-top: 3px;
+}
+
+.fa-tool-chip {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    padding: 0 7px;
+    background: #eef6f2;
+    border: 1px solid #cfe5da;
+    border-radius: 9px;
+    font-size: 11px;
+    line-height: 17px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #23533f;
+}
+
+.fa-tool-chip strong {
+    font-weight: 700;
+}
+
+.fa-tool-chip-none {
+    background: #f4f4f4;
+    border-color: #e1e1e1;
+    color: var(--fa-muted);
+}
+
+.fa-tool-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 6px 0;
+}
+
+.fa-tool-list .fa-tool-chip {
+    font-family: "Source Code Pro", ui-monospace, monospace;
+}
+
+.fa-node-foot {
+    overflow: hidden;
+    margin-top: 3px;
+    font-size: 11px;
+    line-height: 15px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--fa-muted);
+}
+
+.fa-node-state-escalated {
+    background: var(--fa-escalated-bg);
+    border-color: var(--fa-escalated);
+}
+
+.fa-node-state-escalated .fa-node-mark {
+    background: var(--fa-escalated);
+}
+
+.fa-node-state-warning {
+    background: #fffaf2;
+    border-color: var(--fa-warning);
+}
+
+.fa-node-state-warning .fa-node-mark {
+    background: var(--fa-warning);
+}
+
+.fa-legend-escalated .fa-legend-swatch {
+    background: var(--fa-escalated);
+}
+
+.fa-legend-warning .fa-legend-swatch {
+    background: var(--fa-warning);
+}
+
+.fa-edge-escalation {
+    stroke: var(--fa-escalated);
+    stroke-width: 2.25;
+    stroke-dasharray: 6 5;
+}
+
+.fa-marker-escalation path {
+    fill: var(--fa-escalated);
+}
+
+.fa-edge-label-escalation {
+    background: var(--fa-escalated-bg);
+    border-color: var(--fa-escalated);
+    color: var(--fa-escalated);
+}
+
+/* agent step editor */
+.fa-agent-model {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    margin: 0 0 12px;
+}
+
+.fa-agent-tools,
+.fa-output-fields,
+.fa-kv {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.fa-agent-tools-item {
+    margin-bottom: 8px;
+    padding: 8px 10px;
+    background: #fafbfc;
+    border: 1px solid var(--fa-border);
+    border-radius: 8px;
+}
+
+.fa-agent-tools-head {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+}
+
+.fa-agent-tools-head strong {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.fa-tool-picks {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-top: 6px;
+}
+
+.fa-tool-pick {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+    font-size: 12px;
+}
+
+.fa-tool-pick-unknown code {
+    color: var(--fa-negative);
+    text-decoration: line-through;
+}
+
+.fa-output-field,
+.fa-kv li {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin-bottom: 6px;
+}
+
+.fa-output-field input:first-child {
+    width: 30%;
+}
+
+.fa-output-field input:nth-child(3),
+.fa-panel .fa-kv li input,
+.fa-panel .fa-kv li textarea {
+    flex: 1;
+    min-width: 0;
+}
+
+.fa-kv li code {
+    flex: none;
+    min-width: 96px;
+}
+
+.fa-help.fa-negative,
+.fa-negative {
+    color: var(--fa-negative);
+}
+
+.fa-link {
+    font-weight: 600;
+}
+
+/* agent trace in runs */
+.fa-agent-trace h4 {
+    margin: 16px 0 8px;
+}
+
+.fa-agent-llm {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    align-items: center;
+    margin: 8px 0;
+    font-size: 12px;
+}
+
+.fa-agent-instructions {
+    margin: 6px 0;
+    white-space: pre-wrap;
+}
+
+.fa-escalation {
+    display: flex;
+    gap: 6px;
+    align-items: flex-start;
+    border-left: 3px solid var(--fa-escalated);
+}
+
+.fa-inline-icon {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin-top: 2px;
+    fill: none;
+    stroke: currentcolor;
+    stroke-width: 1.8;
+}
+
+.fa-calls {
+    position: relative;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.fa-calls::before {
+    content: "";
+    position: absolute;
+    top: 12px;
+    bottom: 12px;
+    left: 11px;
+    width: 2px;
+    background: #dfe3e8;
+}
+
+.fa-call {
+    position: relative;
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    margin-bottom: 10px;
+}
+
+.fa-call-dot {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    margin-top: 6px;
+    background: var(--fa-positive);
+    border: 2px solid var(--fa-surface);
+    border-radius: 50%;
+    font-size: 11px;
+    font-weight: 700;
+    color: #fff;
+}
+
+.fa-call-error .fa-call-dot {
+    background: var(--fa-negative);
+}
+
+.fa-call-running .fa-call-dot {
+    background: var(--fa-info);
+}
+
+.fa-call-card {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 10px;
+    background: var(--fa-surface);
+    border: 1px solid #dfe3e8;
+    border-radius: 8px;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 5%);
+}
+
+.fa-call-running .fa-call-card {
+    border-color: var(--fa-info);
+    animation: fa-pulse-blue 1.6s ease-in-out infinite;
+}
+
+.fa-call-error .fa-call-card {
+    border-color: #f1b7ba;
+}
+
+.fa-call-head {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+}
+
+.fa-call-server {
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.fa-call-sep {
+    color: var(--fa-muted);
+}
+
+.fa-call-tool {
+    padding: 0 6px;
+    background: #f1f3f5;
+    border-radius: 4px;
+    font-weight: 600;
+}
+
+.fa-call-status {
+    padding: 0 7px;
+    border-radius: 9px;
+    font-size: 11px;
+    line-height: 17px;
+}
+
+.fa-call-status-ok {
+    background: var(--fa-positive-bg);
+    color: var(--fa-positive);
+}
+
+.fa-call-status-error {
+    background: var(--fa-negative-bg);
+    color: var(--fa-negative);
+}
+
+.fa-call-status-running {
+    background: var(--fa-info-bg);
+    color: var(--fa-info);
+}
+
+.fa-call-time {
+    margin-left: auto;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--fa-muted);
+}
+
+.fa-call-args,
+.fa-call-result {
+    display: flex;
+    gap: 6px;
+    margin-top: 5px;
+    overflow: hidden;
+    font-family: "Source Code Pro", ui-monospace, monospace;
+    font-size: 11.5px;
+    line-height: 16px;
+    overflow-wrap: anywhere;
+    color: #3b4450;
+}
+
+.fa-call-result-error {
+    color: var(--fa-negative);
+}
+
+.fa-call-label {
+    flex: none;
+    font-family: adobe-clean, "Source Sans Pro", system-ui, sans-serif;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    line-height: 16px;
+    text-transform: uppercase;
+    color: var(--fa-muted);
+}
+
+.fa-call-more {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 12px;
+    margin-top: 4px;
+    font-size: 12px;
+}
+
+.fa-call-more .fa-details {
+    flex: 1 1 100%;
+    min-width: 0;
+}
+
+.fa-call-card .fa-json {
+    max-width: 100%;
+    max-height: 240px;
+}
+
+/* agent steps need room for their tools and trace */
+@media (width > 1100px) {
+    .fa-diagram-layout:has(.fa-step-editor-agent, .fa-agent-trace) {
+        grid-template-columns: minmax(0, 1fr) 460px;
+    }
+}
+
+.fa-agent-result {
+    padding: 12px;
+    background: linear-gradient(180deg, var(--fa-ai-bg), var(--fa-surface) 70%);
+    border: 1px solid #ddd0f7;
+    border-radius: 10px;
+}
+
+.fa-agent-result-head {
+    display: flex;
+    gap: 24px;
+    align-items: flex-end;
+    margin-bottom: 8px;
+}
+
+.fa-agent-decision {
+    font-size: 18px;
+    text-transform: capitalize;
+}
+
+.fa-confidence {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin: 6px 0;
+}
+
+.fa-confidence-bar {
+    flex: 1;
+    height: 6px;
+    overflow: hidden;
+    background: #e8e2f6;
+    border-radius: 3px;
+}
+
+.fa-confidence-bar span {
+    display: block;
+    height: 100%;
+    background: var(--fa-ai);
+    border-radius: 3px;
+}
+
+.fa-confidence-value {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+}
+
+.fa-agent-summary {
+    margin: 6px 0;
+}
+
+/* wizard: services named in the description */
+.fa-services {
+    margin: 12px 0;
+}
+
+.fa-card.fa-services h3 {
+    margin: 0 0 4px;
+}
+
+.fa-requirements li.warning {
+    color: var(--fa-notice);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .fa-call-running .fa-call-card {
+        animation: none;
+    }
 }
 
 @media (width <= 800px) {

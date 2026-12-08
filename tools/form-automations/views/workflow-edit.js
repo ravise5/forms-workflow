@@ -9,7 +9,7 @@ export const STEP_TYPE_OPTIONS = [
   ['update_status', 'Update status', 'Change the status the customer sees'],
   ['ai_assess', 'Assessment', 'Estimate or classify (LLM if configured, else rules)'],
   ['lookup', 'Look up data', 'Find a record by key'],
-  ['agent', 'Call agent', 'Run a registered MCP/HTTP agent'],
+  ['agent', 'Agent', 'An LLM that works with MCP tools'],
   ['decision', 'Decision', 'Branch on a condition'],
   ['human_review', 'Human review', 'Send a prefilled review form and wait'],
   ['notify', 'Notify', 'Slack message or email'],
@@ -65,6 +65,40 @@ export function listAt(definition, { owner, key }, create = true) {
   return found ? branchList(found.step, key, create) : undefined;
 }
 
+/** The steps after the step with this id: the rest of each enclosing list, innermost first. */
+export function continuationAfter(definition, id) {
+  const path = [];
+  const search = (list, enclosing) => (list || []).some((step, index) => {
+    const here = [...enclosing, { list, index }];
+    if (step?.id === id) {
+      path.push(...here);
+      return true;
+    }
+    return childKeys(step).some((k) => search(branchList(step, k, false), here));
+  });
+  search(definition?.steps, []);
+  return path.reverse().flatMap(({ list, index }) => list.slice(index + 1));
+}
+
+/** The human_review steps that can still run after the step with this id, in order. */
+export function reviewsAfter(definition, id) {
+  const forward = [];
+  const visit = (list) => (list || []).forEach((s) => {
+    if (!s || typeof s !== 'object') return;
+    forward.push(s);
+    childKeys(s).forEach((k) => visit(branchList(s, k, false)));
+  });
+  visit(continuationAfter(definition, id));
+  return forward.filter((s) => s.type === 'human_review');
+}
+
+/** The human_review step an agent step hands the run to (escalateTo, or the first one after it). */
+export function escalationTarget(definition, step) {
+  const reviews = reviewsAfter(definition, step.id);
+  if (step.escalateTo) return reviews.find((s) => s.id === step.escalateTo) || null;
+  return reviews[0] || null;
+}
+
 export function allSteps(definition) {
   const out = [];
   const visit = (list) => (list || []).forEach((step) => {
@@ -110,7 +144,8 @@ export function availablePaths(definition, before) {
   const steps = allSteps(definition);
   const stop = before ? steps.findIndex((s) => s.id === before) : -1;
   (stop >= 0 ? steps.slice(0, stop) : steps).forEach((step) => {
-    (outputs[step.type] || []).forEach((field) => paths.push({ path: `steps.${step.id}.output.${field}`, label: `${step.name || step.id}: ${field}` }));
+    const fields = step.type === 'agent' ? Object.keys(step.output?.fields || {}).map((f) => `fields.${f}`) : [];
+    [...(outputs[step.type] || []), ...fields].forEach((field) => paths.push({ path: `steps.${step.id}.output.${field}`, label: `${step.name || step.id}: ${field}` }));
     if (step.type === 'human_review') paths.push({ path: `review.data.${step.decisionField || 'decision'}`, label: `${step.name || step.id}: decision` });
   });
   return paths;
@@ -120,10 +155,10 @@ export function availablePaths(definition, before) {
  * A new step with working defaults.
  * @param {string} type
  * @param {Object} definition
- * @param {Object} context - {agents, connections, reviewFormUrl, before}
+ * @param {Object} context - {connections, reviewFormUrl, before}
  */
 export function createStep(type, definition, {
-  agents = [], connections = [], reviewFormUrl = '', before,
+  connections = [], reviewFormUrl = '', before,
 } = {}) {
   const connection = (kind) => connections.find((c) => c.type === kind)?.id || kind;
   const inputs = definition?.inputs || {};
@@ -147,16 +182,21 @@ export function createStep(type, definition, {
         ...base, name: 'Look up policy', table: 'policies', key: inputs.policyNumber ? '{{ input.policyNumber }}' : '',
       };
     case 'agent': {
-      const agent = agents[0];
+      const mcp = connections.find((c) => c.type === 'mcp');
+      const input = Object.fromEntries(Object.keys(inputs).map((name) => [name, `{{ input.${name} }}`]));
       return {
         ...base,
-        id: uniqueId(definition, agent?.name || 'agent'),
-        name: agent?.name || 'Agent',
-        ...(agent ? { agent: agent.id } : {}),
-        agentName: agent?.name || 'Agent',
-        task: agent?.tool || 'invoke',
-        instructions: '',
-        data: {},
+        id: uniqueId(definition, mcp?.name || 'agent'),
+        name: mcp ? `${mcp.name} agent` : 'Agent',
+        instructions: mcp
+          ? `Use the ${mcp.name} tools to handle this submission. Summarize what you did.`
+          : 'Review this submission and summarize it.',
+        input,
+        tools: mcp ? [{ connection: mcp.id, mode: 'all' }] : [],
+        output: { fields: {} },
+        maxToolCalls: 6,
+        timeoutSeconds: 120,
+        onError: 'human_review',
       };
     }
     case 'decision': {

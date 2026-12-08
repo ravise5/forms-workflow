@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { server as acme } from '../agents/acme-fraud-check/mcp.js';
+import { createAgentRunner } from '../engine/agent.js';
 import { createEngine } from '../engine/engine.js';
+import { createScriptedLlm } from '../scripts/scripted-llm.js';
 import { createAssessor } from '../engine/steps.js';
 import { generateKey } from '../lib/crypto-box.js';
 import { generateSecret, signHeaders } from '../lib/webhooks.js';
@@ -20,14 +23,18 @@ async function setup() {
     steps: {
       assess: createAssessor({ llm: null }),
       lookup: async () => ({ output: { found: true, status: 'active', deductible: 500 }, source: { type: 'table', label: 't' } }),
+      runAgent: createAgentRunner({ llm: createScriptedLlm() }),
     },
     fetchImpl: async (url, init) => {
       gatewayCalls.push({ url, method: init.method, auth: init.headers.authorization });
-      if (url.includes('/agents/')) {
-        return Response.json({
-          decision: 'low_risk', confidence: 0.91, summary: 's', nextAction: 'continue',
+      const tool = /\/connections\/acme-fraud-check\/tools\/(\w+)$/.exec(url);
+      if (tool) {
+        const reply = await acme.handleRpc({
+          jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool[1], arguments: JSON.parse(init.body).arguments },
         });
+        return Response.json({ isError: reply.result.isError, result: reply.result.structuredContent, durationMs: 2 });
       }
+      if (url.includes('/connections/acme-fraud-check/tools?')) return Response.json({ tools: acme.tools });
       if (url.endsWith('/resume-links')) return Response.json({ url: 'https://site.test/review?resume=t' });
       return Response.json({ ok: true });
     },
@@ -43,7 +50,11 @@ async function setup() {
 const event = {
   type: 'com.adobe.forms.submission.created',
   data: {
-    submissionId: 'sub_1', data: { policyNumber: 'P-1', description: 'windshield chip', email: 'm@e.test' }, attachments: [],
+    submissionId: 'sub_1',
+    data: {
+      policyNumber: 'P-10442', incidentDate: new Date().toISOString().slice(0, 10), description: 'windshield chip', email: 'm@e.test', photos: [{ name: 'a.svg', url: 'https://gw.test/a' }],
+    },
+    attachments: [],
   },
 };
 
@@ -86,7 +97,8 @@ test('runs only signed events for active workflows, and calls the gateway with t
   const run = await (await admin('GET', `runs/${executionId}`)).json();
   assert.equal(run.status, 'succeeded');
   assert.ok(gatewayCalls.every((c) => c.auth === 'Bearer engine-key-123'));
-  assert.ok(gatewayCalls.some((c) => c.url === 'https://gw.test/adobe/forms/af/agents/acme-fraud-check/invoke'));
+  assert.ok(gatewayCalls.some((c) => c.url === 'https://gw.test/adobe/forms/af/connections/acme-fraud-check/tools?submissionId=sub_1'));
+  assert.ok(gatewayCalls.some((c) => c.url === 'https://gw.test/adobe/forms/af/connections/acme-fraud-check/tools/check_claim_fraud' && c.method === 'POST'));
   assert.equal((await webhook(engine, 'wf_1')).status, 200, 'duplicate deliveries are acknowledged once');
 
   const resumed = await admin('POST', 'workflows/wf_1/test', {

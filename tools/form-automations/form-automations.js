@@ -14,7 +14,6 @@ import { createApi, createContent } from './api.js';
 import {
   badge, button, field, h,
 } from './dom.js';
-import renderAgents from './views/agents.js';
 import renderAutomations from './views/automations.js';
 import renderConnections from './views/connections.js';
 import renderRuns from './views/runs.js';
@@ -26,7 +25,6 @@ const SDK_URL = 'https://da.live/nx/utils/sdk.js';
 
 const TABS = [
   ['automations', 'Automations'],
-  ['agents', 'Agents'],
   ['connections', 'Connections'],
   ['runs', 'Runs'],
 ];
@@ -155,7 +153,6 @@ async function start(root, { mode, getToken, context }) {
     main.replaceChildren(h('p', { class: 'fa-muted' }, 'Loading…'));
     try {
       if (view === 'new') await renderWizard(app, main, id);
-      else if (view === 'agents') await renderAgents(app, main);
       else if (view === 'connections') await renderConnections(app, main);
       else if (view === 'runs') await renderRuns(app, main, id);
       else await renderAutomations(app, main, id);

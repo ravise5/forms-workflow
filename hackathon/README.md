@@ -5,10 +5,12 @@ and human-in-the-loop steps that are themselves AEM forms. Business users set it
 **Form Automations** app in Experience Workspace by describing the workflow in plain language.
 
 Demo use case: Raj sets up the automation for the "Report a car claim" form (Act 1). Maya submits a
-claim with photos (Act 2). The workflow assesses the damage, looks up the policy and calls the
-customer-owned **Acme Fraud Check** agent over MCP. Claims under $2,000 with low risk are
-auto-approved; otherwise Ana, an adjuster, gets a Slack message with a link to a prefilled AEM
-review form. Her decision resumes the workflow and Maya's tracker moves to **Approved** (Act 3).
+claim with photos (Act 2). The workflow assesses the damage, looks up the policy and runs an
+**agent step**: an LLM that uses the tools of the customer's **Acme Fraud Check** MCP server.
+Claims under $2,000 with low risk are auto-approved; otherwise Ana, an adjuster, gets a Slack
+message with a link to a prefilled AEM review form. Her decision resumes the workflow and Maya's
+tracker moves to **Approved** (Act 3). Third-party services (HubSpot in the demo) are added as MCP
+connections, and agent steps use their tools.
 
 Everything runs locally with mock data. No secrets are committed; `.env` is generated locally.
 Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-labeling).
@@ -73,9 +75,10 @@ opened from a review link."
   creates single-use resume links for reviewers (`POST /resume-links`).
 - Accepts the reviewer's resumed submission and delivers `com.adobe.forms.submission.resumed`
   with `correlation.resumeOf`.
-- Brokers the engine's calls to agents and connections: checks the automation may use them,
-  injects the stored credential and records the call on the submission (shown in Runs as "Calls
-  made through the gateway").
+- Brokers the engine's MCP tool calls and connection actions: checks that the automation's
+  definition uses that connection and tool, injects the stored credential and records the call on
+  the submission (shown in Runs as "Calls made through the gateway"). Engines never see
+  credentials.
 - Hosts the [admin API](#admin-api) used by the Form Automations app.
 - Each automation maps to a webhook URL and a secret reference: app-created ones in the store, the
   pre-configured `auto_claims_fnol` in `config/automations.json` (only `env:` references).
@@ -91,7 +94,7 @@ its status and resume API, with a single-process file store.
 **Try it**: during Act 2 the `npm start` output shows `[gateway] accepted created submission` and
 `[gateway] delivered com.adobe.forms.submission.created`. `npm run smoke` calls every route over
 HTTP. Contracts: [Gateway API](#gateway-api), [Event contract](#event-contract),
-[Agent task contract](#agent-task-contract).
+[Agent task contract](#agent-task-contract) (the agent step's result).
 
 ### Form Automations app
 
@@ -103,8 +106,7 @@ Experience Workspace, it uses the SDK's IMS token and lists forms through the DA
 |---|---|
 | **Automations** (`#automations`) | List: form, status, generator, run counts and success rate. Detail: the workflow as a read-only diagram (click a step for its settings), field mapping, requirements, recent runs; **Edit workflow**, **Pause** / **Activate**, **Continue setup** for drafts. The pre-configured automation is read-only. |
 | **New automation** (`#new`) | The wizard below. |
-| **Agents** (`#agents`) | Register an MCP or HTTP agent with a Bearer or custom-header key; one-click preset for Acme Fraud Check under "Ready to register". **Discover tools** (MCP `tools/list`), **Test** with a sample agent task request (the response is checked against the contract), **Remove**. |
-| **Connections** (`#connections`) | Shared by all automations and connected once by an admin. Slack, Email and Salesforce: who connected them, the masked credential, **Replace credential** (or **Connect**), **Disconnect**; **Add connection**. "Platform" shows the LLM provider and the workflow engine. "Stored secrets" lists everything the gateway holds, masked, with its owner. |
+| **Connections** (`#connections`) | Shared by all automations and connected once by an admin. **MCP servers**: add one by URL (Streamable HTTP) with no auth, a Bearer token or custom headers; its tools are discovered (`tools/list`) and shown as chips; **Test a tool** with sample arguments (called through the gateway); **Refresh tools**, **Replace credential**, **Remove** (refused while an automation uses it). "Ready to connect" offers the local mock MCP servers (HubSpot, Slack, Email, Salesforce). **App connections**: the fixed Slack, Email and Salesforce connectors used by `notify`, `create_record` and review requests. "Platform" shows the LLM provider and the workflow engine. "Stored secrets" lists everything the gateway holds, masked, with its owner. |
 | **Runs** (`#runs`) | Every submission, filterable by automation. Detail: the run on the workflow diagram ([below](#workflow-diagram-editor-refine-and-validation)), status history, delivery, step log, gateway calls, the related review submission, submitted data and outputs. Updates live. |
 
 The **New automation** wizard:
@@ -112,13 +114,18 @@ The **New automation** wizard:
 1. **Pick a form**: forms from the content source (local: `demo/forms/`; Experience Workspace: DA).
 2. **Describe** the workflow in plain language (**Use the demo description** fills in the demo
    text), pick the generator, and set the review form page.
-3. **Review**: which generator produced the workflow, what it understood per sentence, notes,
-   the editable diagram ([below](#workflow-diagram-editor-refine-and-validation)), the field
-   mapping (matched by field name, label and type) and the name. **Save draft and continue**.
-4. **Check**: agents, connections and mapped fields, with links to fix what's missing.
-   **Re-check** picks up agents registered since.
-5. **Test**: runs the workflow once in the engine with sample data and the sample photos. Agents
-   and apps are really called; messages and records are marked [TEST]. The diagram shows the run
+3. **Review**: which generator produced the workflow, the services your description names
+   (✓ used, *X is connected now* with **Generate again**, or **X isn't connected → Add MCP
+   connection**, which opens Connections with the form prefilled and comes back here), what it
+   understood per sentence, notes, the editable diagram
+   ([below](#workflow-diagram-editor-refine-and-validation)), the field mapping (matched by field
+   name, label and type) and the name. **Save draft and continue**.
+4. **Check**: mapped fields, connections, the MCP tools agent steps select, and an LLM for agent
+   steps (a warning, not a blocker), with links to fix what's missing. **Re-check** picks up
+   connections added since.
+5. **Test**: runs the workflow once in the engine with sample data and the sample photos. Agent
+   steps really run on the LLM and call MCP tools (the calls carry a test flag and the mock apps
+   mark them [TEST]); app connections mark messages and records [TEST]. The diagram shows the run
    live.
 6. **Activate**: deploys the workflow to the engine (a webhook signing secret and an engine key
    are created in the secret store), turns it on and binds the form by setting
@@ -127,32 +134,118 @@ The **New automation** wizard:
 Text to workflow (`POST /admin/automations/generate`) returns a definition, the field mapping
 (inside `inputs`), the requirements and `generatedBy`:
 
-- **Rule-based template** (default; no AI): keyword rules for the "Claim triage" template. It
-  reports, per sentence, what it understood, what isn't supported (PDF, SMS, Teams) and what it
-  didn't understand. Agents are matched by name; an unregistered agent becomes a placeholder and a
-  missing requirement.
-- **LLM** (when configured): the model gets the schema, the registered agents and connections, the
-  form's fields and an example; its output is validated and its references checked. Invalid output
-  is rejected; in automatic mode the template is used instead and the UI says why.
+- **Rule-based template** (default without an LLM; no AI): keyword rules for the "Claim triage"
+  template. It reports, per sentence, what it understood, what isn't supported (PDF, SMS, Teams)
+  and what it didn't understand. It emits **agent steps** too: "Run Acme Fraud Check" becomes an
+  agent step with the tools of the MCP connection named like it (fraud, history and risk tools),
+  before the decision; "Add the customer to HubSpot" becomes a HubSpot agent step at the end
+  (search, then create the contact; `onError: continue`); other named services with an MCP
+  connection get a generic agent step. A service without a connection gets the note "X isn't
+  connected: add it as an MCP connection, then generate again."
+- **LLM** (when configured): the model gets the schema, the MCP connections with their tool lists,
+  the app connections, the form's fields and an example; its output is validated and its
+  connection and tool references checked. Invalid output is rejected; in automatic mode the
+  template is used instead and the UI says why.
+- Both report `services`: the third-party services the description names (a fixed list of SaaS
+  names plus "Run/Use/Check with/Add … to <Name>"), and whether a connection exists for each
+  (`gateway/generator/services.js`, deterministic).
 
 `generatedBy` is set by the gateway from its stored generation, never by the client, and edits
 after generation are marked.
 
 **Code**: `../tools/form-automations.html`; `../tools/form-automations/form-automations.js`
 (shell, routing, SDK detection, sign-in), `api.js`, `dom.js`, `views/automations.js`,
-`views/wizard.js`, `views/agents.js`, `views/connections.js`, `views/runs.js`,
-`form-automations.css`. Server side: `gateway/admin.js`, `gateway/agents.js`,
-`gateway/connections.js`, `gateway/generator/` (`index.js`, `claim-triage.js`, `llm.js`,
-`demo.js`), `lib/mcp-client.js`, `scripts/static-server.js` (`/dev-content/…` for local forms).
+`views/wizard.js`, `views/connections.js`, `views/runs.js`, `form-automations.css`. Server side:
+`gateway/admin.js`, `gateway/connections.js`, `gateway/generator/` (`index.js`, `claim-triage.js`,
+`llm.js`, `services.js`, `demo.js`), `lib/mcp-client.js`, `scripts/static-server.js`
+(`/dev-content/…` for local forms).
 Tests: `test/admin.test.js`, `scripts/smoke.js`, `scripts/browser-smoke.js`.
 
 **Real or mocked**: real UI and API. Local mode is tested end to end. Experience Workspace mode
-(SDK handshake, IMS token validation, DA admin API) is written but hasn't been run. The agent
-registry and MCP client are real (MCP Streamable HTTP, JSON responses); the demo agent is a mock.
+(SDK handshake, IMS token validation, DA admin API) is written but hasn't been run. MCP
+connections and the MCP client are real (Streamable HTTP, JSON or SSE-framed responses); the MCP
+servers in the demo are mocks.
 The rule-based template is real and deterministic; the LLM generator is tested against fake
 endpoints and was verified against Amazon Bedrock (Claude Opus 5.5).
 
 **Try it**: [Act 1](#demo-walkthrough).
+
+### Agent steps and MCP connections
+
+An **agent step** (`type: agent`) is the workflow step that works with third-party services. It's an
+LLM tool-use loop over the tools of MCP servers that an admin connected once.
+
+**What it does**
+
+- **Settings**:
+  - `instructions` in plain language and `input` (expressions, e.g. `{{ input.policyNumber }}`);
+  - `tools`: the MCP connections it may use, each with a tool filter (`mode`: `all`, `selected` or
+    `except`, with `names`), like n8n's MCP Client Tool;
+  - `output.fields`: extra fields to return (name, type, description);
+  - `maxToolCalls` (default 8), `timeoutSeconds` (default 120);
+  - `onError`: `human_review` (default), `continue` or `fail`; `escalateTo` names the review step.
+- **Model**: the configured LLM, with native tool calling for all three `LLM_API`s (OpenAI
+  `tools`/`tool_calls`, Anthropic `tool_use`/`tool_result`, Bedrock Converse
+  `toolUse`/`toolResult`). Tools are exposed as `<connection>__<tool>`, plus `submit_result`, whose
+  schema is the [agent task contract](#agent-task-contract) response (`decision`, `confidence`,
+  `summary`, `nextAction`, `fields`). Later steps use `steps.<id>.output.decision`,
+  `….fields.riskScore` and so on.
+- **Brokered tool calls**: the engine lists and calls tools only through the gateway
+  (`GET /connections/{id}/tools`, `POST /connections/{id}/tools/{tool}`), with its engine key. The
+  gateway checks that the automation's definition uses that connection and allows that tool (403
+  otherwise), adds the stored credential, bounds the result to 20 kB and records the call.
+- **Handing to a person**: `nextAction: needs_human` or `request_more_info` sends the run to the
+  review step (`escalateTo`, or the first `human_review` after the agent step). The steps in
+  between are skipped; after the review, the run continues after it. The review message and form
+  get the agent's reason (`escalation.reason`).
+- **No LLM, never faked**: without an LLM, or when the loop fails (LLM error, timeout, tool listing
+  failure, invalid result, no result), the step follows `onError`: by default it hands the run to
+  the review with "Acme Fraud Check couldn't run: no LLM is configured". There's no rule-based
+  stand-in for agent steps. The wizard and Check say "requires an LLM" when none is configured.
+- **Review requests over MCP**: a `human_review` step can notify through an MCP tool
+  (`notify: {connection, tool, arguments}`, with `{{ link.url }}`). It's a direct tool call, not an
+  agent step, so review requests still go out when the LLM is down.
+- **MCP connections**: register a URL (Streamable HTTP; JSON or SSE-framed responses), auth (none,
+  Bearer, or custom headers) and the credential (stored encrypted, write-only). Tools are
+  discovered and stored; **Test a tool** calls one through the gateway. Each call opens an MCP
+  session and ends it afterwards. Pointing a connection at another server (a new URL origin) or
+  changing its auth drops the stored credential and the discovered tools, so a credential is
+  never sent to a server it wasn't given for. The legacy Slack, Email and
+  Salesforce app connections still work alongside, for `notify` and `create_record` steps.
+
+**In the app**
+
+- Diagram: an agent node shows `AI: <model>` (or **needs an LLM** / **no LLM**), its MCP servers
+  and tools as chips (`Acme Fraud Check · 2 tools`), and where it hands the run (`⤳ Adjuster
+  review if it needs a person or fails`).
+- Editor (click the node): instructions, MCP servers with the tool filter and tool checkboxes (from
+  discovery), input, output fields, max tool calls, timeout, "If it fails" and "Hand the run to",
+  and the model.
+- Runs: the agent's trace. Each tool call is a card on a timeline (connection › tool, ok or error,
+  duration, arguments and result in brief, both in full on demand), followed by the result (decision,
+  confidence bar, next action, summary, fields) and the model, API, turns and duration. It updates
+  live while the agent works. An agent that handed the run to a person is marked **Handed to a
+  person**, with a dashed arrow to the review and the skipped steps dashed; one that failed with
+  `onError: continue` is marked **Failed, continued**. "Calls made through the gateway" lists every
+  MCP tool call.
+
+**Code**: `engine/agent.js` (the loop), `engine/interpreter.js` (agent executor, escalation,
+`onError`), `lib/llm.js` (`chat()` with tools), `lib/mcp-client.js`, `lib/mcp-server.js` (for the
+mocks), `gateway/connections.js` (MCP connections, `toolAllowed`), `gateway/handler.js` (broker
+routes), `gateway/automations.js` (`permissions()`: connections and tool policy from the
+definition), `workflow/definition.js` (`checkAgentStep`, `escalationTarget`), app:
+`views/connections.js`, `views/step-editor.js`, `views/diagram.js`, `views/runs.js`,
+`views/wizard.js`. Tests: `test/llm.test.js`, `test/interpreter.test.js`, `test/engine.test.js`,
+`test/admin.test.js`, `test/workflow.test.js`, `test/fraud-agent.test.js`,
+`../test/unit/form-automations-editor.test.js`, `scripts/smoke.js`, `scripts/browser-smoke.js`.
+
+**Real or mocked**: the agent loop, broker, MCP client and connections are real. The MCP servers in
+the demo are local mocks ([below](#mock-agents-and-services)). Tests use the scripted test LLM
+(deterministic, not AI); the loop was verified against Claude Opus 5.5 on Amazon Bedrock.
+
+**Try it**: [Act 1](#demo-walkthrough) (Acme Fraud Check tool test, the HubSpot moment), then
+**Runs** → a claim → click *Acme Fraud Check*. For the hand-off, submit a claim with policy
+`P-66666` (watchlist), or run without an LLM.
 
 ### Workflow diagram, editor, refine and validation
 
@@ -165,8 +258,9 @@ endpoints and was verified against Amazon Bedrock (Claude Opus 5.5).
   read-only on the automation detail, editable in the wizard, and with the run overlaid in Runs
   and in the wizard's Test step.
 - **Editing** (wizard step Review, or **Edit workflow** on an automation): click a step to edit it
-  in the side panel: name, status and customer message, assessment mode, agent, connection,
-  recipients and text, review form and assignee, review decisions, decision conditions (value,
+  in the side panel: name, status and customer message, assessment mode, an agent step's
+  instructions, MCP tools, outputs and error handling, connection, recipients and text, review form
+  and assignee, review decisions, decision conditions (value,
   operator, compared value, reason; all or any) and branch labels, or the whole step as JSON.
   **+** on an arrow inserts a step there. **↑ Move up** / **↓ Move down** (past the end of a branch,
   the step moves out of it), **Delete step**, **Undo**, **Reset to generated** (or **Revert to
@@ -185,8 +279,10 @@ endpoints and was verified against Amazon Bedrock (Claude Opus 5.5).
   removing the Salesforce case, and stopping customer emails; anything else is reported as not
   handled. With an LLM configured, the LLM refines and the rules are the labeled fallback.
   Refinements are recorded on the automation with labels set by the gateway.
-- **Run overlay**: each step shows *done*, *running*, *waiting for a person*, *failed*, *skipped*
-  or *not reached*. The path taken is green; the arrow into a running or waiting step is animated.
+- **Run overlay**: each step shows *done*, *running*, *waiting for a person*, *handed to a
+  person*, *failed, continued*, *failed*, *skipped* or *not reached*. The path taken is green; the
+  arrow into a running or waiting step is animated; an agent's hand-off to a review is a dashed
+  arrow. Agent steps show their tool-call trace ([above](#agent-steps-and-mcp-connections)).
   Clicking a step shows when it started, its duration, what it ran on, its inputs and outputs; a
   decision lists each check with the actual value; a review shows how long the reviewer took. It
   refreshes every 1.5 seconds while the run is live, and shows the definition version the run
@@ -216,21 +312,23 @@ times fixes it.
 
 **What it does**
 
-- Credentials go in through the admin API and never come back out: connection credentials, agent
-  keys, and each automation's webhook signing secret, engine key and engine webhook URL. Responses
-  carry secret ids and masked values only.
+- Credentials go in through the admin API and never come back out: connection credentials (MCP
+  Bearer tokens and custom header values, app connection keys), and each automation's webhook
+  signing secret, engine key and engine webhook URL. Responses carry secret ids and masked values
+  only.
 - Encrypted at rest with AES-256-GCM under `SECRETS_MASTER_KEY`, each bound to its record id.
   **Connections → Stored secrets** lists them, masked, with their owner. Values can be replaced,
   never read back.
 - Engines never receive stored credentials: they call the gateway's broker routes with their
-  engine key, and the gateway injects the agent key or connection credential. The local engine
+  engine key, and the gateway injects the MCP or connection credential, only for the connections
+  and tools the automation's definition uses. The local engine
   keeps each workflow's webhook secret and engine key encrypted with `ENGINE_MASTER_KEY`.
 - Form definitions and DA/EW content hold only the `automationId`, because form JSON is publicly
   readable. `config/automations.json` holds only `env:` references; the gateway refuses literal
   secrets in it.
 - Resume tokens are stored hashed, and masked (`resume=••••`) in run traces.
 
-**Code**: `gateway/secrets.js`, `lib/crypto-box.js`, `gateway/connections.js`, `gateway/agents.js`,
+**Code**: `gateway/secrets.js`, `lib/crypto-box.js`, `gateway/connections.js`,
 `gateway/config.js`, `engine/engine.js`. Tests: `test/secrets.test.js`, `test/admin.test.js`,
 `test/engine.test.js`.
 
@@ -249,20 +347,22 @@ grep -c "$(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)" .data/store.json   
 **What it does**
 
 - A generic interpreter runs `forms-workflow/v1` definitions: `update_status`, `ai_assess`,
-  `lookup`, `agent`, `decision`, `human_review` (waits for the review form, continues on
-  `submission.resumed`), `notify`, `create_record`. See [Workflow definitions](#workflow-definitions).
+  `lookup`, `agent` (LLM tool-use loop over MCP, [above](#agent-steps-and-mcp-connections)),
+  `decision`, `human_review` (waits for the review form, continues on `submission.resumed`),
+  `notify`, `create_record`. See [Workflow definitions](#workflow-definitions).
 - The local engine has a management API (`/api/workflows/{id}`: create or update, activate,
   deactivate, test; `/api/runs`), one signed webhook per workflow (`/webhooks/{id}`) plus
   `/webhook` for the pre-configured automation. It verifies signatures, keeps run history and up to 20 definition versions per workflow, and lists
   executions at http://localhost:8790/. Duplicate deliveries aren't run twice.
 - Each run records a trace: per step, the status, what it ran on, inputs, outputs, the branch
-  taken, the duration, and how long a review waited.
+  taken, the duration, how long a review waited, and for agent steps every tool call (updated
+  while the agent works), the model and turns, the error and the hand-off.
 - The gateway talks to engines through an adapter: `createWorkflow`, `updateWorkflow`, `activate`,
   `deactivate`, `testRun`, `listRuns`, `getRun`. `ENGINE_TYPE` selects `local` (default, over the
   management API above; workflow secrets encrypted with `ENGINE_MASTER_KEY`) or `fusion` (a
   documented stub).
 
-**Code**: `engine/interpreter.js`, `engine/engine.js`, `engine/steps.js` (assessment and lookup),
+**Code**: `engine/interpreter.js`, `engine/agent.js`, `engine/engine.js`, `engine/steps.js` (assessment and lookup),
 `engine/server.js`, `workflow/definition.js`, `lib/expressions.js`, `gateway/engines/index.js`,
 `gateway/engines/local.js`, `gateway/engines/fusion.js`, `workflows/claims-triage.json`. Tests:
 `test/interpreter.test.js`, `test/engine.test.js`, `test/workflow.test.js`.
@@ -279,27 +379,33 @@ curl -s -H "authorization: Bearer $(grep '^ENGINE_ADMIN_KEY=' .env | cut -d= -f2
 
 ### Mock agents and services
 
-Everything here is a mock with deterministic behavior and no AI.
+Everything here is a mock with deterministic behavior and no AI. The MCP servers speak MCP
+Streamable HTTP (`initialize`, `tools/list`, `tools/call`) and need `Authorization: Bearer <token>`.
+Calls made by the wizard's **Test** carry a test flag (`_meta`), and the mocks mark them [TEST].
 
 | Mock | Where | What it does |
 |---|---|---|
-| Acme Fraud Check | `agents/acme-fraud-check/`, http://localhost:8791 | Stand-in for a customer-owned agent. MCP Streamable HTTP at `/mcp` (tool `check_claim_fraud`) and plain HTTP at `POST /agent`, both with `Authorization: Bearer <ACME_FRAUD_API_KEY>`. Risk score from: the watchlist policy `P-66666`, no photos, an amount over $10,000, a missing or future incident date, an incident more than 90 days ago. Result `low_risk` (0.91, `continue`), `medium_risk` or `high_risk` (`needs_human`). The demo claim gives `low_risk`, 0.91. |
-| Slack, email, Salesforce | `mocks/`, http://localhost:8792 | A Slack incoming webhook (`/slack/services/…`), an HTTP email API (`/email/v1/send`) and Salesforce REST sObject create (`/salesforce/services/data/v60.0/sobjects/Case/`). The page at `/` is Ana's inbox: Slack messages with review links, emails and Salesforce cases (`/api/messages` as JSON). Kept in memory, so they're cleared when the services restart. The gateway's connectors call the real Slack and Salesforce API shapes; email uses a simple HTTP API. |
-| Demo connections | `scripts/seed.js` | On every start, creates the Slack, Email and Salesforce connections ("connected by Acme admin") through the admin API, so their credentials go through the secret store. Existing connections are left alone. |
-| Policy table | `demo/data/policies.json` | Lookup table: `P-88231` (Maya, active, $500 deductible), `P-10442` (active, $250), `P-66666` (active; on the fraud agent's watchlist), `P-30017` (lapsed). |
-| Damage estimator | `engine/steps.js` | Used by `ai_assess` when no LLM is configured: prices keywords in the description (bumper $2,200, tail light $1,200, windshield $450, mirror $350, door $900; otherwise $800). Photos aren't analyzed. Labeled "Rule-based estimator (no AI)". |
+| Acme Fraud Check | `agents/acme-fraud-check/`, http://localhost:8791/mcp (`ACME_FRAUD_API_KEY`) | Stand-in for the customer's own MCP server. Tools: `check_claim_fraud {policyNumber, incidentDate, amount, photoCount, description}` → `{decision, confidence, riskScore, findings, nextAction, summary}`; `get_claim_history {policyNumber}`; `get_policy {policyNumber}`. Risk score from: the watchlist policy `P-66666` (which also has 2 claims in the last 12 months), no photos, an amount over $10,000, a missing or future incident date, an incident more than 90 days ago. Result `low_risk` (0.91, `continue`), `medium_risk` or `high_risk` (`needs_human`). The demo claim gives `low_risk`, 0.91. |
+| HubSpot | http://localhost:8792/hubspot/mcp (`MOCK_HUBSPOT_TOKEN`) | `search_contacts {query}`, `create_contact {email, firstname, lastname, …}` (fails on a duplicate email; test calls aren't kept). Pre-seeded contact `sam.lee@example.com`. For the "add a new third party" moment in Act 1. |
+| Slack, Email, Salesforce MCP | http://localhost:8792/slack/mcp, `/email/mcp`, `/salesforce/mcp` (`MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN`) | `post_message`, `list_channels`; `send_email`; `create_case`, `create_record`. Offered under **Connections → Ready to connect**. |
+| Slack, email, Salesforce APIs | `mocks/`, http://localhost:8792 | A Slack incoming webhook (`/slack/services/…`), an HTTP email API (`/email/v1/send`) and Salesforce REST sObject create (`/salesforce/services/data/v60.0/sobjects/Case/`), used by the app connections. |
+| Inbox | http://localhost:8792/ | Ana's view of everything the mocks received: Slack messages with review links, emails, Salesforce cases and HubSpot contacts, with the tool that made each and [TEST] marks (`/api/messages` as JSON). Kept in memory, so it's cleared when the services restart. |
+| Demo connections | `scripts/seed.js` | On every start, creates the Slack, Email and Salesforce app connections and the **Acme Fraud Check** MCP connection ("connected by Acme admin") through the admin API, so their credentials go through the secret store, and discovers the MCP tools. Existing connections are left alone. HubSpot isn't seeded: you add it in Act 1. |
+| Policy table | `demo/data/policies.json` | Lookup table: `P-88231` (Maya, active, $500 deductible), `P-10442` (active, $250), `P-66666` (active; on the fraud check's watchlist), `P-30017` (lapsed). |
+| Damage estimator | `engine/steps.js` | Used by `ai_assess` when no LLM is configured or the call fails: prices keywords in the description (bumper $2,200, tail light $1,200, windshield $450, mirror $350, door $900; otherwise $800). Photos aren't analyzed. Labeled "Rule-based estimator (no AI)". |
+| Scripted test LLM | `scripts/scripted-llm.js` | **Tests only**, never used by `npm start`. A deterministic stand-in labeled `scripted-test-llm`: in agent steps it calls every allowed tool once with arguments taken from the input by name, then submits a result copied from a tool result that has a decision. Generation requests get HTTP 400. `npm run smoke` and `npm run smoke:browser` run it as an OpenAI-compatible server. |
 | Demo forms and pages | `demo/` | Claim form (`forms/claim.json`, `claim.html`), review form (`forms/review.json`, `review.html`), sample photos (`photos/`), an index page at http://localhost:3001/hackathon/demo/. |
 | Claim PDF | — | Not built; the generator says so when asked. |
 
-**Try it**: **Agents → Acme Fraud Check → Test**, or call the agent directly:
+**Try it**: **Connections → Acme Fraud Check → Test a tool**, or call the MCP server directly:
 
 ```bash
 cd hackathon
-curl -s -X POST http://localhost:8791/agent \
+curl -s -X POST http://localhost:8791/mcp \
   -H "authorization: Bearer $(grep '^ACME_FRAUD_API_KEY=' .env | cut -d= -f2-)" \
-  -H 'content-type: application/json' \
-  -d '{"task":"check_claim_fraud","submission":{"id":"sub_demo","data":{"policyNumber":"P-66666","incidentDate":"2026-12-01","amount":900},"attachments":[]}}'
-# {"decision":"high_risk","confidence":0.88,"summary":"Policy is on the special investigations watchlist. …","nextAction":"needs_human",…}
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check_claim_fraud","arguments":{"policyNumber":"P-66666","incidentDate":"2026-12-01","amount":900,"photoCount":0}}}'
+# {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"decision\":\"high_risk\",…"}],…}}
 ```
 
 ### AI labeling
@@ -315,8 +421,11 @@ Nothing is presented as AI unless an LLM actually ran.
   `AI: <model>`, plus `rules if it fails` only for tasks that have rule-based logic); in a run it
   shows what actually ran, including **LLM failed → rules (no AI)**.
 - Each run step records what it ran on: `Rule-based estimator (no AI)`, `AI: <model> via <host>`,
-  `LLM failed (timeout) → Rule-based estimator (no AI)`, `Agent …`, `Mock data table …`. The review
-  form shows it as "Assessment made by".
+  `LLM failed (timeout) → Rule-based estimator (no AI)`, `Mock data table …`, `No LLM configured`.
+  The review form shows the assessment's as "Assessment made by".
+- Agent steps never fall back to rules: the node says `AI: <model>`, or **needs an LLM** when
+  none is configured; a run that couldn't use the LLM says **no LLM** or the error, and hands the
+  run to a person (or follows `onError`).
 - The claim tracker's step is "Automated review", which is true either way.
 
 **Code**: `../tools/form-automations/dom.js` (`generatorBadge`, `sourceBadge`),
@@ -332,6 +441,35 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### MCP agent steps (checkpoint, 2026-12-08)
+
+- `agent` step: an LLM tool-use loop over the tools of MCP connections, with a per-connection tool
+  filter (all, selected, all except), output fields (agent task contract), max tool calls, timeout
+  and `onError` (`human_review` by default, `continue`, `fail`). `needs_human` and
+  `request_more_info` hand the run to the review step. Without an LLM it's never faked.
+- Native tool calling in `lib/llm.js` for `openai-chat`, `anthropic-messages` and
+  `bedrock-converse`.
+- MCP connections: register a URL with no auth, Bearer or custom headers; discover and test tools.
+  The engine calls tools only through new gateway broker routes, scoped to the connections and
+  tools the automation's definition uses.
+- The Agents screen and the agent registry (MCP and HTTP agents called with the agent task
+  contract, `POST /agents/{id}/invoke`) are removed; A2A isn't planned. Acme Fraud Check is now an MCP server with three tools, seeded as a connection.
+- Mock MCP servers: HubSpot (new), Slack, Email, Salesforce; the inbox shows HubSpot contacts.
+- Generators emit agent steps; the wizard lists the services a description names and offers
+  "X isn't connected → Add MCP connection", then **Generate again**.
+- Diagram: agent nodes with model and tool chips; *handed to a person* and *failed, continued*
+  states with a dashed hand-off arrow. Step editor for agent steps. Runs: the tool-call trace and
+  the agent's result.
+- `notify`, `create_record`, the Slack, Email and Salesforce app connections, `ai_assess` and
+  `lookup` are unchanged (the final step vocabulary is pending a decision).
+- Tests: scripted test LLM (deterministic, not AI) for unit, HTTP and browser smoke tests.
+- After upgrading, run `npm run reset`: automations saved with registry agent steps no longer
+  validate.
+- Review fixes: changing an MCP connection's URL drops its credential; MCP sessions are ended
+  after each call; **Generate again** updates a saved draft instead of creating another; generated
+  agent checks without a review step use `onError: fail`; an agent's hand-off reason only reaches
+  the review it was handed to; the run diagram skips the other branches around that review.
 
 ### Amazon Bedrock support and LLM fallback (2026-12-08)
 
@@ -418,7 +556,7 @@ npm start
     Maya (claim form):           http://localhost:3001/hackathon/demo/claim.html
     Ana (Slack, email, Salesforce mocks): http://localhost:8792/
     Engine executions:           http://localhost:8790/
-    Acme Fraud Check API key (paste when registering the agent): see ACME_FRAUD_API_KEY in hackathon/.env
+    HubSpot MCP token (paste when adding the HubSpot MCP connection in Act 1): see MOCK_HUBSPOT_TOKEN in hackathon/.env
   Press Ctrl+C to stop.
 ```
 
@@ -437,8 +575,8 @@ starting anything. Variables set in the shell take precedence over `.env`.
 | Engine | `ENGINE_TYPE`, `ENGINE_PORT`, `ENGINE_URL`, `ENGINE_PUBLIC_URL`, `ENGINE_ADMIN_KEY`, `ENGINE_MASTER_KEY` | Which engine app-created automations use; the local engine's management key and secret encryption |
 | Pre-configured automation | `AUTO_CLAIMS_FNOL_WEBHOOK_URL`, `AUTO_CLAIMS_FNOL_WEBHOOK_SECRET`, `AUTO_CLAIMS_FNOL_ENGINE_KEY`, `REVIEW_FORM_URL` | Referenced as `env:NAME` by `config/automations.json` |
 | LLM (optional; off until set) | `LLM_API`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_API_KEY_HEADER`, `LLM_QUERY`, `LLM_VISION`, `LLM_TIMEOUT_MS`, `LLM_MAX_TOKENS`, `LLM_ANTHROPIC_VERSION` | See [Enabling a real LLM](#enabling-a-real-llm) |
-| Fraud agent | `ACME_FRAUD_PORT`, `ACME_FRAUD_MCP_URL`, `ACME_FRAUD_API_KEY` | The key you paste when registering the agent |
-| Mock apps | `MOCKS_PORT`, `MOCKS_URL`, `MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN` | Stored as the seeded connections' credentials |
+| Acme Fraud Check MCP server | `ACME_FRAUD_PORT`, `ACME_FRAUD_MCP_URL`, `ACME_FRAUD_API_KEY` | Stored as the seeded MCP connection's Bearer token |
+| Mock apps | `MOCKS_PORT`, `MOCKS_URL`, `MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN`, `MOCK_HUBSPOT_TOKEN` | Stored as the seeded connections' credentials; `MOCK_HUBSPOT_TOKEN` is what you paste when adding HubSpot in Act 1 (added to an older `.env` on the next start) |
 | Web | `DEMO_WEB_PORT`, `BIND_HOST` | Demo pages and the app; services listen on `127.0.0.1` unless `BIND_HOST` is set |
 
 `GATEWAY_ALLOW_LOCAL_TARGETS=true` allows `http://` and localhost targets for local development;
@@ -462,8 +600,8 @@ runs, so the app can show it as a (read-only) diagram.
 | | | http://localhost:3001/hackathon/demo/ | Everyone: index of the demo pages |
 | 8787 | gateway | http://localhost:8787/adobe/forms/af/… (`/health`) | The form block and the app call it; no UI |
 | 8790 | engine | http://localhost:8790/ | Everyone: engine executions; the gateway calls `/api` and `/webhooks` |
-| 8791 | Acme Fraud Check | http://localhost:8791/mcp, `/agent` | The gateway's agent broker; the Agents screen |
-| 8792 | mock apps | http://localhost:8792/ | Ana: mock Slack, email inbox and Salesforce cases |
+| 8791 | Acme Fraud Check | http://localhost:8791/mcp | The gateway's tool broker and **Test a tool** (MCP, Bearer) |
+| 8792 | mock apps | http://localhost:8792/; MCP at `/hubspot/mcp`, `/slack/mcp`, `/email/mcp`, `/salesforce/mcp` | Ana: mock Slack, email, Salesforce cases and HubSpot contacts; the gateway calls the APIs and MCP servers |
 
 The smoke tests use the same services on ports +10000 (13001, 18787, 18790, 18791, 18792).
 
@@ -475,8 +613,9 @@ The smoke tests use the same services on ports +10000 (13001, 18787, 18790, 1879
 - **No restart** for changes to the app (`../tools/form-automations/`) or the form block
   (`../blocks/form/`): reload the page (hard-refresh if it still looks old, see
   [Troubleshooting](#troubleshooting)).
-- State in `.data/` survives restarts: submissions, attachments, secrets, agents, automations,
-  engine workflows and runs, form bindings. The mock inbox doesn't.
+- State in `.data/` survives restarts: submissions, attachments, secrets, connections (including
+  MCP servers added in the app), automations, engine workflows and runs, form bindings. The mock
+  inbox and the mock HubSpot contacts don't.
 - One service at a time: `npm run web`, `npm run gateway`, `npm run engine`,
   `npm run fraud-agent`, `npm run mocks` (then `npm run seed` for the connections).
 
@@ -489,25 +628,29 @@ npm run reset   # deletes .data/
 npm start
 ```
 
-This clears submissions, attachments, stored secrets, registered agents, app-created automations,
-engine workflows and runs, and form bindings (the claim form goes back to `auto_claims_fnol`).
-`.env` is kept, and the demo connections are seeded again on start. Review links created before the
-reset stop working.
+This clears submissions, attachments, stored secrets, MCP connections added in the app (HubSpot),
+app-created automations, engine workflows and runs, and form bindings (the claim form goes back to
+`auto_claims_fnol`). `.env` is kept, and the demo connections (including the Acme Fraud Check MCP
+connection) are seeded again on start. Review links created before the reset stop working. Reset
+once after upgrading to the MCP agent steps: older automations use registry agent steps, which no
+longer validate.
 
 ### Running the tests
 
 | Command | Where | What it covers | Needs |
 |---|---|---|---|
 | `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): gateway, webhooks, secrets, admin API, generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), fraud agent | Node only |
-| `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path, and the app flow over the admin API | Node only |
-| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (including diagram, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram. Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
+| `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, generating again, test run, activation, a claim through the HubSpot agent) | Node only |
+| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (MCP tool test, the HubSpot moment, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace. Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/` | Root `npm install` |
 | `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`) and the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
 
 The smoke tests start their own services on ports +10000 with a temporary data folder, so they can
-run while `npm start` is running. They never call an LLM.
+run while `npm start` is running. They never call a real LLM: they ignore the `LLM_*` settings in
+`.env` and use the [scripted test LLM](#mock-agents-and-services) on port 18793, so agent steps run
+their tool-use loop deterministically.
 
 ## Demo walkthrough
 
@@ -515,30 +658,42 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
 
 **Act 1: Raj builds the automation** (Form Automations app)
 
-1. **Connections**: Slack, Email and Salesforce show *Connected* by "Acme admin", credentials
-   masked. The LLM card says whether a provider is configured.
-2. **Agents → Ready to register → Acme Fraud Check → Use**. Paste the API key
-   (`ACME_FRAUD_API_KEY` in `hackathon/.env`), **Register agent**. The app discovers the MCP tool
-   `check_claim_fraud`. **Test** with the sample request: `low_risk`, confidence 0.91.
-3. **Automations → New automation → Report a car claim → Use the demo description → Generate
-   workflow**. With no LLM configured, the badge says **Generated by rules (no AI)** and every
-   sentence shows what was understood; the PDF part is flagged as unsupported. The workflow is
-   shown as a diagram: the assessment step says **rules (no AI)**, the decision branches are
-   labeled *Auto-approve* / *Needs adjuster*. To tweak it:
-   - click a step to edit it in the side panel (threshold, agent, connection, message text,
-     review form), move it up or down, or delete it; **+** on an arrow adds a step there;
+1. **Connections**: under **MCP servers**, *Acme Fraud Check* (the customer's own MCP server) shows
+   *Connected* by "Acme admin" with its tools as chips: `check_claim_fraud`, `get_claim_history`,
+   `get_policy`. **Test a tool** → `check_claim_fraud` → **Call tool**: `low_risk`, confidence 0.91,
+   "called through the gateway; the credential stayed there". Below, the Slack, Email and
+   Salesforce app connections, credentials masked, and the LLM card. Agent steps need an LLM
+   ([Enabling a real LLM](#enabling-a-real-llm)); without one they hand every claim to the adjuster.
+2. **Automations → New automation → Report a car claim → Use the demo description**, and add a
+   sentence at the end: *Add the customer to HubSpot.* Pick the generator (with an LLM,
+   "Automatic: AI"), **Generate workflow**. The banner says which generator produced the
+   workflow (**Generated by AI** or **Generated by rules (no AI)**).
+3. **The HubSpot moment**: "Services in your description" lists Slack, Salesforce and Acme Fraud
+   Check ✓, and **✗ HubSpot isn't connected → Add MCP connection**. Click it: Connections opens
+   with the HubSpot form prefilled (URL `http://localhost:8792/hubspot/mcp`, Bearer). Paste
+   `MOCK_HUBSPOT_TOKEN` from `hackathon/.env` (`grep '^MOCK_HUBSPOT_TOKEN=' hackathon/.env`),
+   **Add and discover tools**: `search_contacts`, `create_contact`. The app returns to the
+   review: *HubSpot is connected now* → **Generate again**. A HubSpot agent step appears at the end
+   of the workflow.
+4. **Review the diagram**: *Acme Fraud Check* is an agent step with `AI: <model>` (or **needs an
+   LLM**), the chip `Acme Fraud Check · 2 tools` and "⤳ Adjuster review if it needs a person or
+   fails"; the decision branches are labeled *Auto-approve* / *Needs adjuster*. Click the agent
+   step: instructions, the MCP servers and their tool checkboxes, input, output fields, max tool
+   calls, timeout, "If it fails" (hand to a person) and "Hand the run to". To tweak the workflow:
+   - click any step to edit it in the side panel, move it up or down, or delete it; **+** on an
+     arrow adds a step there (the menu has **Agent: An LLM that works with MCP tools**);
    - type a follow-up such as *Auto-approve under $1,500 instead* and **Refine**: the card lists
      what changed (2000 → 1500) and the changed steps are marked in the diagram (**Undo this
-     change** reverts it);
-   - every edit is validated as `forms-workflow/v1` (for example, moving the assessment below the
-     decision that uses its estimate is flagged on the steps that break); Save is disabled until
-     it's valid.
+     change** reverts it); with an LLM, *Only add the customer to HubSpot when the claim is
+     approved* wraps the HubSpot step in a decision;
+   - every edit is validated as `forms-workflow/v1`; Save is disabled until it's valid.
 
    Check the field mapping, **Save draft and continue**.
-4. **Check**: agents, connections and fields are all ✓. **Test** runs the workflow once in the engine
-   with sample data and photos; the diagram lights up step by step and stops at *Adjuster review*,
-   waiting (messages are marked [TEST]).
-5. **Activate**: the workflow goes live in the engine and the claim form's
+5. **Check**: fields, connections and the agent steps' tools are ✓ (a missing LLM shows as a
+   warning). **Test** runs the workflow once in the engine with sample data and photos: the
+   diagram lights up step by step, *Acme Fraud Check* shows "2 tool calls", and the run stops at
+   *Adjuster review*, waiting (messages are marked [TEST]).
+6. **Activate**: the workflow goes live in the engine and the claim form's
    `fd:submit.workflow.automationId` is set to the new automation. Toast: "Form now submits to
    workflow".
 
@@ -546,20 +701,32 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
 cracked", the photos from `demo/photos/`. The tracker shows Received → Automated review → In review.
 
 **Act 3: Ana reviews** (http://localhost:8792/). In the mock Slack, *Claim #1043 needs review: $3,400, low risk* → **Review
-claim**. The review form is prefilled, including **Assessment made by: Rule-based estimator (no
-AI)**. Approve $3,150. Maya's tracker flips to **Approved** ("We'll pay $2,650 after your $500
-deductible"); the mock inbox shows her email and the Salesforce case. **Runs** in the app shows the
-run on the workflow diagram: the path taken in green (*Needs adjuster* → *Approve*), skipped
-branches dashed, and each step's state. Click a step for its inputs, outputs and duration (the
-decision lists each check with the actual value; the review shows how long Ana took). Open the run
-while it's in progress to watch it update live. The step log and every agent and connection call
-are listed below the diagram.
+claim**. The review form is prefilled, including **Assessment made by** (`AI: <model> via <host>`,
+or `Rule-based estimator (no AI)` without an LLM) and the fraud check's summary. Approve $3,150.
+Maya's tracker flips to **Approved** ("We'll pay $2,650 after your $500 deductible"); the mock
+inbox shows her email, the Salesforce case and, from the HubSpot agent step, her new HubSpot
+contact. **Runs** in the app shows the run on the workflow diagram: the path taken in green
+(*Needs adjuster* → *Approve*), skipped branches dashed, and each step's state. Click *Acme Fraud
+Check* for the agent's trace: each MCP tool call (Acme Fraud Check › `check_claim_fraud`, then
+`get_claim_history`) with its arguments, result and duration, then the result (decision,
+confidence, next action, summary) and the model and turns. Click other steps for their inputs,
+outputs and duration (the decision lists each check with the actual value; the review shows how
+long Ana took). Open the run while it's in progress to watch it update live. The step log and every
+MCP tool call and connection call made through the gateway are listed below the diagram.
+
+**Hand-off to a person**: submit a claim with policy `P-66666` (on Acme's watchlist). The fraud
+check says `high_risk` / `needs_human`, so the agent step hands the claim straight to the adjuster:
+in Runs it's marked **Handed to a person** with a dashed arrow to *Adjuster review*, and the Slack
+message says why. Without an LLM, every claim takes this path, labeled "couldn't run: no LLM is
+configured".
 
 Without Act 1, the claim form uses the pre-configured automation `auto_claims_fnol`
 (`config/automations.json`), which runs the same workflow (`workflows/claims-triage.json`).
 Auto-approve path: policy `P-10442` and "a stone chipped the windshield" ($450). Other mock
 policies: `P-66666` (fraud watchlist), `P-30017` (lapsed). `npm run reset` clears all local state
-(submissions, secrets, registered agents, app-created automations, form bindings).
+(submissions, secrets, MCP connections added in the app, app-created automations, form bindings).
+To repeat the HubSpot moment, reset (stop `npm start` first); **Connections → HubSpot → Remove**
+works only while no automation uses it.
 
 ## Troubleshooting
 
@@ -616,16 +783,33 @@ If a reviewer's submit fails to reach the engine, the link is released so they c
     http://localhost:8787/adobe/forms/af/admin/session | grep -o '"llm":{[^}]*}'
   ```
 
-**Check says the agent isn't registered.** Register Acme Fraud Check under **Agents** (Act 1 step
-2), then **Re-check** in the wizard.
+**Every claim goes to the adjuster, or agent steps say "needs an LLM" / "no LLM".** Agent steps
+need an LLM and aren't faked without one: they hand the run to the review step ("couldn't run: no
+LLM is configured"). [Enable an LLM](#enabling-a-real-llm) and restart. If an LLM is configured,
+click the agent step in Runs: the error (for example `HTTP 401`, `timeout`, `tools unavailable`)
+and any tool calls it made are shown.
+
+**An automation says it "uses the removed agent registry".** It was saved before agent steps used
+MCP. Stop `npm start`, run `npm run reset`, start again, and create the automation again (or edit
+the step: pick its MCP connection and tools, remove `agent`/`agentName` in **Edit as JSON**).
+
+**"X isn't connected" after adding the connection.** Click **Generate again** (or Refine) on the
+review screen: the workflow was generated before the connection existed. A connection matches a
+service when its name or id contains the service name (e.g. "HubSpot", `hubspot`).
+
+**A tool call fails with 403 `connection_not_allowed` or `tool_not_allowed`.** The gateway only
+lets an automation use the connections and tools its definition lists. Add the tool to the agent
+step (or set the filter to *All tools*) and save; a live automation is redeployed on save.
 
 ## Enabling a real LLM
 
-The LLM is off by default. When it's configured, text to workflow, refinement and `ai_assess`
-steps use it; every place that says AI then names the model. If a call fails (HTTP error, timeout,
-a reply without a valid JSON object), the rule-based logic runs instead and says so, for example
-**LLM failed (HTTP 400) → Rule-based estimator (no AI)**, so a provider problem doesn't break the
-demo.
+The LLM is off by default. When it's configured, agent steps, text to workflow, refinement and
+`ai_assess` steps use it; every place that says AI then names the model. Agent steps use the
+API's native tool calling. If a generation, refinement or `ai_assess` call fails (HTTP error,
+timeout, a reply without a valid JSON object), the rule-based logic runs instead and says so, for
+example **LLM failed (HTTP 400) → Rule-based estimator (no AI)**, so a provider problem doesn't
+break the demo. Agent steps have no rule-based stand-in: they follow their `onError` (by default,
+hand the run to the review).
 
 1. Pick a provider approved for this data. `LLM_API` selects the protocol:
    - `openai-chat` (default): OpenAI-compatible Chat Completions (OpenAI, Azure OpenAI, Amazon
@@ -719,9 +903,21 @@ What changes in the UI:
 An `ai_assess` step in *AI only* mode, or for a task without rule-based logic, fails when the call
 fails. Use the wizard's **Test** before activating.
 
-Measured with Claude Opus 5.5 on Bedrock: generating the claim workflow from the demo description
-takes about 25 to 35 seconds, a refinement about 20 to 30 seconds, a damage assessment about 6
-seconds. Generated and refined workflows validated without errors.
+Measured with Claude Opus 5.5 on Bedrock (`anthropic-messages`):
+
+- Agent steps: the Acme Fraud Check step called `check_claim_fraud` and `get_claim_history`
+  through the gateway and submitted its result in 2 turns, about 6 to 7 seconds; the HubSpot step
+  searched, then created the contact, in 3 turns, about 6 seconds. A watchlist claim was handed to
+  the adjuster (`high_risk`, `needs_human`).
+- Generating the claim workflow from the demo description plus "Add the customer to HubSpot": about
+  31 to 35 seconds. Before HubSpot was connected, Claude left the step out with a note; after,
+  it added a HubSpot agent step with `search_contacts` and `create_contact` and `onError:
+  continue`.
+- Refinements: about 29 seconds ("auto-approve under $1,500": the threshold and its reason) and
+  35 seconds ("only add the customer to HubSpot when the claim is approved": a new decision around
+  the HubSpot step).
+- A damage assessment: about 6 seconds. All generated and refined workflows validated without
+  errors.
 
 The key stays in the gateway and engine environment; it never reaches the browser or a form.
 Still to do with a real provider: prompt tuning and evaluation against more sample prompts.
@@ -738,10 +934,10 @@ flowchart LR
     RT[Runtime API<br/>submit, status, resume]
     ADM[Admin API]
     SEC[(Secret store<br/>AES-GCM)]
-    BR[Agent and connection broker]
+    BR[MCP tool and connection broker]
   end
   ENG[Engine<br/>local now, Fusion later]
-  AG[Customer agents<br/>MCP / HTTP]
+  AG[MCP servers<br/>customer and third-party]
   APPS[Slack, email, Salesforce]
   LLM[(Optional LLM)]
   F -->|submit, poll status| RT
@@ -752,7 +948,7 @@ flowchart LR
   ADM -.-> LLM
   RT -->|signed CloudEvent| ENG
   ENG -->|engine key: status, resume links| RT
-  ENG -->|engine key: invoke, actions| BR
+  ENG -->|engine key: tools, actions| BR
   ENG -.-> LLM
   BR --> SEC
   BR --> AG
@@ -760,8 +956,9 @@ flowchart LR
 ```
 
 Secrets stay in the gateway. The engine gets only the per-automation webhook secret and engine key
-it needs to verify events and call back; it reaches agents and apps through the gateway's broker
-routes, which inject the stored credentials. The browser never receives a stored secret: the API
+it needs to verify events and call back. Agent steps run in the engine (LLM tool-use loop); they
+list and call MCP tools, and other steps reach the app connections, through the gateway's broker
+routes, which inject the stored credentials and allow only what the automation's definition uses. The browser never receives a stored secret: the API
 returns masked values and secret ids only.
 
 ### Workflow definitions
@@ -774,14 +971,16 @@ App-created automations and the pre-configured one are `forms-workflow/v1` JSON 
 | `update_status` | Sets the submission's status and public message (and outputs) |
 | `ai_assess` | Runs a task with the LLM provider; without one, or when the call fails, the task's rule-based logic (labeled) |
 | `lookup` | Reads a row from a data table (mock `policies`) |
-| `agent` | Calls a registered agent with the agent task contract |
+| `agent` | LLM tool-use loop over the tools of the MCP connections in `tools` (filter: all, selected, all except); returns the agent task contract result plus `output.fields`. `needs_human` / `request_more_info`, or a failure with `onError: human_review` (default), hands the run to the review step (`escalateTo`, or the first `human_review` after it), skipping the steps in between |
 | `decision` | `when` condition → `then` / `else` steps; records the reasons a condition failed |
-| `human_review` | Creates a prefilled resume link, notifies a reviewer, waits; continues with `on[<decision>]`, then the steps after it |
+| `human_review` | Creates a prefilled resume link, notifies a reviewer (app connection, or a direct MCP tool call with `notify: {connection, tool, arguments}`), waits; continues with `on[<decision>]`, then the steps after it |
 | `notify` | Sends a message through a connection (Slack, email) |
 | `create_record` | Creates a record through a connection (Salesforce) |
 
 Values use a small expression language (`lib/expressions.js`): `{{ steps.damage.output.estimate | usd }}`,
-`{{ review.data.approvedAmount | default: steps.damage.output.estimate }}`. No `eval`; roots and
+`{{ review.data.approvedAmount | default: steps.damage.output.estimate }}`,
+`{{ escalation.reason }}` (why an agent handed the run over), `{{ link.url }}` (the review link, in
+an MCP review request). No `eval`; roots and
 filters are fixed. Conditions are JSON (`{"all": [{"path", "op", "value", "reason"}]}`), so they can
 be validated, generated and explained.
 
@@ -813,7 +1012,8 @@ All routes are under `/adobe/forms/af`, mirroring the FSS layout.
 | GET | `/resume/{token}` | Browser | `{submissionId, data, expiresAt}`; 404 unknown, 410 used or expired |
 | PATCH | `/submissions/{id}` | Engine | `{status?, publicMessage?, outputs?, executionRef?}` |
 | POST | `/resume-links` | Engine | `{submissionId, formUrl, prefill, expiresIn?}` → `{token, url, expiresAt}` |
-| POST | `/agents/{agentId}/invoke` | Engine | Agent task request → response |
+| GET | `/connections/{id}/tools?submissionId=…` | Engine | The MCP connection's tools the automation may use |
+| POST | `/connections/{id}/tools/{tool}` | Engine | `{submissionId, stepId, arguments}` → `{isError, result, durationMs}`; 403 `connection_not_allowed` / `tool_not_allowed` outside the definition |
 | POST | `/connections/{id}/actions/{action}` | Engine | `{submissionId, …}`; `notify` or `create_record` |
 | * | `/admin/…` | App | Config API, see [Admin API](#admin-api) |
 
@@ -830,16 +1030,16 @@ masked values only.
 |---|---|---|
 | GET | `session` | Who's signed in; engine, LLM and generator status |
 | GET | `connections`, `secrets` | Connections with masked credentials; stored secrets, masked |
-| POST | `connections` | `{id, type, name, config, credential?}` |
+| POST | `connections` | App connection `{id, type, name, config, credential?}`, or MCP server `{type: "mcp", name, id?, description?, url, auth: {type: none\|bearer\|headers, headers?}, credential?}` (a token, or an object of header values) |
+| PATCH, DELETE | `connections/{id}` | Update an MCP server; remove a connection (409 while an automation uses it) |
 | PUT, DELETE | `connections/{id}/credential` | Store `{value}` or remove the credential |
-| GET, POST | `agents` | List, or register `{name, protocol, url, auth, credential?, tool?}` |
-| GET, PATCH, DELETE | `agents/{id}` | Detail, update, remove |
-| POST | `agents/{id}/discover`, `agents/{id}/test` | MCP tool discovery; test call `{request}` |
-| POST | `automations/generate` | `{prompt, form, reviewFormUrl, generator}` → definition, `generatedBy`, requirements |
-| POST | `automations/refine` | `{definition, instruction, form, generator}` → definition, `changes`, `refinedBy`, `refinementId` |
+| POST | `connections/{id}/discover` | MCP: list and remember the server's tools |
+| POST | `connections/{id}/test` | MCP: `{tool, arguments}` → `{isError, result, durationMs}` (sent with the test flag) |
+| POST | `automations/generate` | `{prompt, form, reviewFormUrl, generator}` → definition, `generatedBy`, requirements, `services` |
+| POST | `automations/refine` | `{definition, instruction, form, generator}` → definition, `changes`, `refinedBy`, `refinementId`, `services` |
 | POST | `automations/validate` | `{definition, form}` → `{valid, errors: [{message, stepId}], requirements}` |
 | GET, POST | `automations` | List, or create `{name, form, prompt, definition, generationId, refinementIds}` |
-| GET, PATCH | `automations/{id}` | Detail; update `{name, definition, refinementIds}` (validated; a live automation is redeployed first) |
+| GET, PATCH | `automations/{id}` | Detail; update `{name, definition, refinementIds, generationId?}` (validated; a live automation is redeployed first). With `generationId` (the wizard's **Generate again** on a saved draft), the prompt and generator labels come from that generation |
 | POST | `automations/{id}/test` | Sample submission (multipart or JSON) → test run |
 | POST | `automations/{id}/activate`, `automations/{id}/deactivate` | Deploy and turn on; pause |
 | GET | `runs?automationId=&limit=`, `runs/{submissionId}` | Run list; detail with the engine run, trace and definition |
@@ -886,8 +1086,11 @@ retried with back-off; other 4xx fail fast. Redirects aren't followed.
 
 ### Agent task contract
 
-- request `{task, instructions, submission: {id, form, data, attachments[]}, context}`
-- response `{decision, confidence, summary, fields, nextAction: continue|needs_human|request_more_info|reject, audit}`
+- response `{decision, confidence, summary, fields, nextAction: continue|needs_human|request_more_info|reject}`:
+  the schema of an agent step's `submit_result` tool, and its output (`steps.<id>.output`).
+- request `{task, instructions, submission: {id, form, data, attachments[]}, context}`: in agent
+  steps, the instructions and input are sent to the LLM instead; customer agents are reached as
+  MCP servers rather than through this request.
 
 ## Connecting Workfront Fusion
 
@@ -909,10 +1112,13 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
 1. A provisioned Fusion sandbox and an OAuth Server-to-Server credential with access to a team.
 2. A template scenario per workflow template (claim triage first), built by hand: custom webhook
    with **JSON pass-through** and **Get request headers**, signature check, then HTTP modules calling
-   the gateway with the engine key (`PATCH /submissions/{id}`, `POST /agents/{id}/invoke`,
-   `POST /connections/{id}/actions/{action}`, `POST /resume-links`). Parameters (threshold, agent
-   id, connection ids, review form URL) come from a data store keyed by automationId, or from the
-   event. Fusion has no "wait for form": route `submission.resumed` (same webhook, router on `type`)
+   the gateway with the engine key (`PATCH /submissions/{id}`, `GET /connections/{id}/tools`,
+   `POST /connections/{id}/tools/{tool}`, `POST /connections/{id}/actions/{action}`,
+   `POST /resume-links`). Parameters (threshold, connection ids, tools, review form URL) come from a
+   data store keyed by automationId, or from the event. Agent steps need an LLM tool-use loop:
+   Fusion would need an AI agent module that can call those broker routes as tools, or the gateway
+   would have to host the loop (`engine/agent.js`) behind a route; neither is built or verified.
+   Fusion has no "wait for form": route `submission.resumed` (same webhook, router on `type`)
    and look up the claim by `correlation.resumeOf`.
 3. Check whether Fusion's `sha256()` accepts a base64-decoded HMAC key; if not, verify signatures in a
    small proxy in front of Fusion.
@@ -944,5 +1150,11 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
 - Admin auth is a single dev token locally; IMS validation (`gateway/auth.js`) is unverified, needs
   `ADMIN_ALLOWED_EMAIL_DOMAINS`, and there are no per-user permissions.
 - One generator template (claim triage). The step language has no loops or parallel branches.
+- MCP: Streamable HTTP only (the older HTTP+SSE transport isn't supported), no OAuth for MCP
+  servers (Bearer or custom headers), tools only (no resources or prompts), tool results capped at
+  20 kB. Agent steps run in the engine with the engine's LLM settings; there's one LLM for all
+  steps.
+- Service detection for "X isn't connected" is keyword-based (a fixed list of SaaS names plus
+  "Run/Use/Check with/Add … to <Name>").
 - The Experience Workspace mode of the app (SDK handshake, DA list/source calls) hasn't been run.
 - Workflow submit is for adaptive (JSON) forms; document-based forms aren't supported.

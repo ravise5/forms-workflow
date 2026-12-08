@@ -11,8 +11,9 @@
  *   GET   /submissions/{id}/attachments/{a}  signed   attachment download (expiring URL)
  *   POST  /resume-links                      engine   create a resume link with prefill
  *   GET   /resume/{token}                    browser  prefill for a resume form
- *   POST  /agents/{id}/invoke                engine   call a registered agent (agent task contract)
- *   POST  /connections/{id}/actions/{action} engine   use a connection (notify, create_record)
+ *   POST  /connections/{id}/actions/{action} engine   use an app connection (notify, create_record)
+ *   GET   /connections/{id}/tools?submissionId=…  engine  an MCP connection's tools (those it may use)
+ *   POST  /connections/{id}/tools/{tool}     engine   call an MCP tool {submissionId, stepId, arguments}
  *   *     /admin/...                         admin    config API for the Form Automations app
  * Engine calls use the engine key of the automation that owns the submission.
  */
@@ -20,11 +21,10 @@ import { createLlm } from '../lib/llm.js';
 import { own } from '../lib/own.js';
 import { isWebhookSecret, signHeaders } from '../lib/webhooks.js';
 import { createAdminApi } from './admin.js';
-import { callAgent, checkTaskRequest, createAgents } from './agents.js';
 import { createAuthenticator } from './auth.js';
 import { createAutomations } from './automations.js';
 import { checkTargetUrl, isFormAllowed, normalizeFormPath } from './config.js';
-import { createConnections } from './connections.js';
+import { createConnections, toolAllowed } from './connections.js';
 import { createEngineAdapter } from './engines/index.js';
 import { createGenerator } from './generator/index.js';
 import {
@@ -200,9 +200,6 @@ export async function createGateway({
       throw new Error(`automation "${id}": the webhook secret must use the Standard Webhooks format "whsec_<base64>"`);
     }
   }));
-  const agents = createAgents({
-    store, secrets, checkUrl, fetchImpl, now,
-  });
   const connections = createConnections({
     store, secrets, checkUrl, fetchImpl, now,
   });
@@ -636,41 +633,40 @@ export async function createGateway({
     });
   }
 
-  async function invokeAgent(request, agentId) {
-    const body = await readJson(request);
-    const errors = checkTaskRequest(body);
-    if (errors.length) throw new HttpError(400, 'invalid_task_request', errors.join('; '));
-    const { record, automation } = await authorizeEngine(request, body.submission.id);
-    if (!automation.agentIds.includes(agentId)) {
-      throw new HttpError(403, 'agent_not_allowed', 'This automation may not use that agent');
+  /** Tools of an MCP connection that this automation may use (from its definition). */
+  function allowedTools(automation, connectionId) {
+    const policy = own(automation.toolPolicy, connectionId);
+    if (!policy) throw new HttpError(403, 'connection_not_allowed', 'This automation may not use that connection');
+    return (name) => policy.all || policy.allow.includes(name) || (Array.isArray(policy.deny) && toolAllowed({ mode: 'except', names: policy.deny }, name));
+  }
+
+  async function listTools(request, url, connectionId) {
+    const { automation } = await authorizeEngine(request, url.searchParams.get('submissionId'));
+    const allowed = allowedTools(automation, connectionId);
+    const tools = (await connections.listTools(connectionId)).filter((t) => allowed(t.name));
+    return json(200, { tools });
+  }
+
+  async function callTool(request, connectionId, tool) {
+    const { submissionId, stepId, arguments: args } = await readJson(request);
+    const { record, automation } = await authorizeEngine(request, submissionId);
+    if (!allowedTools(automation, connectionId)(tool)) {
+      throw new HttpError(403, 'tool_not_allowed', `This automation may not use the tool "${tool}" of that connection`);
     }
-    const inline = own(automation.inlineAgents, agentId);
-    let result;
+    let outcome;
     try {
-      result = inline
-        ? await callAgent(inline, automations.resolveInlineCredential(inline), body, { fetchImpl, checkUrl })
-        : await agents.call(agentId, body);
+      outcome = await connections.callTool(connectionId, tool, args, { test: record.test });
     } catch (e) {
       await addAudit(record.id, {
-        type: 'agent', agentId, task: body.task, ok: false, error: e.message,
+        type: 'tool', connectionId, tool, stepId: stepId || null, ok: false, error: e.message,
       });
       throw e;
     }
-    const { response } = result;
     await addAudit(record.id, {
-      type: 'agent',
-      agentId,
-      task: body.task,
-      ok: true,
-      decision: response?.decision ?? null,
-      confidence: response?.confidence ?? null,
-      nextAction: response?.nextAction ?? null,
-      durationMs: result.durationMs,
-      warnings: result.warnings,
-      agentAudit: response?.audit ?? null,
+      type: 'tool', connectionId, tool, stepId: stepId || null, ok: !outcome.isError, durationMs: outcome.durationMs, ...(outcome.isError && { error: String(outcome.result).slice(0, 300) }),
     });
-    log(`agent ${inline?.name || agentId}: ${response?.decision}`, { submissionId: record.id });
-    return json(200, response);
+    log(`tool ${connectionId}/${tool}${outcome.isError ? ' (tool error)' : ''}`, { submissionId: record.id });
+    return json(200, outcome);
   }
 
   async function connectionAction(request, connectionId, action) {
@@ -701,7 +697,6 @@ export async function createGateway({
     log,
     secrets,
     automations,
-    agents,
     connections,
     engine: engineAdapter,
     llm: llmProvider,
@@ -735,8 +730,9 @@ export async function createGateway({
     if (match('GET', 'submissions', '*', 'attachments', '*')) return getAttachment(url, id, subId);
     if (match('POST', 'resume-links')) return createResumeLink(request);
     if (match('GET', 'resume', '*')) return getResume(id);
-    if (match('POST', 'agents', '*', 'invoke')) return invokeAgent(request, id);
     if (match('POST', 'connections', '*', 'actions', '*')) return connectionAction(request, id, subId);
+    if (match('GET', 'connections', '*', 'tools')) return listTools(request, url, id);
+    if (match('POST', 'connections', '*', 'tools', '*')) return callTool(request, id, subId);
     throw new HttpError(404, 'not_found', 'Not found');
   }
 
@@ -778,6 +774,6 @@ export async function createGateway({
   }
 
   return {
-    handle, secrets, connections, agents, automations,
+    handle, secrets, connections, automations,
   };
 }

@@ -5,7 +5,7 @@
  * reported as "not handled"; nothing is guessed.
  */
 import { walkSteps } from '../../workflow/definition.js';
-import { caseStep, splitSentences } from './claim-triage.js';
+import { caseStep, crmStep, splitSentences } from './claim-triage.js';
 
 export const REFINER = {
   id: 'claim-triage-refiner',
@@ -105,11 +105,30 @@ const RULES = [
       const step = caseStep({
         connection: connections.find((c) => c.type === 'salesforce')?.id || 'salesforce',
         assess: ids.has('damage'),
-        firstAgent: allSteps(definition).find((s) => s.type === 'agent')?.id,
+        firstAgent: allSteps(definition).find((s) => s.type === 'agent' && s.onError !== 'continue')?.id,
       });
       if (ids.has(step.id)) step.id = `case_${ids.size}`;
       definition.steps.push(step);
       return { matched: 'Salesforce case' };
+    },
+  },
+  {
+    // "add the customer to HubSpot": an agent step with the HubSpot MCP connection's contact tools
+    test: (lower) => /\bhub ?spot\b/.test(lower) && !NEGATIVE.test(lower),
+    apply(definition, match, { connections }) {
+      const hubspot = connections.find((c) => c.type === 'mcp' && c.connected && /hub-?spot/i.test(`${c.id} ${c.name}`));
+      if (!hubspot) return { note: "HubSpot isn't connected: add it as an MCP connection, then refine again." };
+      if (allSteps(definition).some((s) => s.type === 'agent' && (s.tools || []).some((t) => t.connection === hubspot.id))) {
+        return { note: 'The workflow already uses HubSpot.' };
+      }
+      const names = (hubspot.tools || []).map((t) => t.name).filter((n) => /contact/i.test(n));
+      const ids = new Set(allSteps(definition).map((s) => s.id));
+      const step = crmStep(
+        { stepId: ids.has('hubspot') ? `hubspot_${ids.size}` : 'hubspot', name: 'Add the customer to HubSpot' },
+        [{ connection: hubspot.id, mode: names.length ? 'selected' : 'all', ...(names.length && { names }) }],
+      );
+      definition.steps.push(step);
+      return { matched: 'HubSpot contact (agent step, MCP)' };
     },
   },
   {

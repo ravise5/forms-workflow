@@ -5,10 +5,13 @@ import {
   checkExpression, evaluateCondition, render,
 } from '../lib/expressions.js';
 import {
-  checkRequirements, resolveAgentPlaceholders, validateDefinition, validateDefinitionDetailed,
+  checkRequirements, escalationTarget, validateDefinition, validateDefinitionDetailed,
 } from '../workflow/definition.js';
 import { generateFromTemplate } from '../gateway/generator/claim-triage.js';
-import { DEMO_FORM, DEMO_PROMPT, STATIC_AGENT } from '../gateway/generator/demo.js';
+import {
+  DEMO_CONNECTIONS, DEMO_FORM, DEMO_PROMPT, HUBSPOT_CONNECTION,
+} from '../gateway/generator/demo.js';
+import { detectServices } from '../gateway/generator/services.js';
 
 const CONNECTIONS = [{ id: 'slack', type: 'slack' }, { id: 'email', type: 'email' }, { id: 'salesforce', type: 'salesforce' }];
 const claims = () => JSON.parse(readFileSync(new URL('../workflows/claims-triage.json', import.meta.url), 'utf8'));
@@ -19,7 +22,7 @@ test('templates keep raw values for whole expressions and interpolate otherwise'
   assert.equal(render('Claim #{{ run.number }}: {{ steps.damage.output.estimate | usd }}', vars), 'Claim #7: $3,400');
   assert.equal(render('{{ review.data.approvedAmount | default: steps.damage.output.estimate | minus: 500 | atLeast: 0 | usd }}', vars), '$2,900');
   assert.equal(render("{{ a | join: '\\n' }}", { a: ['x', 'y'] }), 'x\ny');
-  assert.deepEqual(checkExpression('process.env.SECRET'), ['"process.env.SECRET" must start with one of submission, input, steps, review, run']);
+  assert.deepEqual(checkExpression('process.env.SECRET'), ['"process.env.SECRET" must start with one of submission, input, steps, review, run, escalation, link']);
   assert.match(checkExpression('steps.x | eval')[0], /Unknown filter/);
 });
 
@@ -66,7 +69,7 @@ test('conditions explain why they failed', () => {
 
 test('the rule-based template reproduces the committed claims workflow', () => {
   const { definition, generatedBy } = generateFromTemplate({
-    prompt: DEMO_PROMPT, form: DEMO_FORM, agents: [STATIC_AGENT], connections: CONNECTIONS, reviewFormUrl: 'http://localhost:3001/hackathon/demo/review.html',
+    prompt: DEMO_PROMPT, form: DEMO_FORM, connections: DEMO_CONNECTIONS, reviewFormUrl: 'http://localhost:3001/hackathon/demo/review.html',
   });
   assert.deepEqual(definition, claims());
   assert.deepEqual(validateDefinition(definition), []);
@@ -77,20 +80,69 @@ test('the template reports what it did and did not understand', () => {
   const { definition, sentences, notes } = generateFromTemplate({
     prompt: `${DEMO_PROMPT} Also send the customer a text message. Celebrate with cake.`,
     form: DEMO_FORM,
-    agents: [],
     connections: CONNECTIONS,
     reviewFormUrl: 'https://site.test/review',
   });
   assert.ok(notes.some((n) => n.includes('Not handled by this template: "Celebrate with cake."')));
   assert.ok(notes.some((n) => /Text messages aren't supported/.test(n)));
   assert.ok(notes.some((n) => /or a call fails, it uses a rule-based estimator \(no AI\)/.test(n)));
-  assert.deepEqual(sentences[1].matched, ['Agent: Acme Fraud Check (not registered yet)']);
+  // no Acme connection: no agent step, and the sentence says so
+  assert.deepEqual(sentences[1].matched, []);
+  assert.deepEqual(sentences[1].unsupported, ["Acme Fraud Check isn't connected: add it as an MCP connection, then generate again."]);
+  assert.ok(!JSON.stringify(definition).includes('"type":"agent"'));
+});
 
-  const requirements = checkRequirements(definition, { agents: [], connections: CONNECTIONS.map((c) => ({ ...c, connected: true })) });
-  assert.deepEqual(requirements.filter((r) => !r.ok).map((r) => r.message), ['Agent "Acme Fraud Check" isn\'t registered']);
-  const resolved = resolveAgentPlaceholders(definition, [{ id: 'agt_1', name: 'acme fraud check' }]);
-  assert.equal(checkRequirements(resolved, { agents: [{ id: 'agt_1', name: 'Acme Fraud Check' }], connections: CONNECTIONS.map((c) => ({ ...c, connected: true })) })
-    .every((r) => r.ok), true);
+test('agent steps get the tools of the MCP connections the description names', () => {
+  const prompt = `${DEMO_PROMPT} Add the customer to HubSpot.`;
+  const before = generateFromTemplate({
+    prompt, form: DEMO_FORM, connections: DEMO_CONNECTIONS, reviewFormUrl: 'https://site.test/review',
+  });
+  assert.equal(before.sentences.at(-1).unsupported[0], "HubSpot isn't connected: add it as an MCP connection, then generate again.");
+  assert.deepEqual(detectServices(prompt, DEMO_CONNECTIONS).map((s) => [s.name, s.connected, s.mcp]), [
+    ['Slack', true, false], ['Salesforce', true, false], ['HubSpot', false, false], ['Acme Fraud Check', true, true],
+  ]);
+  const after = generateFromTemplate({
+    prompt, form: DEMO_FORM, connections: [...DEMO_CONNECTIONS, HUBSPOT_CONNECTION], reviewFormUrl: 'https://site.test/review',
+  });
+  const hubspot = after.definition.steps.at(-1);
+  assert.deepEqual([hubspot.type, hubspot.name, hubspot.onError], ['agent', 'Add the customer to HubSpot', 'continue']);
+  assert.deepEqual(hubspot.tools, [{ connection: 'hubspot', mode: 'selected', names: ['search_contacts', 'create_contact'] }]);
+  assert.deepEqual(validateDefinition(after.definition), []);
+  assert.equal(escalationTarget(after.definition, hubspot), null, 'nothing to hand to after the review');
+  assert.equal(escalationTarget(after.definition, after.definition.steps.find((s) => s.id === 'acme_fraud_check')).id, 'review');
+
+  const requirements = checkRequirements(after.definition, { connections: [...DEMO_CONNECTIONS, { ...HUBSPOT_CONNECTION, discoveredAt: 'x' }], llm: { configured: false } });
+  assert.deepEqual(requirements.filter((r) => !r.ok).map((r) => [r.kind, r.blocking]), [['llm', false]]);
+  const gone = checkRequirements(after.definition, { connections: DEMO_CONNECTIONS, llm: { configured: true, model: 'm' } });
+  assert.deepEqual(gone.filter((r) => !r.ok).map((r) => r.message), ['Connection "hubspot" doesn\'t exist']);
+});
+
+test('without a review step, generated agent checks stop the run instead of handing it to no one', () => {
+  ['Run Acme Fraud Check on every claim.', 'Estimate the damage from the photos. Check for fraud. Email the customer.',
+    'Check for fraud and auto-approve claims under $2,000 when low risk.'].forEach((prompt) => {
+    const { definition } = generateFromTemplate({ prompt, form: DEMO_FORM, connections: DEMO_CONNECTIONS });
+    assert.deepEqual(validateDefinition(definition), [], prompt);
+    const agent = definition.steps.find((x) => x.type === 'agent');
+    assert.equal(agent.onError, 'fail', prompt);
+  });
+});
+
+test('agent steps are validated: instructions, tools, output fields, limits, escalation', () => {
+  const definition = claims();
+  const fraud = definition.steps.find((s) => s.id === 'acme_fraud_check');
+  Object.assign(fraud, {
+    instructions: '', tools: [{ connection: 'a', mode: 'selected' }, { connection: 'a' }], output: { fields: { 'bad name': { type: 'money' } } }, maxToolCalls: 99,
+  });
+  definition.steps.push({
+    id: 'late', type: 'agent', instructions: 'x', onError: 'human_review', escalateTo: 'nope',
+  }, {
+    id: 'old', type: 'agent', agent: 'agt_1', task: 'check', instructions: 'x',
+  });
+  const messages = validateDefinitionDetailed(definition).map((e) => `${e.stepId}: ${e.message.replace(/^[^:]*: /, '')}`);
+  ['acme_fraud_check: "instructions" is required', 'acme_fraud_check: select at least one tool of "a"', 'acme_fraud_check: connection "a" is listed twice',
+    'acme_fraud_check: output field "bad name": invalid name', 'acme_fraud_check: maxToolCalls must be a whole number from 0 to 50',
+    'late: escalateTo must be a human_review step that runs after this one', 'old: uses the removed agent registry']
+    .forEach((expected) => assert.ok(messages.some((m) => m.includes(expected.replace(/^[^:]*: /, '')) && m.startsWith(expected.split(':')[0])), `${expected}\n${messages.join('\n')}`));
 });
 
 test('validation rejects unknown references and bad steps', () => {

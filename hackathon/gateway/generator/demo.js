@@ -16,5 +16,39 @@ export const DEMO_FORM = {
   ],
 };
 
-// The agent the pre-configured automation (config/automations.json) declares inline.
-export const STATIC_AGENT = { id: 'acme-fraud-check', name: 'Acme Fraud Check', task: 'check_claim_fraud' };
+// The demo's connections (seeded by scripts/seed.js), as generators see them. The pre-configured
+// automation's workflow (workflows/claims-triage.json) is generated with these.
+export const DEMO_CONNECTIONS = [
+  {
+    id: 'slack', type: 'slack', name: 'Slack: #claims-review (mock workspace)', connected: true, tools: [],
+  },
+  {
+    id: 'email', type: 'email', name: 'Email (mock email service)', connected: true, tools: [],
+  },
+  {
+    id: 'salesforce', type: 'salesforce', name: 'Salesforce (mock org)', connected: true, tools: [],
+  },
+  {
+    id: 'acme-fraud-check',
+    type: 'mcp',
+    name: 'Acme Fraud Check',
+    connected: true,
+    tools: [
+      { name: 'check_claim_fraud', description: 'Rates the fraud risk of an auto insurance claim.' },
+      { name: 'get_claim_history', description: 'Lists earlier claims on a policy.' },
+      { name: 'get_policy', description: 'Looks up a policy.' },
+    ],
+  },
+];
+
+// The mock HubSpot MCP server, once connected in the app.
+export const HUBSPOT_CONNECTION = {
+  id: 'hubspot',
+  type: 'mcp',
+  name: 'HubSpot',
+  connected: true,
+  tools: [
+    { name: 'search_contacts', description: 'Finds contacts whose email or name contains the query.' },
+    { name: 'create_contact', description: 'Creates a contact.' },
+  ],
+};

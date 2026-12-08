@@ -12,7 +12,8 @@
  */
 import { isSafeKey, own } from './own.js';
 
-export const ROOTS = ['submission', 'input', 'steps', 'review', 'run'];
+// escalation: why an agent step handed the run to a person; link: the review link (review requests)
+export const ROOTS = ['submission', 'input', 'steps', 'review', 'run', 'escalation', 'link'];
 export const OPERATORS = ['eq', 'neq', 'lt', 'lte', 'gt', 'gte', 'in', 'notIn', 'exists', 'notExists'];
 
 const num = (v) => Number(v ?? 0);

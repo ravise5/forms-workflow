@@ -14,6 +14,15 @@
  * {then, else}); `human_review` pauses the run until the review form is submitted and continues
  * with `on[<decision>]` (or `otherwise`), then with the steps after it. Values may use the
  * expression language in lib/expressions.js.
+ *
+ * `agent` runs the configured LLM in a tool-use loop over MCP connections:
+ *   {instructions, input?, attachments?, tools: [{connection, mode: all|selected|except, names}],
+ *    output?: {fields: {<name>: {type, description}}}, maxToolCalls?, timeoutSeconds?,
+ *    onError?: human_review|fail|continue, escalateTo?: <human_review step id>}
+ * Its output follows the agent task contract: {decision, confidence, summary, nextAction, fields}.
+ * A nextAction of needs_human or request_more_info, or a failure with onError human_review (the
+ * default), hands the run to a person: it continues at the human_review step `escalateTo`, or the
+ * first one that runs after the agent step (see escalationTarget()).
  */
 import {
   checkCondition, checkExpression, listExpressions,
@@ -23,6 +32,12 @@ import { own } from '../lib/own.js';
 export const SCHEMA = 'forms-workflow/v1';
 export const ENGINE_STATUSES = ['PROCESSING', 'AWAITING_INPUT', 'IN_REVIEW', 'COMPLETED', 'REJECTED', 'FAILED'];
 export const ASSESS_MODES = ['auto', 'llm', 'rules'];
+export const NEXT_ACTIONS = ['continue', 'needs_human', 'request_more_info', 'reject'];
+export const ESCALATING_ACTIONS = ['needs_human', 'request_more_info'];
+export const ON_ERROR = ['human_review', 'fail', 'continue'];
+export const TOOL_MODES = ['all', 'selected', 'except'];
+export const OUTPUT_TYPES = ['string', 'number', 'integer', 'boolean', 'array', 'object'];
+export const AGENT_DEFAULTS = { maxToolCalls: 8, timeoutSeconds: 120, onError: 'human_review' };
 // ai_assess tasks with rule-based logic (engine/steps.js), used without an LLM or when it fails
 export const RULE_ASSESS_TASKS = ['estimate_vehicle_damage'];
 const MAX_STEPS = 60;
@@ -33,7 +48,7 @@ export const STEP_TYPES = {
   update_status: { label: 'Update status', required: ['status'] },
   ai_assess: { label: 'Assess (LLM or rule-based fallback)', required: ['task'] },
   lookup: { label: 'Look up data', required: ['table', 'key'] },
-  agent: { label: 'Call agent', required: ['task'] },
+  agent: { label: 'Agent (LLM with MCP tools)', required: ['instructions'] },
   decision: { label: 'Decision', required: ['when'] },
   human_review: { label: 'Human review', required: ['form', 'notify'] },
   notify: { label: 'Notify', required: ['connection'] },
@@ -73,15 +88,67 @@ export function walkSteps(steps, visit, depth = 0, path = 'steps') {
  *   agents: {stepId, id, name} where id is null for a placeholder (agent mentioned by name only)
  */
 export function collectReferences(definition) {
-  const agents = [];
   const connections = new Set();
+  // MCP tools: {stepId, connection, filter: {mode, names}} for agent steps, {stepId, connection, tool} for review requests
+  const tools = [];
+  let agentSteps = 0;
   walkSteps(definition?.steps, (step) => {
     if (!step || typeof step !== 'object') return;
-    if (step.type === 'agent') agents.push({ stepId: step.id, id: step.agent || null, name: step.agentName || step.name || null });
+    if (step.type === 'agent') {
+      agentSteps += 1;
+      (Array.isArray(step.tools) ? step.tools : []).forEach((t) => {
+        if (typeof t?.connection !== 'string') return;
+        connections.add(t.connection);
+        tools.push({ stepId: step.id, connection: t.connection, filter: { mode: t.mode || 'all', names: t.names || [] } });
+      });
+    }
     if (['notify', 'create_record'].includes(step.type) && step.connection) connections.add(step.connection);
-    if (step.type === 'human_review' && step.notify?.connection) connections.add(step.notify.connection);
+    if (step.type === 'human_review' && step.notify?.connection) {
+      connections.add(step.notify.connection);
+      if (step.notify.tool) tools.push({ stepId: step.id, connection: step.notify.connection, tool: step.notify.tool });
+    }
   });
-  return { agents, connections: [...connections], inputs: Object.keys(definition?.inputs || {}) };
+  return {
+    connections: [...connections], tools, agentSteps, inputs: Object.keys(definition?.inputs || {}),
+  };
+}
+
+/** The list of steps, the position of the step with this id and the enclosing lists' paths. */
+function locateStep(steps, id, enclosing = []) {
+  for (let index = 0; index < (steps || []).length; index += 1) {
+    const step = steps[index];
+    if (step && typeof step === 'object') {
+      const here = [...enclosing, { list: steps, index }];
+      if (step.id === id) return here;
+      const found = childLists(step).reduce((hit, [, list]) => hit || (Array.isArray(list) && locateStep(list, id, here)), null);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+/** The steps that run after the step with this id: the rest of each enclosing list, innermost first. */
+export function continuationAfter(definition, id) {
+  const path = locateStep(definition?.steps, id);
+  if (!path) return [];
+  return path.reverse().flatMap(({ list, index }) => list.slice(index + 1));
+}
+
+/** Every step (and nested step) that can run after the step with this id, in order. */
+function forwardSteps(definition, id) {
+  const steps = [];
+  walkSteps(continuationAfter(definition, id), (step) => steps.push(step));
+  return steps;
+}
+
+/**
+ * The human_review step an agent step hands the run to: its `escalateTo`, or the first one that
+ * can run after it. Null when there is none (then onError human_review behaves like fail).
+ */
+export function escalationTarget(definition, step) {
+  const forward = forwardSteps(definition, step.id).filter((s) => s?.type === 'human_review');
+  if (step.escalateTo) return forward.find((s) => s.id === step.escalateTo) || null;
+  return forward[0] || null;
 }
 
 function checkReference(root, name, where, known) {
@@ -110,6 +177,52 @@ function conditionPaths(condition) {
   return typeof condition.path === 'string' ? [condition.path] : [];
 }
 
+function checkAgentStep(step, where) {
+  const errors = [];
+  const at = `${where} (${step.id})`;
+  if (step.agent !== undefined || step.agentName !== undefined) {
+    errors.push(`${at}: uses the removed agent registry ("agent"/"agentName"); agent steps now run an LLM with MCP tools. Generate the workflow again.`);
+  }
+  if (step.instructions !== undefined && typeof step.instructions !== 'string') errors.push(`${at}: instructions must be text`);
+  if (step.tools !== undefined && !Array.isArray(step.tools)) {
+    errors.push(`${at}: tools must be a list of {connection, mode, names}`);
+  } else {
+    const seen = new Set();
+    (step.tools || []).forEach((t, i) => {
+      if (!t || typeof t !== 'object' || typeof t.connection !== 'string' || !t.connection) {
+        errors.push(`${at}: tools[${i}].connection is required`);
+        return;
+      }
+      if (seen.has(t.connection)) errors.push(`${at}: connection "${t.connection}" is listed twice`);
+      seen.add(t.connection);
+      if (t.mode !== undefined && !TOOL_MODES.includes(t.mode)) errors.push(`${at}: tools[${i}].mode must be one of ${TOOL_MODES.join(', ')}`);
+      if (t.names !== undefined && (!Array.isArray(t.names) || t.names.some((n) => typeof n !== 'string'))) errors.push(`${at}: tools[${i}].names must be a list of tool names`);
+      if (t.mode === 'selected' && !(t.names || []).length) errors.push(`${at}: select at least one tool of "${t.connection}"`);
+    });
+  }
+  const fields = step.output?.fields;
+  if (step.output !== undefined && (typeof step.output !== 'object' || Array.isArray(step.output) || step.output === null)) {
+    errors.push(`${at}: output must be {fields: {...}}`);
+  } else if (fields !== undefined) {
+    if (typeof fields !== 'object' || Array.isArray(fields) || fields === null) {
+      errors.push(`${at}: output.fields must map field names to {type, description}`);
+    } else {
+      Object.entries(fields).forEach(([name, spec]) => {
+        if (!ID.test(name)) errors.push(`${at}: output field "${name}": invalid name`);
+        if (!OUTPUT_TYPES.includes(spec?.type)) errors.push(`${at}: output field "${name}": type must be one of ${OUTPUT_TYPES.join(', ')}`);
+      });
+    }
+  }
+  const range = (name, min, max) => {
+    const value = step[name];
+    if (value !== undefined && (!Number.isInteger(value) || value < min || value > max)) errors.push(`${at}: ${name} must be a whole number from ${min} to ${max}`);
+  };
+  range('maxToolCalls', 0, 50);
+  range('timeoutSeconds', 5, 900);
+  if (step.onError !== undefined && !ON_ERROR.includes(step.onError)) errors.push(`${at}: onError must be one of ${ON_ERROR.join(', ')}`);
+  return errors;
+}
+
 function checkStep(step, where, known) {
   const errors = [];
   const type = own(STEP_TYPES, step?.type);
@@ -129,7 +242,7 @@ function checkStep(step, where, known) {
       if (step.mode && !ASSESS_MODES.includes(step.mode)) errors.push(`${where}: mode must be one of ${ASSESS_MODES.join(', ')}`);
       break;
     case 'agent':
-      if (!step.agent && !step.agentName) errors.push(`${where} (${step.id}): "agent" (an agent id) is required`);
+      errors.push(...checkAgentStep(step, where));
       break;
     case 'decision':
       if (step.labels !== undefined && (typeof step.labels !== 'object' || step.labels === null || Array.isArray(step.labels)
@@ -147,6 +260,10 @@ function checkStep(step, where, known) {
       break;
     case 'human_review':
       if (!step.notify?.connection) errors.push(`${where}: notify.connection is required`);
+      if (step.notify?.tool !== undefined && (typeof step.notify.tool !== 'string' || !step.notify.tool)) errors.push(`${where}: notify.tool must be an MCP tool name`);
+      if (step.notify?.arguments !== undefined && (typeof step.notify.arguments !== 'object' || Array.isArray(step.notify.arguments) || !step.notify.arguments)) {
+        errors.push(`${where}: notify.arguments must be an object`);
+      }
       if (on !== undefined && (typeof on !== 'object' || Object.values(on).some((l) => !Array.isArray(l)))) {
         errors.push(`${where}: "on" must map decisions to lists of steps`);
       }
@@ -219,6 +336,16 @@ export function validateDefinitionDetailed(definition) {
     walkSteps([step], (s) => available.add(s?.id));
   });
   check(definition.steps, new Set(), 'steps');
+  // where agent steps hand the run to a person
+  walkSteps(definition.steps, (step, { path }) => {
+    if (step?.type !== 'agent' || typeof step.id !== 'string') return;
+    const target = escalationTarget(definition, step);
+    if (step.escalateTo !== undefined && !target) {
+      stepErrors(step.id, [`${path} (${step.id}): escalateTo must be a human_review step that runs after this one`]);
+    } else if (step.onError === 'human_review' && !target) {
+      stepErrors(step.id, [`${path} (${step.id}): onError is human_review, but no human review step runs after this one`]);
+    }
+  });
   return errors;
 }
 
@@ -232,28 +359,29 @@ export function validateDefinition(definition) {
 }
 
 /**
- * Compares a definition's references with what's registered, connected and mapped.
+ * Compares a definition's references with what's connected, discovered and mapped.
  * @param {Object} definition
  * @param {Object} available
- * @param {Array} available.agents - Registered agents ({id, name})
- * @param {Array} available.connections - Connections ({id, name, connected})
+ * @param {Array} available.connections - Connections ({id, name, type, connected, tools})
  * @param {Array} [available.formFields] - Field names of the form, when known
- * @returns {Array<{kind, id, name, ok, message}>}
+ * @param {Object} [available.llm] - LLM status ({configured, model}); agent steps need one
+ * @returns {Array<{kind, id, name, ok, message, blocking?}>} blocking: false for warnings
  */
-export function checkRequirements(definition, { agents = [], connections = [], formFields } = {}) {
+export function checkRequirements(definition, { connections = [], formFields, llm } = {}) {
   const refs = collectReferences(definition);
   const requirements = [];
-  refs.agents.forEach(({ stepId, id, name }) => {
-    const agent = agents.find((a) => a.id === id);
+  if (refs.agentSteps) {
     requirements.push({
-      kind: 'agent',
-      id,
-      name: agent?.name || name || id,
-      stepId,
-      ok: Boolean(agent),
-      message: agent ? 'Registered' : `Agent "${name || id}" isn't registered`,
+      kind: 'llm',
+      id: 'llm',
+      name: 'LLM',
+      ok: Boolean(llm?.configured),
+      blocking: false,
+      message: llm?.configured
+        ? `Agent steps use ${llm.model}`
+        : 'Agent steps require an LLM, and none is configured: they will hand runs to a person (or follow their onError setting)',
     });
-  });
+  }
   refs.connections.forEach((id) => {
     const connection = connections.find((c) => c.id === id);
     let message = 'Connected';
@@ -261,6 +389,30 @@ export function checkRequirements(definition, { agents = [], connections = [], f
     else if (!connection.connected) message = 'No credential stored';
     requirements.push({
       kind: 'connection', id, name: connection?.name || id, ok: Boolean(connection?.connected), message,
+    });
+  });
+  refs.tools.forEach(({
+    stepId, connection: id, tool, filter,
+  }) => {
+    const connection = connections.find((c) => c.id === id);
+    if (!connection) return;
+    let names = filter?.mode === 'all' ? [] : filter?.names || [];
+    if (tool) names = [tool];
+    if (connection.type !== 'mcp') {
+      requirements.push({
+        kind: 'tool', id: `${stepId}:${id}`, name: `${connection.name} for ${stepId}`, ok: false, message: `"${connection.name}" isn't an MCP server, so it has no tools`,
+      });
+      return;
+    }
+    const known = (connection.tools || []).map((t) => t.name);
+    const missing = connection.discoveredAt ? names.filter((n) => !known.includes(n)) : [];
+    if (filter?.mode === 'except') return;
+    requirements.push({
+      kind: 'tool',
+      id: `${stepId}:${id}`,
+      name: `${connection.name}: ${names.length ? names.join(', ') : 'all tools'}`,
+      ok: !missing.length,
+      message: missing.length ? `Not offered by the server: ${missing.join(', ')}` : `Used by ${stepId}`,
     });
   });
   Object.entries(definition?.inputs || {}).forEach(([name, input]) => {
@@ -275,16 +427,4 @@ export function checkRequirements(definition, { agents = [], connections = [], f
     });
   });
   return requirements;
-}
-
-/** Fills agent placeholders whose name matches a registered agent. Returns a new definition. */
-export function resolveAgentPlaceholders(definition, agents) {
-  const copy = structuredClone(definition);
-  walkSteps(copy.steps, (step) => {
-    if (step?.type === 'agent' && !step.agent && step.agentName) {
-      const match = agents.find((a) => a.name.toLowerCase() === step.agentName.toLowerCase());
-      if (match) step.agent = match.id;
-    }
-  });
-  return copy;
 }

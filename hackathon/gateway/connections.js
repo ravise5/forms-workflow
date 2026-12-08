@@ -1,8 +1,15 @@
 /*
- * Connections: shared, admin-connected credentials for third-party apps. Any automation can
- * use them by id. Credentials live in the secret store; workflows (and engines) never see them:
- * engine steps call POST /connections/{id}/actions/{action} and the gateway makes the request.
+ * Connections: shared, admin-connected credentials for third parties. Any automation can use them
+ * by id. Credentials live in the secret store; workflows and engines never see them.
+ * Two kinds:
+ *   slack, email, salesforce  app APIs with fixed actions (notify, create_record); engines call
+ *                             POST /connections/{id}/actions/{action}
+ *   mcp                       an MCP server (Streamable HTTP) whose tools agent steps can use;
+ *                             engines list and call its tools through
+ *                             GET /connections/{id}/tools and POST /connections/{id}/tools/{tool}
+ * The gateway adds the credential to every request.
  */
+import { connectMcp } from '../lib/mcp-client.js';
 import { own } from '../lib/own.js';
 import { HttpError, iso, isPlainObject } from './http.js';
 
@@ -23,6 +30,33 @@ async function post(url, { headers = {}, body, fetchImpl }) {
   } catch (e) {
     return { response: text.slice(0, 200) };
   }
+}
+
+export const AUTH_TYPES = ['none', 'bearer', 'headers'];
+const HEADER_NAME = /^[a-z0-9][a-z0-9-]{0,59}$/i;
+// headers the gateway sets itself, or that would let a credential pose as something else
+const RESERVED_HEADERS = new Set(['content-type', 'accept', 'host', 'content-length', 'mcp-session-id', 'mcp-protocol-version']);
+const MAX_TOOLS = 100;
+const MAX_RESULT = 20000;
+
+const slug = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  .slice(0, 40);
+
+/** Keeps what's useful about a tool, and bounds its size. */
+function readTool(tool) {
+  return {
+    name: String(tool.name).slice(0, 120),
+    title: tool.title ? String(tool.title).slice(0, 200) : null,
+    description: String(tool.description || '').slice(0, 1000),
+    inputSchema: isPlainObject(tool.inputSchema) ? tool.inputSchema : { type: 'object', properties: {} },
+  };
+}
+
+/** Truncates big tool results, so traces and model prompts stay bounded. */
+export function boundResult(value) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  if ((text || '').length <= MAX_RESULT) return value;
+  return { truncated: true, text: text.slice(0, MAX_RESULT) };
 }
 
 export const CONNECTION_TYPES = {
@@ -101,14 +135,22 @@ export const CONNECTION_TYPES = {
 };
 
 export function describeTypes() {
-  return Object.entries(CONNECTION_TYPES).map(([type, t]) => ({
-    type,
-    label: t.label,
-    description: t.description,
-    credentialLabel: t.credential.label,
-    config: t.config,
-    actions: Object.keys(t.actions),
-  }));
+  return [
+    ...Object.entries(CONNECTION_TYPES).map(([type, t]) => ({
+      type,
+      label: t.label,
+      description: t.description,
+      credentialLabel: t.credential.label,
+      config: t.config,
+      actions: Object.keys(t.actions),
+    })),
+    {
+      type: 'mcp',
+      label: 'MCP server',
+      description: 'Any MCP server (Streamable HTTP). Agent steps can use its tools.',
+      auth: AUTH_TYPES,
+    },
+  ];
 }
 
 /**
@@ -124,15 +166,143 @@ export function createConnections({
 
   async function present(record) {
     const credential = record.credentialId ? await secrets.get(record.credentialId) : null;
+    const mcp = record.type === 'mcp';
     return {
       ...record,
-      typeLabel: own(CONNECTION_TYPES, record.type)?.label || record.type,
-      credentialLabel: own(CONNECTION_TYPES, record.type)?.credential.label,
-      connected: Boolean(credential),
+      typeLabel: mcp ? 'MCP server' : own(CONNECTION_TYPES, record.type)?.label || record.type,
+      credentialLabel: mcp ? { bearer: 'Bearer token', headers: 'Header values' }[record.auth?.type] || null : own(CONNECTION_TYPES, record.type)?.credential.label,
+      connected: (mcp && record.auth?.type === 'none') || Boolean(credential),
       credential: credential && {
         id: credential.id, masked: credential.masked, updatedAt: credential.updatedAt, updatedBy: credential.updatedBy,
       },
     };
+  }
+
+  async function load(id, type) {
+    const record = typeof id === 'string' ? await store.get(key(id)) : null;
+    if (!record) throw new HttpError(404, 'connection_not_found', `Connection "${id}" not found`);
+    if (type === 'mcp' && record.type !== 'mcp') throw new HttpError(400, 'not_mcp', `"${record.name}" isn't an MCP server`);
+    return record;
+  }
+
+  function readUrl(value) {
+    let url;
+    try {
+      url = new URL(value);
+    } catch (e) {
+      throw new HttpError(400, 'invalid_body', 'url must be the http(s) URL of an MCP server');
+    }
+    if (!['http:', 'https:'].includes(url.protocol)) throw new HttpError(400, 'invalid_body', 'url must be the http(s) URL of an MCP server');
+    const blocked = checkUrl(url.href);
+    if (blocked) throw new HttpError(400, 'blocked_target', `MCP server URL refused: ${blocked}`);
+    return url.href;
+  }
+
+  function readAuth(auth = { type: 'none' }) {
+    if (!isPlainObject(auth) || !AUTH_TYPES.includes(auth.type)) {
+      throw new HttpError(400, 'invalid_body', `auth.type must be one of ${AUTH_TYPES.join(', ')}`);
+    }
+    if (auth.type !== 'headers') return { type: auth.type };
+    const headers = Array.isArray(auth.headers) ? auth.headers.map((h) => String(h).toLowerCase()) : [];
+    if (!headers.length || headers.some((h) => !HEADER_NAME.test(h) || RESERVED_HEADERS.has(h))) {
+      throw new HttpError(400, 'invalid_body', 'auth.headers must list header names, e.g. ["x-api-key"]');
+    }
+    return { type: 'headers', headers: [...new Set(headers)] };
+  }
+
+  /** The secret for an MCP connection: a token, or a JSON object of header values. */
+  function readMcpCredential(auth, value) {
+    if (auth.type === 'bearer') {
+      if (typeof value !== 'string' || !value.trim()) throw new HttpError(400, 'invalid_secret', 'Paste the Bearer token');
+      return { kind: 'token', label: 'Bearer token', value: value.trim() };
+    }
+    if (auth.type === 'headers') {
+      let values = value;
+      if (typeof value === 'string') {
+        try {
+          values = JSON.parse(value);
+        } catch (e) {
+          values = null;
+        }
+      }
+      if (!isPlainObject(values)) throw new HttpError(400, 'invalid_secret', 'Give a value for each header');
+      const normalized = Object.fromEntries(Object.entries(values).map(([k, v]) => [k.toLowerCase(), String(v ?? '').trim()]));
+      const missing = auth.headers.filter((h) => !normalized[h]);
+      if (missing.length) throw new HttpError(400, 'invalid_secret', `Give a value for ${missing.join(', ')}`);
+      return {
+        kind: 'headers', label: 'Custom headers', value: JSON.stringify(Object.fromEntries(auth.headers.map((h) => [h, normalized[h]]))),
+      };
+    }
+    throw new HttpError(400, 'invalid_secret', 'This MCP server needs no credential (auth: none)');
+  }
+
+  async function storeMcpCredential(record, value, user) {
+    const credential = readMcpCredential(record.auth, value);
+    const existing = record.credentialId && await secrets.get(record.credentialId);
+    if (existing && existing.kind === credential.kind) return secrets.rotate(record.credentialId, credential.value, user?.name);
+    if (existing) await secrets.delete(record.credentialId);
+    return secrets.create({
+      name: `${record.name}: ${credential.label}`, kind: credential.kind, owner: { type: 'connection', id: record.id }, value: credential.value, user: user?.name,
+    });
+  }
+
+  async function mcpSession(record) {
+    const blocked = checkUrl(record.url);
+    if (blocked) throw new HttpError(400, 'blocked_target', `MCP server URL refused: ${blocked}`);
+    let headers = {};
+    if (record.auth?.type !== 'none') {
+      const secret = await secrets.reveal(record.credentialId);
+      if (!secret) throw new HttpError(409, 'not_connected', `Connection "${record.name}" has no credential`);
+      headers = record.auth.type === 'bearer' ? { authorization: `Bearer ${secret}` } : JSON.parse(secret);
+    }
+    return connectMcp(record.url, { headers, fetchImpl });
+  }
+
+  /** Runs `use(session)` in an MCP session, and ends the session afterwards. */
+  async function withMcp(record, use) {
+    const mcp = await mcpSession(record);
+    try {
+      return await use(mcp);
+    } finally {
+      await mcp.close();
+    }
+  }
+
+  /**
+   * Registers an MCP server.
+   * @param {Object} body - {id?, name, description?, url, auth: {type, headers?}, credential?, mock?}
+   */
+  async function createMcp(body, user) {
+    if (typeof body.name !== 'string' || !body.name.trim() || body.name.length > 120) {
+      throw new HttpError(400, 'invalid_body', 'name is required (max 120 characters)');
+    }
+    const id = body.id === undefined ? slug(body.name) : body.id;
+    if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{1,40}$/.test(id)) throw new HttpError(400, 'invalid_id', 'id must be lowercase letters, digits or -, starting with a letter');
+    if (await store.get(key(id))) throw new HttpError(409, 'exists', `A connection with id "${id}" already exists`);
+    const at = iso(now());
+    const record = {
+      id,
+      type: 'mcp',
+      name: body.name.trim(),
+      description: String(body.description || '').slice(0, 500),
+      transport: 'streamable-http',
+      url: readUrl(body.url),
+      auth: readAuth(body.auth),
+      mock: Boolean(body.mock),
+      credentialId: null,
+      server: null,
+      tools: [],
+      discoveredAt: null,
+      lastTest: null,
+      connectedBy: null,
+      connectedAt: null,
+      createdAt: at,
+      createdBy: user?.name || null,
+    };
+    if (record.auth.type === 'none' || body.credential) Object.assign(record, { connectedBy: user?.name || null, connectedAt: at });
+    if (record.auth.type !== 'none' && body.credential) record.credentialId = (await storeMcpCredential(record, body.credential, user)).id;
+    await store.put(key(id), record);
+    return present(record);
   }
 
   function readConfig(type, config = {}) {
@@ -156,9 +326,11 @@ export function createConnections({
       return record ? present(record) : null;
     },
 
-    async create({
-      id, type, name, config, mock = false, credential,
-    }, user) {
+    async create(body, user) {
+      if (body?.type === 'mcp') return createMcp(body, user);
+      const {
+        id, type, name, config, mock = false, credential,
+      } = body || {};
       if (!own(CONNECTION_TYPES, type)) throw new HttpError(400, 'invalid_type', `Unknown connection type "${type}"`);
       if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{1,40}$/.test(id)) throw new HttpError(400, 'invalid_id', 'id must be lowercase letters, digits or -');
       if (await store.get(key(id))) throw new HttpError(409, 'exists', `Connection "${id}" already exists`);
@@ -182,8 +354,13 @@ export function createConnections({
     },
 
     async setCredential(id, value, user) {
-      const record = await store.get(key(id));
-      if (!record) throw new HttpError(404, 'connection_not_found', 'Connection not found');
+      const record = await load(id);
+      if (record.type === 'mcp') {
+        const secret = await storeMcpCredential(record, value, user);
+        return present(await store.update(key(id), (r) => ({
+          ...r, credentialId: secret.id, connectedBy: user?.name || null, connectedAt: iso(now()),
+        })));
+      }
       const { credential } = own(CONNECTION_TYPES, record.type);
       const secret = record.credentialId && await secrets.get(record.credentialId)
         ? await secrets.rotate(record.credentialId, value, user?.name)
@@ -197,12 +374,122 @@ export function createConnections({
     },
 
     async removeCredential(id) {
-      const record = await store.get(key(id));
-      if (!record) throw new HttpError(404, 'connection_not_found', 'Connection not found');
+      const record = await load(id);
       if (record.credentialId) await secrets.delete(record.credentialId);
       return present(await store.update(key(id), (r) => ({
         ...r, credentialId: null, connectedBy: null, connectedAt: null,
       })));
+    },
+
+    /** Edits an MCP connection: {name, description, url, auth, credential}. */
+    async update(id, body, user) {
+      const record = await load(id, 'mcp');
+      const changes = {};
+      if (body.name !== undefined) {
+        if (typeof body.name !== 'string' || !body.name.trim()) throw new HttpError(400, 'invalid_body', 'name is required');
+        changes.name = body.name.trim().slice(0, 120);
+      }
+      if (body.description !== undefined) changes.description = String(body.description).slice(0, 500);
+      if (body.url !== undefined) changes.url = readUrl(body.url);
+      if (body.auth !== undefined) changes.auth = readAuth(body.auth);
+      let { credentialId } = record;
+      const authChanged = changes.auth && JSON.stringify(changes.auth) !== JSON.stringify(record.auth);
+      // the credential was given for that server: never send it to another one
+      const urlChanged = changes.url && new URL(changes.url).origin !== new URL(record.url).origin;
+      const dropped = (authChanged || urlChanged) && credentialId;
+      if (dropped) {
+        await secrets.delete(credentialId);
+        credentialId = null;
+      }
+      const next = {
+        ...record,
+        ...changes,
+        credentialId,
+        ...(dropped && { connectedBy: null, connectedAt: null }),
+        // tools discovered on another server don't apply
+        ...(urlChanged && { tools: [], discoveredAt: null, server: null }),
+      };
+      if (body.credential) {
+        next.credentialId = (await storeMcpCredential(next, body.credential, user)).id;
+        Object.assign(next, { connectedBy: user?.name || null, connectedAt: iso(now()) });
+      }
+      return present(await store.update(key(id), () => next));
+    },
+
+    async remove(id) {
+      const record = await load(id);
+      if (record.credentialId) await secrets.delete(record.credentialId);
+      await store.delete(key(id));
+      return { deleted: true };
+    },
+
+    /** Connects to an MCP server, lists its tools and remembers them. */
+    async discover(id) {
+      const record = await load(id, 'mcp');
+      let server;
+      let tools;
+      try {
+        await withMcp(record, async (mcp) => {
+          server = mcp.serverInfo;
+          tools = (await mcp.listTools()).slice(0, MAX_TOOLS).map(readTool);
+        });
+      } catch (e) {
+        if (e instanceof HttpError) throw e;
+        throw new HttpError(502, 'discovery_failed', `Couldn't list the tools of "${record.name}": ${e.message}`);
+      }
+      return present(await store.update(key(id), (r) => ({
+        ...r,
+        server: { name: server.name || null, title: server.title || null, version: server.version || null },
+        tools,
+        discoveredAt: iso(now()),
+      })));
+    },
+
+    /** An MCP connection's tools, discovering them on first use. */
+    async listTools(id) {
+      const record = await load(id, 'mcp');
+      if (record.discoveredAt) return record.tools;
+      return (await api.discover(id)).tools;
+    },
+
+    /**
+     * Calls an MCP tool with the stored credential. Tool errors are returned (isError), not thrown.
+     * @param {Object} [options] - {test: marks the call as part of a test run (MCP _meta)}
+     * @returns {Promise<{isError: boolean, result, durationMs: number}>}
+     */
+    async callTool(id, tool, args, { test = false } = {}) {
+      const record = await load(id, 'mcp');
+      if (typeof tool !== 'string' || !tool) throw new HttpError(400, 'invalid_body', 'tool is required');
+      if (args !== undefined && args !== null && !isPlainObject(args)) throw new HttpError(400, 'invalid_body', 'arguments must be an object');
+      const started = now();
+      let outcome;
+      try {
+        outcome = await withMcp(record, (mcp) => mcp.callTool(tool, args || {}, { meta: test ? { 'com.adobe.forms/test': true } : undefined }));
+      } catch (e) {
+        if (e instanceof HttpError) throw e;
+        throw new HttpError(502, 'tool_call_failed', `${record.name}: ${e.message}`);
+      }
+      return { isError: outcome.isError, result: boundResult(outcome.result), durationMs: now() - started };
+    },
+
+    /** Test call from the app; remembers the outcome. */
+    async test(id, tool, args) {
+      let outcome;
+      let lastTest;
+      try {
+        outcome = await api.callTool(id, tool, args);
+        lastTest = {
+          at: iso(now()), ok: !outcome.isError, tool, durationMs: outcome.durationMs,
+        };
+      } catch (e) {
+        lastTest = {
+          at: iso(now()), ok: false, tool, error: e.message,
+        };
+        await store.update(key(id), (r) => ({ ...r, lastTest }));
+        throw e;
+      }
+      await store.update(key(id), (r) => ({ ...r, lastTest }));
+      return { ...outcome, connection: await api.get(id) };
     },
 
     /**
@@ -213,8 +500,8 @@ export function createConnections({
      * @param {Object} [options] - {test: prefix messages with [TEST]}
      */
     async perform(id, action, input, { test = false } = {}) {
-      const record = await store.get(key(id));
-      if (!record) throw new HttpError(404, 'connection_not_found', `Connection "${id}" not found`);
+      const record = await load(id);
+      if (record.type === 'mcp') throw new HttpError(400, 'unsupported_action', `"${record.name}" is an MCP server: use an agent step to call its tools`);
       const type = own(CONNECTION_TYPES, record.type);
       const run = own(type.actions, action);
       if (!run) throw new HttpError(400, 'unsupported_action', `${type.label} connections don't support "${action}"`);
@@ -235,4 +522,12 @@ export function createConnections({
     },
   };
   return api;
+}
+
+/** Whether a tool filter ({mode: all | selected | except, names}) lets a tool through. */
+export function toolAllowed(filter, name) {
+  const names = Array.isArray(filter?.names) ? filter.names : [];
+  if (filter?.mode === 'selected') return names.includes(name);
+  if (filter?.mode === 'except') return !names.includes(name);
+  return true;
 }

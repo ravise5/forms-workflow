@@ -153,3 +153,67 @@ test('optional parameters rejected one at a time are all dropped and remembered'
   await llm.completeJson({ system: 's', user: 'u' });
   assert.equal(calls.length, 4, 'one request from now on');
 });
+
+const TOOLS = [{ name: 'acme__get_policy', description: 'Looks up a policy', inputSchema: { type: 'object', properties: { policyNumber: { type: 'string' } } } }];
+const HISTORY = [
+  { role: 'user', content: 'Check P-1.' },
+  { role: 'assistant', text: 'Looking it up.', toolCalls: [{ id: 'call_1', name: 'acme__get_policy', arguments: { policyNumber: 'P-1' } }] },
+  { role: 'tool', results: [{ id: 'call_1', content: '{"status":"active"}' }], text: 'Now submit the result.' },
+];
+
+test('chat: openai-chat native tool calling', async () => {
+  const { calls, fetchImpl } = fakeEndpoint(() => [200, {
+    choices: [{ message: { content: null, tool_calls: [{ id: 'call_2', type: 'function', function: { name: 'submit_result', arguments: '{"decision":"ok"}' } }] }, finish_reason: 'tool_calls' }],
+  }]);
+  const llm = createLlm({ ...BASE, LLM_BASE_URL: 'https://llm.test/v1' }, { fetchImpl });
+  const turn = await llm.chat({ system: 'sys', messages: HISTORY, tools: TOOLS });
+  assert.deepEqual(turn, {
+    text: '', toolCalls: [{ id: 'call_2', name: 'submit_result', arguments: { decision: 'ok' } }], stop: 'tool_calls',
+  });
+  const { body } = calls[0];
+  assert.equal(body.response_format, undefined, 'no JSON mode with tools');
+  assert.deepEqual(body.tools, [{ type: 'function', function: { name: 'acme__get_policy', description: 'Looks up a policy', parameters: TOOLS[0].inputSchema } }]);
+  assert.deepEqual(body.messages.map((m) => m.role), ['system', 'user', 'assistant', 'tool', 'user']);
+  assert.deepEqual(body.messages[2].tool_calls[0].function, { name: 'acme__get_policy', arguments: '{"policyNumber":"P-1"}' });
+  assert.deepEqual(body.messages[3], { role: 'tool', tool_call_id: 'call_1', content: '{"status":"active"}' });
+});
+
+test('chat: anthropic-messages tool_use and tool_result blocks', async () => {
+  const { calls, fetchImpl } = fakeEndpoint(() => [200, {
+    content: [{ type: 'text', text: 'Done.' }, {
+      type: 'tool_use', id: 'toolu_2', name: 'submit_result', input: { decision: 'ok' },
+    }],
+    stop_reason: 'tool_use',
+  }]);
+  const llm = createLlm({ ...BASE, LLM_API: 'anthropic-messages', LLM_BASE_URL: 'https://llm.test/anthropic/v1' }, { fetchImpl });
+  const turn = await llm.chat({ system: 'sys', messages: HISTORY, tools: TOOLS });
+  assert.deepEqual(turn, {
+    text: 'Done.', toolCalls: [{ id: 'toolu_2', name: 'submit_result', arguments: { decision: 'ok' } }], stop: 'tool_use',
+  });
+  const { body } = calls[0];
+  assert.deepEqual(body.tools, [{ name: 'acme__get_policy', description: 'Looks up a policy', input_schema: TOOLS[0].inputSchema }]);
+  assert.deepEqual(body.messages[1].content, [{ type: 'text', text: 'Looking it up.' }, {
+    type: 'tool_use', id: 'call_1', name: 'acme__get_policy', input: { policyNumber: 'P-1' },
+  }]);
+  assert.deepEqual(body.messages[2], {
+    role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: '{"status":"active"}' }, { type: 'text', text: 'Now submit the result.' }],
+  });
+});
+
+test('chat: bedrock-converse toolUse and toolResult blocks', async () => {
+  const { calls, fetchImpl } = fakeEndpoint(() => [200, {
+    output: { message: { role: 'assistant', content: [{ toolUse: { toolUseId: 'tu_2', name: 'submit_result', input: { decision: 'ok' } } }] } },
+    stopReason: 'tool_use',
+  }]);
+  const llm = createLlm({
+    ...BASE, LLM_API: 'bedrock-converse', LLM_BASE_URL: 'https://bedrock-runtime.test', LLM_MODEL: 'us.model',
+  }, { fetchImpl });
+  const turn = await llm.chat({
+    system: 'sys', messages: [...HISTORY.slice(0, 2), { role: 'tool', results: [{ id: 'call_1', content: 'boom', isError: true }] }], tools: TOOLS,
+  });
+  assert.deepEqual(turn.toolCalls, [{ id: 'tu_2', name: 'submit_result', arguments: { decision: 'ok' } }]);
+  const { body } = calls[0];
+  assert.deepEqual(body.toolConfig.tools[0].toolSpec, { name: 'acme__get_policy', description: 'Looks up a policy', inputSchema: { json: TOOLS[0].inputSchema } });
+  assert.deepEqual(body.messages[1].content[1], { toolUse: { toolUseId: 'call_1', name: 'acme__get_policy', input: { policyNumber: 'P-1' } } });
+  assert.deepEqual(body.messages[2].content, [{ toolResult: { toolUseId: 'call_1', content: [{ text: 'boom' }], status: 'error' } }]);
+});

@@ -7,6 +7,7 @@ import {
 } from '../lib/node.js';
 import { walkSteps } from '../workflow/definition.js';
 import { createEngine } from './engine.js';
+import { createAgentRunner } from './agent.js';
 import { createAssessor, createLookup } from './steps.js';
 
 loadEnv();
@@ -42,6 +43,7 @@ const engine = await createEngine({
   env: { ...process.env, ENGINE_ADMIN_KEY: requireEnv('ENGINE_ADMIN_KEY'), ENGINE_MASTER_KEY: requireEnv('ENGINE_MASTER_KEY') },
   steps: {
     assess: createAssessor({ llm, log }),
+    runAgent: createAgentRunner({ llm }),
     lookup: createLookup(resolve(HACKATHON_DIR, process.env.ENGINE_TABLES_DIR || 'demo/data')),
   },
   staticWorkflow: loadStaticWorkflow(),

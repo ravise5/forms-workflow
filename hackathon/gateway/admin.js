@@ -5,17 +5,18 @@
  *
  *   GET    session                       who's signed in, engine, LLM and generator status
  *   GET    connections | secrets
- *   POST   connections                   {id, type, name, config, credential?}
+ *   POST   connections                   app: {id, type, name, config, credential?}
+ *                                        MCP: {type: 'mcp', name, url, auth: {type, headers?}, credential?, id?}
+ *   PATCH|DELETE connections/{id}        PATCH (MCP): {name, description, url, auth, credential}
  *   PUT    connections/{id}/credential   {value}
  *   DELETE connections/{id}/credential
- *   GET    agents          POST agents   {name, protocol, url, auth, credential?, tool?}
- *   GET|PATCH|DELETE agents/{id}
- *   POST   agents/{id}/discover | agents/{id}/test {request}
+ *   POST   connections/{id}/discover     MCP: list and remember the server's tools
+ *   POST   connections/{id}/test         MCP: {tool, arguments} → {isError, result, durationMs}
  *   POST   automations/generate          {prompt, form, reviewFormUrl, generator}
  *   POST   automations/refine            {definition, instruction, form, generator} → new definition + changes
  *   POST   automations/validate          {definition, form} → errors by step, requirements
  *   GET    automations   POST automations {name, form, prompt, definition, generationId, refinementIds}
- *   GET|PATCH automations/{id}            PATCH {name, definition, refinementIds}
+ *   GET|PATCH automations/{id}            PATCH {name, definition, refinementIds, generationId?}
  *   POST   automations/{id}/test         sample submission (multipart or JSON) → test run
  *   POST   automations/{id}/activate | automations/{id}/deactivate
  *   GET    runs?automationId=&limit=     GET runs/{submissionId}
@@ -23,11 +24,12 @@
 import { llmStatus } from '../lib/llm.js';
 import { generateSecret } from '../lib/webhooks.js';
 import {
-  checkRequirements, resolveAgentPlaceholders, RULE_ASSESS_TASKS, validateDefinition,
+  checkRequirements, collectReferences, RULE_ASSESS_TASKS, validateDefinition,
   validateDefinitionDetailed,
 } from '../workflow/definition.js';
 import { diffDefinitions } from '../workflow/diff.js';
 import { normalizeFormPath } from './config.js';
+import { detectServices } from './generator/services.js';
 import { describeTypes } from './connections.js';
 import { describeEngines } from './engines/index.js';
 import {
@@ -66,29 +68,56 @@ function readUrl(value, field) {
   throw new HttpError(400, 'invalid_body', `${field} must be an http(s) URL`);
 }
 
+/** Local mock MCP servers that aren't seeded, offered in the app ("Ready to connect"). */
+function mockMcpSuggestions(env) {
+  const mocks = (env.MOCKS_URL || '').replace(/\/$/, '');
+  if (!mocks) return [];
+  return [
+    {
+      id: 'hubspot', name: 'HubSpot', description: 'Contacts in the Acme HubSpot CRM. Local mock MCP server: no AI.', url: `${mocks}/hubspot/mcp`, credentialHint: 'MOCK_HUBSPOT_TOKEN in hackathon/.env',
+    },
+    {
+      id: 'slack-mcp', name: 'Slack MCP', description: 'Post messages to Slack channels. Local mock MCP server.', url: `${mocks}/slack/mcp`, credentialHint: 'MOCK_SLACK_WEBHOOK_TOKEN in hackathon/.env',
+    },
+    {
+      id: 'email-mcp', name: 'Email MCP', description: 'Send email. Local mock MCP server.', url: `${mocks}/email/mcp`, credentialHint: 'MOCK_EMAIL_API_KEY in hackathon/.env',
+    },
+    {
+      id: 'salesforce-mcp', name: 'Salesforce MCP', description: 'Create cases and records. Local mock MCP server.', url: `${mocks}/salesforce/mcp`, credentialHint: 'MOCK_SALESFORCE_TOKEN in hackathon/.env',
+    },
+  ].map((s) => ({ ...s, type: 'mcp', auth: { type: 'bearer' } }));
+}
+
 export function createAdminApi({
-  store, env, now, log, secrets, automations, agents, connections, engine, llm, generator, auth,
+  store, env, now, log, secrets, automations, connections, engine, llm, generator, auth,
   publicBase, statusUrl, readSubmission, createSubmission, deliver,
 }) {
   const hashDefinition = (definition) => sha256(JSON.stringify(definition));
 
+  const llmInfo = llm ? { configured: true, model: llm.model, api: llm.api } : { configured: false };
+
   async function availability() {
-    const [agentList, connectionList] = await Promise.all([agents.list(), connections.list()]);
-    return { agents: agentList, connections: connectionList };
+    return { connections: await connections.list(), llm: llmInfo };
   }
 
+  /** Connections as generators see them: MCP servers with their tools. */
+  const forGenerator = (list) => list.map((c) => ({
+    id: c.id,
+    type: c.type,
+    name: c.name,
+    description: c.description || '',
+    connected: c.connected,
+    tools: (c.tools || []).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+  }));
+
   async function requirementsFor(record, available) {
-    if (record.source === 'config') {
-      const inline = Object.entries(record.agents || {}).map(([id, a]) => ({ id, name: a.name }));
-      return checkRequirements({ steps: [] }, available).concat(inline.map((a) => ({
-        kind: 'agent', id: a.id, name: a.name, ok: true, message: 'Declared in the config file',
-      })));
-    }
-    const { agents: agentList, connections: connectionList } = available || await availability();
     return checkRequirements(record.definition, {
-      agents: agentList, connections: connectionList, formFields: record.form?.fields?.map((f) => f.name),
+      ...(available || await availability()), formFields: record.form?.fields?.map((f) => f.name),
     });
   }
+
+  // blocking requirements; an unconfigured LLM is a warning (agent steps hand runs to a person)
+  const blocking = (requirements) => requirements.filter((r) => !r.ok && r.blocking !== false);
 
   async function runStats() {
     const submissions = await store.list('submission:');
@@ -146,7 +175,7 @@ export function createAdminApi({
       generation: record.generation || null,
       refinements: record.refinements || [],
       requirements,
-      ready: requirements.every((r) => r.ok),
+      ready: !blocking(requirements).length,
       version: record.version || null,
     };
   }
@@ -160,7 +189,7 @@ export function createAdminApi({
 
   async function assertReady(record) {
     const requirements = await requirementsFor(record);
-    const missing = requirements.filter((r) => !r.ok);
+    const missing = blocking(requirements);
     if (missing.length) {
       throw new HttpError(409, 'requirements_not_met', `Not ready: ${missing.map((r) => `${r.name} (${r.message})`).join('; ')}`, { requirements });
     }
@@ -222,14 +251,12 @@ export function createAdminApi({
     const result = await generator.generate({
       prompt: body.prompt,
       form,
-      agents: available.agents.map((a) => ({
-        id: a.id, name: a.name, description: a.description, tool: a.tool, task: a.tool || 'invoke',
-      })),
-      connections: available.connections,
+      connections: forGenerator(available.connections),
       reviewFormUrl: readUrl(body.reviewFormUrl, 'reviewFormUrl'),
       generator: body.generator,
     });
     logFallback('generate', result.generatedBy);
+    const services = detectServices(body.prompt, available.connections);
     const generationId = randomId('gen', 12);
     await store.put(`generation:${generationId}`, {
       id: generationId,
@@ -243,6 +270,7 @@ export function createAdminApi({
     return json(200, {
       generationId,
       ...result,
+      services,
       requirements: checkRequirements(result.definition, { ...available, formFields: form.fields.map((f) => f.name) }),
     });
   }
@@ -256,12 +284,10 @@ export function createAdminApi({
     const form = readFormOptional(body.form);
     const errors = validateDefinitionDetailed(body.definition);
     const available = await availability();
-    const requirements = errors.length ? [] : checkRequirements(
-      resolveAgentPlaceholders(body.definition, available.agents),
-      { ...available, formFields: form.fields.map((f) => f.name) },
-    );
+    const formFields = form.fields.map((f) => f.name);
+    const requirements = errors.length ? [] : checkRequirements(body.definition, { ...available, formFields });
     return json(200, {
-      valid: !errors.length, errors, requirements, ready: !errors.length && requirements.every((r) => r.ok),
+      valid: !errors.length, errors, requirements, ready: !errors.length && !blocking(requirements).length,
     });
   }
 
@@ -278,10 +304,7 @@ export function createAdminApi({
       instruction: body.instruction,
       generator: body.generator,
       form,
-      agents: available.agents.map((a) => ({
-        id: a.id, name: a.name, description: a.description, tool: a.tool, task: a.tool || 'invoke',
-      })),
-      connections: available.connections,
+      connections: forGenerator(available.connections),
     });
     logFallback('refine', result.refinedBy);
     const changes = diffDefinitions(body.definition, result.definition);
@@ -298,6 +321,7 @@ export function createAdminApi({
       refinementId,
       ...result,
       changes,
+      services: detectServices(body.instruction, available.connections),
       requirements: checkRequirements(result.definition, { ...available, formFields: form.fields.map((f) => f.name) }),
     });
   }
@@ -316,7 +340,7 @@ export function createAdminApi({
   async function readDefinition(definition) {
     const errors = validateDefinition(definition);
     if (errors.length) throw new HttpError(400, 'invalid_definition', `The workflow is invalid: ${errors.slice(0, 3).join('; ')}`, { errors });
-    return resolveAgentPlaceholders(definition, await agents.list());
+    return definition;
   }
 
   async function createAutomation(request, user) {
@@ -364,6 +388,20 @@ export function createAdminApi({
       changes.version = (record.version || 1) + 1;
       const refinements = await readRefinements(body.refinementIds);
       if (refinements.length) changes.refinements = [...(record.refinements || []), ...refinements].slice(-50);
+      if (body.generationId !== undefined) {
+        // generated again: the labels come from the new generation, like on create
+        const generation = await store.get(`generation:${body.generationId}`);
+        if (!generation) throw new HttpError(400, 'invalid_body', 'Unknown generationId');
+        Object.assign(changes, {
+          prompt: generation.prompt,
+          generatedBy: generation.generatedBy,
+          generation: { id: generation.id, sentences: generation.sentences, notes: generation.notes },
+          edited: (await hashDefinition(body.definition)) !== generation.definitionHash,
+          refinements,
+        });
+      }
+    } else if (body.generationId !== undefined) {
+      throw new HttpError(400, 'invalid_body', 'generationId needs the generated definition');
     }
     const candidate = {
       ...record, ...changes, updatedAt: iso(now()), updatedBy: user.name,
@@ -471,10 +509,7 @@ export function createAdminApi({
     }
     const { attachments, ...rest } = submission;
     const automation = await automations.getRecord(submission.automationId);
-    const agentNames = Object.fromEntries([
-      ...(await agents.list()).map((a) => [a.id, a.name]),
-      ...Object.entries(automation?.agents || {}).map(([agentId, a]) => [agentId, a.name]),
-    ]);
+    const connectionNames = Object.fromEntries((await connections.list()).map((c) => [c.id, c.name]));
     return json(200, {
       ...summarizeRun(submission, names),
       // the definition the engine ran (local engine), else the automation's current one
@@ -483,7 +518,8 @@ export function createAdminApi({
       outputs: rest.outputs,
       history: rest.history,
       delivery: rest.delivery,
-      audit: (rest.audit || []).map((entry) => (entry.agentId ? { ...entry, agentName: agentNames[entry.agentId] || null } : entry)),
+      audit: (rest.audit || []).map((entry) => (entry.connectionId
+        ? { ...entry, connectionName: connectionNames[entry.connectionId] || null } : entry)),
       attachments: attachments.map(({
         id: attachmentId, field, name, contentType, size,
       }) => ({
@@ -507,22 +543,13 @@ export function createAdminApi({
         gateway: publicBase(request),
         engines: describeEngines(env),
         engine: engine.info,
-        llm: llm ? { ...llmStatus(env), label: `AI: ${llm.model} via ${llm.host} (${llm.api})` } : llmStatus(env),
+        llm: llm ? { ...llmStatus(env), label: `AI: ${llm.model} via ${llm.host} (${llm.api})`, tools: true } : llmStatus(env),
         generator: generator.describe(),
         // ai_assess tasks with rule-based logic: used without an LLM, or when an LLM call fails
         assess: { ruleTasks: RULE_ASSESS_TASKS },
         connectionTypes: describeTypes(),
-        // local demo only: agents that can be registered in one click (the key is still pasted)
-        suggestions: {
-          agents: env.ACME_FRAUD_MCP_URL ? [{
-            name: 'Acme Fraud Check',
-            description: "Acme's own fraud-risk agent. Local mock MCP server: deterministic, no AI.",
-            protocol: 'mcp',
-            url: env.ACME_FRAUD_MCP_URL,
-            auth: { type: 'bearer' },
-            credentialHint: 'ACME_FRAUD_API_KEY in hackathon/.env',
-          }] : [],
-        },
+        // local demo only: mock MCP servers that can be added in one click (the token is still pasted)
+        suggestions: { connections: mockMcpSuggestions(env) },
       });
     }
 
@@ -531,6 +558,19 @@ export function createAdminApi({
       if (is('POST', 1)) {
         const body = await readJson(request);
         return json(201, await connections.create(body, user));
+      }
+      if (is('PATCH', 2)) return json(200, await connections.update(id, await readJson(request), user));
+      if (is('DELETE', 2)) {
+        const used = (await automations.list()).filter((a) => (a.connections || []).includes(id)
+          || collectReferences(a.definition).connections.includes(id));
+        if (used.length) throw new HttpError(409, 'in_use', `Used by ${used.map((a) => a.name).join(', ')}`);
+        log(`connection ${id} removed by ${user.name}`);
+        return json(200, await connections.remove(id));
+      }
+      if (is('POST', 3) && action === 'discover') return json(200, await connections.discover(id));
+      if (is('POST', 3) && action === 'test') {
+        const body = await readJson(request);
+        return json(200, await connections.test(id, body.tool, body.arguments));
       }
       if (action === 'credential' && parts.length === 3) {
         if (method === 'PUT') {
@@ -543,19 +583,6 @@ export function createAdminApi({
     }
 
     if (resource === 'secrets' && is('GET', 1)) return json(200, { secrets: await secrets.list() });
-
-    if (resource === 'agents') {
-      if (is('GET', 1)) return json(200, { agents: await agents.list() });
-      if (is('POST', 1)) return json(201, await agents.register(await readJson(request), user));
-      if (is('GET', 2)) return json(200, await agents.get(id));
-      if (is('PATCH', 2)) return json(200, await agents.update(id, await readJson(request), user));
-      if (is('DELETE', 2)) return json(200, await agents.remove(id));
-      if (is('POST', 3) && action === 'discover') return json(200, await agents.discover(id));
-      if (is('POST', 3) && action === 'test') {
-        const { request: taskRequest } = await readJson(request);
-        return json(200, await agents.test(id, taskRequest));
-      }
-    }
 
     if (resource === 'automations') {
       if (is('GET', 1)) {

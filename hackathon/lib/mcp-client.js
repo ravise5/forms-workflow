@@ -1,6 +1,6 @@
 /*
- * Minimal MCP client (Streamable HTTP transport): initialize, list tools, call a tool.
- * Used by the gateway to discover and call customer agents registered as MCP servers.
+ * Minimal MCP client (Streamable HTTP transport; JSON or SSE-framed responses): initialize, list
+ * tools, call a tool, close the session. Used by the gateway for MCP connections.
  */
 const PROTOCOL_VERSION = '2025-06-18';
 
@@ -79,18 +79,44 @@ export async function connectMcp(url, {
       const result = await send('tools/list', {});
       return result?.tools || [];
     },
-    async callTool(name, args) {
-      const result = await send('tools/call', { name, arguments: args });
-      if (result?.isError) {
-        throw new Error(`Tool ${name} failed: ${result.content?.[0]?.text || 'unknown error'}`);
+    /**
+     * Calls a tool. A tool error isn't thrown: it's returned with isError, so it can be shown to
+     * the caller (or a model) as the tool's answer.
+     * @returns {Promise<{isError: boolean, result: *, text: string}>}
+     */
+    async callTool(name, args, { meta } = {}) {
+      const result = await send('tools/call', { name, arguments: args || {}, ...(meta && { _meta: meta }) });
+      const text = (result?.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+      let value = result?.structuredContent;
+      if (value === undefined) {
+        try {
+          value = JSON.parse(text);
+        } catch (e) {
+          value = text;
+        }
       }
-      return result?.structuredContent ?? JSON.parse(result?.content?.[0]?.text || 'null');
+      return { isError: Boolean(result?.isError), result: value, text };
+    },
+    /** Ends the session on the server, if it issued one (errors are ignored). */
+    async close() {
+      if (!sessionId) return;
+      const id = sessionId;
+      sessionId = undefined;
+      try {
+        const response = await fetchImpl(url, {
+          method: 'DELETE',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 5000)),
+          headers: {
+            ...headers,
+            'mcp-session-id': id,
+            ...(protocolVersion && { 'mcp-protocol-version': protocolVersion }),
+          },
+        });
+        await response.text();
+      } catch (e) {
+        // the server ends idle sessions itself
+      }
     },
   };
-}
-
-/** Initializes a session and calls one tool. */
-export default async function callMcpTool(url, { name, args, ...options }) {
-  const session = await connectMcp(url, options);
-  return session.callTool(name, args);
 }

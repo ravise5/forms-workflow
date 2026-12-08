@@ -5,10 +5,13 @@
 //   edit - click a step to select it, "+" on an edge inserts a step
 //   run  - overlays a run: per-step state, the path taken, live updates (setRun)
 import { h } from '../dom.js';
+import { continuationAfter, escalationTarget } from './workflow-edit.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const NODE_W = 236;
 const NODE_H = 74;
+const AGENT_H = 104; // agent steps also show their tools
+const nodeHeight = (step) => (step?.type === 'agent' ? AGENT_H : NODE_H);
 const TERMINAL_W = 188;
 const TERMINAL_H = 50;
 const GAP_Y = 50; // between steps of a sequence
@@ -47,10 +50,18 @@ const ICONS = {
 };
 
 const STATE_MARKS = {
-  done: 'M5 12.5l4.5 4.5L19 7.5', failed: 'M6 6l12 12M18 6L6 18', waiting: 'M12 6v6l4 2', skipped: 'M6 12h12', error: 'M12 6v8M12 18h.01',
+  done: 'M5 12.5l4.5 4.5L19 7.5',
+  failed: 'M6 6l12 12M18 6L6 18',
+  waiting: 'M12 6v6l4 2',
+  skipped: 'M6 12h12',
+  error: 'M12 6v8M12 18h.01',
+  escalated: 'M12 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6.5 19c0-3 2.5-4.5 5.5-4.5s5.5 1.5 5.5 4.5',
+  warning: 'M12 6v8M12 18h.01',
 };
 
 export const STATE_LABELS = {
+  escalated: 'Handed to a person',
+  warning: 'Failed, continued',
   done: 'Done',
   running: 'Running',
   waiting: 'Waiting for a person',
@@ -152,16 +163,33 @@ export function assessLabel(step, llm, ruleTasks = DEFAULT_RULE_TASKS) {
 }
 
 /** One-line summary of what a step does. */
-export function summarize(step, { agents = [], connections = [] } = {}) {
+/** An agent step's tools, per connection: [{id, name, tools, short}]. */
+export function toolSummary(step, connections = []) {
+  return (Array.isArray(step.tools) ? step.tools : []).map((t) => {
+    const connection = connections.find((c) => c.id === t.connection);
+    const names = Array.isArray(t.names) ? t.names : [];
+    let tools = 'all tools';
+    let short = tools;
+    if (t.mode === 'selected') {
+      tools = names.join(', ') || 'no tools';
+      short = names.length > 1 ? `${names.length} tools` : tools;
+    } else if (t.mode === 'except') {
+      tools = `all but ${names.join(', ')}`;
+      short = `all but ${names.length}`;
+    }
+    return {
+      id: t.connection, name: connection?.name || t.connection, tools, short,
+    };
+  });
+}
+
+export function summarize(step, { connections = [] } = {}) {
   const connectionName = (id) => connections.find((c) => c.id === id)?.name?.split(' (')[0] || id || '—';
   switch (step.type) {
     case 'update_status': return `Sets ${String(step.status || '?').replace(/_/g, ' ').toLowerCase()}${step.publicMessage ? `: ${readable(step.publicMessage)}` : ''}`;
     case 'ai_assess': return humanize(step.task || 'assess');
     case 'lookup': return `${step.table || '?'} by ${readable(step.key) || '?'}`;
-    case 'agent': {
-      const agent = agents.find((a) => a.id === step.agent);
-      return `${agent?.name || step.agentName || step.agent || 'No agent'}${step.task ? ` · ${step.task}` : ''}`;
-    }
+    case 'agent': return toolSummary(step, connections).map((t) => `${t.name}: ${t.tools}`).join('; ') || 'No tools (LLM only)';
     case 'decision': return describeCondition(step.when) || 'No condition';
     case 'human_review': return `${step.assignee || 'Reviewer'} via ${connectionName(step.notify?.connection)}`;
     case 'notify': return `${connectionName(step.connection)} → ${readable(step.to) || '?'}`;
@@ -210,6 +238,8 @@ export function runOverlay(definition, engineRun) {
     let state = 'done';
     let { branch } = last;
     if (entries.some((e) => e.status === 'failed')) state = 'failed';
+    else if (last.status === 'escalated') state = 'escalated';
+    else if (last.status === 'error') state = 'warning';
     else if (step.type === 'human_review') {
       const decided = entries.find((e) => e.status === 'ok'
         && (e.branch || / decision received$/.test(e.name || '')));
@@ -237,10 +267,27 @@ export function runOverlay(definition, engineRun) {
     if (decided && !decided.branch && decided.state === 'done') return true;
     return skippedOwners(entryOf(owner.id)?.owner);
   };
+  // an agent step that handed the run to a person skipped everything after it that can't run
+  // after the review: the steps up to the review and the other branches around it
+  const escalations = all.filter(({ step }) => states[step.id]?.state === 'escalated')
+    .map(({ step }) => ({ from: step.id, ...states[step.id].entry.escalation }))
+    .filter((e) => e.to);
+  const order = all.map(({ step }) => step.id);
+  const skippedBy = ({ from, to }) => {
+    const target = entryOf(to)?.step;
+    if (!target) return [];
+    const reachable = new Set([target, ...continuationAfter(definition, to)]
+      .flatMap((s) => eachStep([s]).map(({ step }) => step.id)));
+    return order.slice(order.indexOf(from) + 1).filter((id) => !reachable.has(id));
+  };
+  const jumped = new Set(escalations.flatMap(skippedBy));
   all.forEach(({ step, owner }) => {
-    if (!states[step.id]) states[step.id] = { state: skippedOwners(owner) ? 'skipped' : 'pending', entries: [] };
+    if (states[step.id]) return;
+    if (skippedOwners(owner)) states[step.id] = { state: 'skipped', entries: [] };
+    else if (jumped.has(step.id)) states[step.id] = { state: 'skipped', jumped: true, entries: [] };
+    else states[step.id] = { state: 'pending', entries: [] };
   });
-  return { states, status: engineRun?.status || null };
+  return { states, status: engineRun?.status || null, escalations };
 }
 
 /* ---------- layout ---------- */
@@ -280,12 +327,13 @@ export function layout(definition) {
   const measureStep = (step) => {
     if (sizes.has(step)) return sizes.get(step);
     const branches = branchesOf(step);
-    let size = { w: NODE_W, h: NODE_H };
+    let size = { w: NODE_W, h: nodeHeight(step) };
     if (branches.length) {
       const cols = branches.map((b) => measureList(b.steps));
       size = {
         w: Math.max(NODE_W, cols.reduce((sum, c) => sum + c.w, 0) + GAP_X * (cols.length - 1)),
-        h: NODE_H + BUS + DROP + Math.max(...cols.map((c) => c.h)) + MERGE + JUNCTION + JR,
+        h: nodeHeight(step) + BUS + DROP + Math.max(...cols.map((c) => c.h))
+          + MERGE + JUNCTION + JR,
       };
     }
     sizes.set(step, size);
@@ -319,13 +367,13 @@ export function layout(definition) {
 
   const placeStep = (step, cx, top, list, index) => {
     model.nodes.push({
-      key: step.id, step, x: cx - NODE_W / 2, y: top, w: NODE_W, h: NODE_H, list, index,
+      key: step.id, step, x: cx - NODE_W / 2, y: top, w: NODE_W, h: nodeHeight(step), list, index,
     });
     const branches = branchesOf(step);
-    if (!branches.length) return { key: step.id, bottom: top + NODE_H };
+    if (!branches.length) return { key: step.id, bottom: top + nodeHeight(step) };
     const cols = branches.map((b) => measureList(b.steps));
     const total = cols.reduce((sum, c) => sum + c.w, 0) + GAP_X * (cols.length - 1);
-    const busY = top + NODE_H + BUS;
+    const busY = top + nodeHeight(step) + BUS;
     const firstTop = busY + DROP;
     const mergeY = firstTop + Math.max(...cols.map((c) => c.h)) + MERGE;
     const joinY = mergeY + JUNCTION;
@@ -338,7 +386,7 @@ export function layout(definition) {
       model.labels.push({
         x: colX, y: busY + 17, text: branch.label, owner: step.id, key: branch.key,
       });
-      const from = [[cx, top + NODE_H], [cx, busY], [colX, busY]];
+      const from = [[cx, top + nodeHeight(step)], [cx, busY], [colX, busY]];
       if (branch.steps.length) {
         edge({
           kind: 'branch', owner: step.id, key: branch.key, from: step.id, to: branch.steps[0].id, points: [...from, [colX, firstTop]], arrow: true,
@@ -396,7 +444,9 @@ export function layout(definition) {
 
 /* ---------- rendering ---------- */
 
-function edgeState(e, overlay) {
+const VISITED = ['done', 'running', 'waiting', 'failed', 'escalated', 'warning'];
+
+function edgeState(e, overlay, reached = new Set()) {
   if (!overlay) return '';
   const { states, status } = overlay;
   const visited = (key) => {
@@ -404,9 +454,9 @@ function edgeState(e, overlay) {
     if (key === ':end') return status === 'succeeded';
     if (key.endsWith(':join')) {
       const owner = key.slice(0, -5);
-      return states[owner]?.state === 'done' && Boolean(states[owner].branch);
+      return reached.has(key) || (states[owner]?.state === 'done' && Boolean(states[owner].branch));
     }
-    return ['done', 'running', 'waiting', 'failed'].includes(states[key]?.state);
+    return VISITED.includes(states[key]?.state);
   };
   const live = (key) => {
     const state = states[key]?.state;
@@ -419,10 +469,11 @@ function edgeState(e, overlay) {
     return (owner?.branch || owner?.state === 'skipped') ? 'skipped' : '';
   }
   if (e.kind === 'merge') {
+    // a branch can also be reached by an escalation, without its decision
+    const fromDone = e.from.endsWith(':join') ? visited(e.from) : ['done', 'warning'].includes(states[e.from]?.state);
+    if (fromDone) return 'taken';
     const owner = states[e.owner];
-    if ((owner?.branch && owner.branch !== e.key) || owner?.state === 'skipped') return 'skipped';
-    const fromDone = e.from.endsWith(':join') ? visited(e.from) : states[e.from]?.state === 'done';
-    return fromDone ? 'taken' : '';
+    return ((owner?.branch && owner.branch !== e.key) || owner?.state === 'skipped') ? 'skipped' : '';
   }
   if (visited(e.from) && visited(e.to)) return live(e.to) || 'taken';
   if (states[e.to]?.state === 'skipped') return 'skipped';
@@ -452,9 +503,11 @@ function chipFor(step, entry, options) {
     return assessLabel(step, options.llm, options.ruleTasks);
   }
   if (step.type === 'agent') {
-    if (!step.agent) return { text: 'not registered', kind: 'negative' };
-    const agent = (options.agents || []).find((a) => a.id === step.agent);
-    return agent?.protocol ? { text: agent.protocol.toUpperCase(), kind: 'info', title: `Registered ${agent.protocol.toUpperCase()} agent` } : null;
+    const source = entry?.source;
+    if (source?.type === 'llm') return { text: `AI: ${source.model}`, kind: 'ai', title: source.label };
+    if (entry?.error?.reason === 'no LLM') return { text: 'no LLM', kind: 'negative', title: 'No LLM was configured, so the agent didn\'t run' };
+    if (options.llm?.configured) return { text: `AI: ${options.llm.model}`, kind: 'ai', title: 'Runs on the configured LLM' };
+    return { text: 'needs an LLM', kind: 'negative', title: 'Agent steps need an LLM; none is configured' };
   }
   if (step.type === 'lookup') return { text: 'mock data', kind: 'neutral' };
   return null;
@@ -466,8 +519,7 @@ function chipFor(step, entry, options) {
  * @param {'view'|'edit'|'run'} options.mode
  * @param {Object} [options.llm] - session.llm, for honest AI/rules labels
  * @param {string[]} [options.ruleTasks] - session.assess.ruleTasks
- * @param {Array} [options.agents]
- * @param {Array} [options.connections]
+ * @param {Array} [options.connections] - For connection names on agent steps
  * @param {string} [options.formTitle]
  * @param {Function} [options.onSelect] - (stepId|null) => void
  * @param {Function} [options.onInsert] - ({list, index}, anchorElement) => void
@@ -502,7 +554,7 @@ export function createDiagram(options) {
   };
 
   const legend = options.mode === 'run'
-    ? h('ul', { class: 'fa-legend' }, ['done', 'running', 'waiting', 'failed', 'skipped', 'pending'].map((state) => h(
+    ? h('ul', { class: 'fa-legend' }, ['done', 'running', 'waiting', 'escalated', 'warning', 'failed', 'skipped', 'pending'].map((state) => h(
       'li',
       { class: `fa-legend-${state}` },
       h('span', { class: 'fa-legend-swatch' }),
@@ -561,9 +613,30 @@ export function createDiagram(options) {
       const waited = run?.entries.find((e) => e.waitedMs !== undefined)?.waitedMs;
       if (waited !== undefined) timing = `waited ${formatDuration(waited)}`;
       else if (run?.entry && state === 'done') timing = formatDuration(run.entry.durationMs);
-      const sub = run?.entry?.detail && ['done', 'failed', 'waiting', 'running'].includes(state)
+      const sub = run?.entry?.detail && ['done', 'failed', 'waiting', 'running', 'escalated', 'warning'].includes(state)
         ? run.entry.detail
         : summarize(step, options);
+      let extra = null;
+      if (step.type === 'agent') {
+        const target = escalationTarget(definition, step);
+        const onError = step.onError || 'human_review';
+        const calls = run?.entry?.toolCalls?.length;
+        let footer = `On error: ${onError === 'continue' ? 'continue' : 'fail'}`;
+        if (target && onError === 'human_review') footer = `⤳ ${target.name || target.id} if it needs a person or fails`;
+        else if (target) footer = `⤳ ${target.name || target.id} if it needs a person · on error: ${onError}`;
+        extra = [
+          h('span', { class: 'fa-tool-row' }, toolSummary(step, options.connections).map((t) => h(
+            'span',
+            { class: 'fa-tool-chip', title: `${t.name}: ${t.tools}` },
+            h('strong', {}, t.name),
+            ` · ${t.short}`,
+          )), !(step.tools || []).length ? h('span', { class: 'fa-tool-chip fa-tool-chip-none' }, 'no tools') : null),
+          h('span', { class: 'fa-node-foot' }, (() => {
+            if (calls) return `${calls} tool call${calls === 1 ? '' : 's'} · ${readable(sub)}`;
+            return run?.entry ? readable(sub) : footer;
+          })()),
+        ];
+      }
       content = [
         h('span', { class: 'fa-node-icon' }, icon(useAi ? 'sparkle' : info.icon)),
         h(
@@ -576,7 +649,7 @@ export function createDiagram(options) {
             chip ? h('span', { class: `fa-chip fa-chip-${chip.kind}`, title: chip.title }, chip.text) : null,
           ),
           h('span', { class: 'fa-node-title' }, step.name || step.id),
-          h('span', { class: 'fa-node-sub' }, readable(sub)),
+          extra || h('span', { class: 'fa-node-sub' }, readable(sub)),
         ),
       ];
       label = `${info.label}: ${step.name || step.id}${state ? ` (${STATE_LABELS[state]})` : ''}`;
@@ -633,7 +706,27 @@ export function createDiagram(options) {
       markerHeight: '11',
       orient: 'auto-start-reverse',
     }, svg('path', { d: 'M0,1 L9,5 L0,9 z' }));
-    const edges = model.edges.map((e) => ({ ...e, state: edgeState(e, overlay) }));
+    // joins reached through a branch (also one entered by an escalation)
+    const reached = new Set();
+    const merges = model.edges.filter((e) => e.kind === 'merge');
+    const taken = () => merges.filter((e) => edgeState(e, overlay, reached) === 'taken');
+    for (let pass = 0; overlay && pass < 6; pass += 1) taken().forEach((e) => reached.add(e.to));
+    const edges = model.edges.map((e) => ({ ...e, state: edgeState(e, overlay, reached) }));
+    // dashed arrows from agent steps that handed the run to a person to that review
+    const nodeOf = (key) => model.nodes.find((n) => n.key === key);
+    const jumps = (overlay?.escalations || []).map((esc) => {
+      const from = nodeOf(esc.from);
+      const to = nodeOf(esc.to);
+      if (!from || !to) return null;
+      const x = Math.max(from.x + from.w, to.x + to.w) + 22;
+      const y1 = from.y + from.h / 2;
+      const y2 = to.y + to.h / 2;
+      return {
+        ...esc,
+        d: roundedPath([[from.x + from.w, y1], [x, y1], [x, y2], [to.x + to.w + 2, y2]]),
+        label: { x, y: (y1 + y2) / 2, text: esc.cause === 'error' ? 'error → person' : 'needs a person' },
+      };
+    }).filter(Boolean);
     // draw the path taken on top
     const order = {
       '': 0, skipped: 0, taken: 2, active: 3, waiting: 3,
@@ -644,7 +737,7 @@ export function createDiagram(options) {
       {
         class: 'fa-diagram-edges', width: model.width, height: model.height, viewBox: `0 0 ${model.width} ${model.height}`, 'aria-hidden': 'true',
       },
-      svg('defs', {}, ['default', 'taken', 'active', 'waiting', 'skipped'].map(marker)),
+      svg('defs', {}, ['default', 'taken', 'active', 'waiting', 'skipped', 'escalation'].map(marker)),
       edges.map((e) => svg('path', {
         class: `fa-edge fa-edge-${e.kind}${e.state ? ` fa-edge-${e.state}` : ''}`,
         d: e.d,
@@ -653,10 +746,16 @@ export function createDiagram(options) {
       model.junctions.map((j) => {
         const owner = overlay?.states[j.owner];
         return svg('circle', {
-          class: `fa-junction${owner?.state === 'done' && owner.branch ? ' fa-junction-taken' : ''}`, cx: j.x, cy: j.y, r: JR,
+          class: `fa-junction${(owner?.state === 'done' && owner.branch) || reached.has(j.key) ? ' fa-junction-taken' : ''}`, cx: j.x, cy: j.y, r: JR,
         });
       }),
+      jumps.map((j) => svg('path', {
+        class: 'fa-edge fa-edge-escalation', d: j.d, 'marker-end': `url(#${uid}-escalation)`, 'data-escalation': j.from,
+      })),
     );
+    const jumpLabels = jumps.map((j) => h('span', {
+      class: 'fa-edge-label fa-edge-label-escalation', style: `left:${j.label.x}px;top:${j.label.y}px`, title: j.reason || '', dataset: { escalation: j.from },
+    }, j.label.text));
     const labels = model.labels.map((l) => {
       const owner = overlay?.states[l.owner];
       let state = '';
@@ -680,7 +779,8 @@ export function createDiagram(options) {
       button.addEventListener('click', () => options.onInsert({ list: p.list, index: p.index }, button));
       return button;
     }) : [];
-    canvas.replaceChildren(layer, ...labels, ...model.nodes.map(renderNode), ...inserts);
+    const nodes = model.nodes.map(renderNode);
+    canvas.replaceChildren(layer, ...labels, ...jumpLabels, ...nodes, ...inserts);
     applyZoom();
   }
 

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { server as acme } from '../agents/acme-fraud-check/mcp.js';
+import { AgentError, createAgentRunner } from '../engine/agent.js';
 import { resumeRun, startRun } from '../engine/interpreter.js';
 import { createAssessor, estimateDamageByRules, RULE_TASKS } from '../engine/steps.js';
 import { createLlm } from '../lib/llm.js';
+import { createScriptedLlm } from '../scripts/scripted-llm.js';
 import { RULE_ASSESS_TASKS } from '../workflow/definition.js';
 
 const definition = JSON.parse(readFileSync(new URL('../workflows/claims-triage.json', import.meta.url), 'utf8'));
@@ -14,15 +17,22 @@ const POLICIES = {
   'P-10442': {
     found: true, status: 'active', deductible: 250, vehicle: '2019 Toyota RAV4',
   },
+  'P-66666': {
+    found: true, status: 'active', deductible: 1000, vehicle: '2021 Tesla Model 3',
+  },
 };
 
-function fakeDeps({
-  fraud = {
-    decision: 'low_risk', confidence: 0.91, summary: 'ok', nextAction: 'continue',
-  }, assess,
-} = {}) {
+/** MCP tools of the Acme Fraud Check mock, called in-process. */
+async function acmeTool(name, args) {
+  const reply = await acme.handleRpc({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+  });
+  return { isError: reply.result.isError, result: reply.result.structuredContent ?? reply.result.content[0].text, durationMs: 3 };
+}
+
+function fakeDeps({ llm = createScriptedLlm(), assess } = {}) {
   const calls = {
-    patches: [], notifications: [], records: [], links: [],
+    patches: [], notifications: [], records: [], links: [], tools: [],
   };
   return {
     calls,
@@ -32,14 +42,21 @@ function fakeDeps({
         calls.links.push(body);
         return { url: `${body.formUrl}?resume=tok`, expiresAt: 'later' };
       },
-      invokeAgent: async (agentId, request) => {
-        calls.agentRequest = request;
-        return fraud;
-      },
       connectionAction: async (id, action, payload) => {
         (action === 'create_record' ? calls.records : calls.notifications).push({ id, action, ...payload });
         return { ok: true, id: 'rec_1' };
       },
+      listTools: async (connection) => {
+        assert.equal(connection, 'acme-fraud-check');
+        return acme.tools;
+      },
+      callTool: async (connection, tool, args, { stepId } = {}) => {
+        calls.tools.push({
+          connection, tool, args, stepId,
+        });
+        return acmeTool(tool, args);
+      },
+      runAgent: createAgentRunner({ llm }),
       assess: assess || createAssessor({ llm: null }),
       lookup: async (table, key) => ({ output: POLICIES[key] || { found: false, status: 'not_found' }, source: { type: 'table', label: 'test table' } }),
     },
@@ -53,8 +70,10 @@ const event = (data, extra = {}) => ({
   },
 });
 
+const resumed = (data) => ({ type: 'com.adobe.forms.submission.resumed', data: { submissionId: 'sub_2', data } });
+
 const MAYA = {
-  fullName: 'Maya', email: 'maya@example.com', policyNumber: 'P-88231', incidentDate: '2026-12-05', description: 'The rear bumper is dented and the tail light is cracked', photos: [{ name: 'a.svg', url: 'https://gw.test/a' }],
+  fullName: 'Maya', email: 'maya@example.com', policyNumber: 'P-88231', incidentDate: new Date().toISOString().slice(0, 10), description: 'The rear bumper is dented and the tail light is cracked', photos: [{ name: 'a.svg', url: 'https://gw.test/a' }],
 };
 
 test('a large claim waits for a reviewer and finishes after the review', async () => {
@@ -66,22 +85,32 @@ test('a large claim waits for a reviewer and finishes after the review', async (
     definition, event: event(MAYA), run, deps,
   });
   assert.equal(run.status, 'waiting');
-  assert.equal(calls.agentRequest.submission.data.amount, 3400);
-  assert.deepEqual(calls.agentRequest.submission.attachments, [{ name: 'a.svg', url: 'https://gw.test/a' }]);
+  // the agent step called the Acme MCP tools it may use, with the estimate as the amount
+  assert.deepEqual(calls.tools.map((c) => [c.connection, c.tool, c.stepId]), [
+    ['acme-fraud-check', 'check_claim_fraud', 'acme_fraud_check'], ['acme-fraud-check', 'get_claim_history', 'acme_fraud_check'],
+  ]);
+  assert.equal(calls.tools[0].args.amount, 3400);
+  assert.equal(calls.tools[0].args.photoCount, 1);
+  const fraud = run.steps.find((s) => s.stepId === 'acme_fraud_check');
+  assert.deepEqual([fraud.status, fraud.output.decision, fraud.output.confidence, fraud.output.nextAction], ['ok', 'low_risk', 0.91, 'continue']);
+  assert.equal(fraud.source.label, 'AI: scripted-test-llm via scripted.test');
+  assert.deepEqual(fraud.toolCalls.map((c) => [c.tool, c.status, typeof c.durationMs]), [['check_claim_fraud', 'ok', 'number'], ['get_claim_history', 'ok', 'number']]);
+  assert.equal(fraud.llm.turns, 2);
+  assert.deepEqual(fraud.input.tools, [{ connection: 'acme-fraud-check', mode: 'selected', names: ['check_claim_fraud', 'get_claim_history'] }]);
   assert.deepEqual(calls.patches.map((p) => p.status), ['PROCESSING', 'IN_REVIEW']);
   assert.equal(calls.links[0].prefill.assessmentSource, 'Rule-based estimator (no AI)');
   assert.equal(calls.links[0].prefill.reviewReasons, 'estimate $3,400 is $2,000 or more');
+  assert.match(calls.links[0].prefill.fraudSummary, /^low_risk \(confidence 0.91\)/);
   assert.match(calls.notifications[0].text, /^\*Claim #1042 needs review\*: \$3,400, low risk/);
   assert.equal(run.steps.find((s) => s.stepId === 'damage').source.type, 'rules');
 
   const stored = JSON.parse(JSON.stringify(run));
   await resumeRun({
-    run: stored,
-    event: { type: 'com.adobe.forms.submission.resumed', data: { submissionId: 'sub_2', data: { decision: 'approve', approvedAmount: 3150 } } },
-    deps,
+    run: stored, event: resumed({ decision: 'approve', approvedAmount: 3150 }), deps, definition,
   });
   assert.equal(stored.status, 'succeeded');
   assert.deepEqual(calls.patches.slice(2).map((p) => [p.id, p.status]), [['sub_2', 'COMPLETED'], ['sub_1', 'COMPLETED']]);
+  assert.equal(calls.patches[3].publicMessage, "Approved: $3,150 repair estimate. We'll pay $2,650 after your $500 deductible.");
   // the trace says which way each branch went, and what each step got and produced
   const trace = (id) => stored.steps.filter((s) => s.stepId === id);
   const [route] = trace('route');
@@ -89,17 +118,15 @@ test('a large claim waits for a reviewer and finishes after the review', async (
   assert.deepEqual(route.input.checks.map((c) => [c.actual, c.ok]), [[3400, false], ['continue', true], ['active', true]]);
   assert.deepEqual(route.output, { result: false, reasons: ['estimate $3,400 is $2,000 or more'] });
   assert.equal(trace('damage')[0].output.estimate, 3400);
-  assert.equal(trace('acme_fraud_check')[0].input.submission.data.amount, 3400);
-  assert.deepEqual(trace('acme_fraud_check')[0].input.submission.attachments, ['a.svg']);
   const [sent, decided] = trace('review');
   assert.equal(sent.status, 'waiting');
   assert.equal(sent.output.link, 'http://localhost:3001/hackathon/demo/review.html?resume=••••', 'resume tokens stay out of the trace');
   assert.ok(!JSON.stringify(stored.steps).includes('resume=tok'));
   assert.deepEqual([decided.branch, decided.input.decision, typeof decided.waitedMs], ['on.approve', 'approve', 'number']);
   assert.ok(stored.steps.every((s) => s.status === 'waiting' || s.finishedAt));
-  assert.equal(calls.patches[3].publicMessage, "Approved: $3,150 repair estimate. We'll pay $2,650 after your $500 deductible.");
   // the Salesforce case after the review step runs as part of the continuation
   assert.equal(calls.records[0].fields.Outcome__c, 'approve');
+  assert.equal(calls.records[0].fields.Fraud_Risk__c, 'low_risk');
 });
 
 test('a small low-risk claim is approved without a review', async () => {
@@ -114,16 +141,93 @@ test('a small low-risk claim is approved without a review', async () => {
   assert.equal(calls.records[0].fields.Outcome__c, 'auto-approved');
 });
 
-test('a failing step fails the run', async () => {
+test('an agent step that says needs_human hands the run to the review, skipping the decision', async () => {
+  const { deps, calls } = fakeDeps();
+  const run = { id: 'run_4', number: 1044, steps: [] };
+  await startRun({
+    definition, event: event({ ...MAYA, policyNumber: 'P-66666', description: 'windshield chip' }), run, deps,
+  });
+  assert.equal(run.status, 'waiting');
+  const fraud = run.steps.find((s) => s.stepId === 'acme_fraud_check');
+  assert.equal(fraud.status, 'escalated');
+  assert.deepEqual([fraud.escalation.to, fraud.escalation.cause], ['review', 'needs_human']);
+  assert.ok(!run.steps.some((s) => s.stepId === 'route'), 'the auto-approve decision is skipped');
+  assert.match(calls.links[0].prefill.reviewReasons, /watchlist/);
+  assert.match(calls.notifications[0].text, /Why: Policy is on the special investigations watchlist/);
+  await resumeRun({
+    run, event: resumed({ decision: 'reject', adjusterNotes: 'Referred to investigations.' }), deps, definition,
+  });
+  assert.equal(run.status, 'succeeded');
+  assert.equal(calls.records[0].fields.Outcome__c, 'reject', 'the steps after the decision still run');
+});
+
+test('only the review an agent handed the run to gets its reason', async () => {
+  const twoReviews = {
+    schema: 'forms-workflow/v1',
+    name: 'Two reviews',
+    inputs: { policyNumber: { field: 'policyNumber' } },
+    steps: [
+      {
+        id: 'check', type: 'agent', name: 'Check', instructions: 'Check the claim.', input: { policyNumber: '{{ input.policyNumber }}' }, tools: [{ connection: 'acme-fraud-check', mode: 'selected', names: ['check_claim_fraud'] }],
+      },
+      ...['first', 'second'].map((id) => ({
+        id,
+        type: 'human_review',
+        name: id,
+        form: 'https://site.test/review',
+        prefill: { why: "{{ escalation.reason | default: 'routine' }}" },
+        notify: { connection: 'slack', to: 'x', text: 'Review' },
+        on: { approve: [] },
+      })),
+    ],
+  };
+  const { deps, calls } = fakeDeps();
+  const run = { id: 'run_8', number: 1, steps: [] };
+  await startRun({
+    definition: twoReviews, event: event({ policyNumber: 'P-66666' }), run, deps,
+  });
+  assert.match(calls.links[0].prefill.why, /watchlist/);
+  await resumeRun({
+    run, event: resumed({ decision: 'approve' }), deps, definition: twoReviews,
+  });
+  assert.equal(calls.links[1].prefill.why, 'routine');
+  assert.ok(!run.steps.find((x) => x.stepId === 'second' && x.status === 'waiting').input.escalation);
+});
+
+test('without an LLM, agent steps hand the run to a person and say why', async () => {
+  const { deps, calls } = fakeDeps({ llm: null });
+  const run = { id: 'run_5', number: 1045, steps: [] };
+  await startRun({
+    definition, event: event({ ...MAYA, policyNumber: 'P-10442', description: 'windshield chip' }), run, deps,
+  });
+  assert.equal(run.status, 'waiting', 'a small claim that would be auto-approved goes to a person');
+  const fraud = run.steps.find((s) => s.stepId === 'acme_fraud_check');
+  assert.deepEqual([fraud.status, fraud.error.reason, fraud.source.label], ['escalated', 'no LLM', 'No LLM configured']);
+  assert.equal(calls.tools.length, 0);
+  assert.equal(calls.links[0].prefill.reviewReasons, "Acme Fraud Check couldn't run: no LLM is configured");
+  assert.match(calls.links[0].prefill.fraudSummary, /^not checked \(confidence -\): Acme Fraud Check couldn't run/);
+});
+
+test('onError fail and continue', async () => {
+  const failing = structuredClone(definition);
+  failing.steps.find((s) => s.id === 'acme_fraud_check').onError = 'fail';
   const { deps } = fakeDeps();
-  deps.invokeAgent = async () => { throw new Error('agent down'); };
+  deps.runAgent = async () => { throw new AgentError('LLM request failed: HTTP 500', { reason: 'HTTP 500' }); };
   const run = { id: 'run_3', number: 1, steps: [] };
   await startRun({
-    definition, event: event(MAYA), run, deps,
+    definition: failing, event: event(MAYA), run, deps,
   });
   assert.equal(run.status, 'failed');
-  assert.equal(run.error, 'agent down');
-  assert.equal(run.steps.at(-1).status, 'failed');
+  assert.equal(run.error, "Acme Fraud Check couldn't run: HTTP 500: LLM request failed: HTTP 500");
+  assert.deepEqual([run.steps.at(-1).status, run.steps.at(-1).error.reason], ['failed', 'HTTP 500']);
+
+  failing.steps.find((s) => s.id === 'acme_fraud_check').onError = 'continue';
+  const next = { id: 'run_6', number: 2, steps: [] };
+  await startRun({
+    definition: failing, event: event({ ...MAYA, policyNumber: 'P-10442', description: 'windshield chip' }), run: next, deps,
+  });
+  assert.equal(next.steps.find((s) => s.stepId === 'acme_fraud_check').status, 'error');
+  assert.equal(next.steps.find((s) => s.stepId === 'route').branch, 'else', 'a check that didn\'t run doesn\'t count as low risk');
 });
 
 test('assess steps use the LLM when configured and say so', async () => {

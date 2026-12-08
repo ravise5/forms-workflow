@@ -29,8 +29,17 @@
  * Every prompt asks for JSON; the reply is read by extractJsonObject(), which skips reasoning
  * blocks, code fences and prose around the object.
  *
+ * Two calls:
+ *   completeJson({system, user})           one turn, returns the JSON object in the reply
+ *   chat({system, messages, tools})        one turn of a tool-using conversation (native tool
+ *                                          calling of each API), returns {text, toolCalls, stop}
+ * chat() takes messages in one format for every API:
+ *   {role: 'user', content: string | [{type: 'text', text} | {type: 'image_url', image_url: {url: 'data:…'}}]}
+ *   {role: 'assistant', text, toolCalls: [{id, name, arguments}]}
+ *   {role: 'tool', results: [{id, content: string, isError}], text?}   tool results (and an optional note)
+ *
  * Failures are LlmErrors with a short `reason` ("HTTP 400", "timeout", "invalid JSON", …) that
- * callers show when they fall back to rule-based logic.
+ * callers show in labels such as "LLM failed (HTTP 400)".
  */
 export const LLM_APIS = ['openai-chat', 'anthropic-messages', 'bedrock-converse'];
 
@@ -143,58 +152,166 @@ function readParts(user) {
   }).filter(Boolean);
 }
 
-// Per API: where to send the request, the body, and where the reply's text is.
+const parseArguments = (value) => {
+  if (value && typeof value === 'object') return value;
+  try {
+    const parsed = JSON.parse(value || '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+};
+
+// Per API: where to send the request, the body (from the common message format) and the reply.
 const APIS = {
   'openai-chat': {
     path: () => '/chat/completions',
     body: ({
-      model, system, user, temperature, jsonMode,
+      model, system, messages, tools, temperature, jsonMode,
     }) => ({
       model,
       ...(temperature !== undefined && { temperature }),
-      ...(jsonMode && { response_format: { type: 'json_object' } }),
-      messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+      ...(jsonMode && !tools?.length && { response_format: { type: 'json_object' } }),
+      messages: [{ role: 'system', content: system }, ...messages.flatMap((m) => {
+        if (m.role === 'assistant') {
+          return [{
+            role: 'assistant',
+            content: m.text || null,
+            ...(m.toolCalls?.length && {
+              tool_calls: m.toolCalls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: JSON.stringify(c.arguments) } })),
+            }),
+          }];
+        }
+        if (m.role === 'tool') {
+          return [
+            ...m.results.map((r) => ({ role: 'tool', tool_call_id: r.id, content: r.content })),
+            ...(m.text ? [{ role: 'user', content: m.text }] : []),
+          ];
+        }
+        return [{ role: 'user', content: m.content }];
+      })],
+      ...(tools?.length && {
+        tools: tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.inputSchema } })),
+      }),
     }),
-    text: (reply) => reply.choices?.[0]?.message?.content,
+    parse: (reply) => {
+      const choice = reply.choices?.[0] || {};
+      const { content } = choice.message || {};
+      return {
+        text: Array.isArray(content) ? content.map((c) => c.text || '').join('') : (content || ''),
+        toolCalls: (choice.message?.tool_calls || []).map((c) => ({
+          id: c.id, name: c.function?.name, arguments: parseArguments(c.function?.arguments),
+        })),
+        stop: choice.finish_reason,
+      };
+    },
   },
   'anthropic-messages': {
     path: () => '/messages',
     headers: (env) => ({ 'anthropic-version': env.LLM_ANTHROPIC_VERSION || '2023-06-01' }),
     body: ({
-      model, system, user, temperature, maxTokens,
+      model, system, messages, tools, temperature, maxTokens,
     }) => ({
       model,
       max_tokens: maxTokens,
       ...(temperature !== undefined && { temperature }),
       system,
-      messages: [{
-        role: 'user',
-        content: readParts(user).map((p) => (p.type === 'text'
-          ? { type: 'text', text: p.text }
-          : { type: 'image', source: { type: 'base64', media_type: p.mediaType, data: p.data } })),
-      }],
+      messages: messages.map((m) => {
+        if (m.role === 'assistant') {
+          return {
+            role: 'assistant',
+            content: [
+              ...(m.text ? [{ type: 'text', text: m.text }] : []),
+              ...(m.toolCalls || []).map((c) => ({
+                type: 'tool_use', id: c.id, name: c.name, input: c.arguments,
+              })),
+            ],
+          };
+        }
+        if (m.role === 'tool') {
+          return {
+            role: 'user',
+            content: [
+              ...m.results.map((r) => ({
+                type: 'tool_result', tool_use_id: r.id, content: r.content, ...(r.isError && { is_error: true }),
+              })),
+              ...(m.text ? [{ type: 'text', text: m.text }] : []),
+            ],
+          };
+        }
+        return {
+          role: 'user',
+          content: readParts(m.content).map((p) => (p.type === 'text'
+            ? { type: 'text', text: p.text }
+            : { type: 'image', source: { type: 'base64', media_type: p.mediaType, data: p.data } })),
+        };
+      }),
+      ...(tools?.length && { tools: tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) }),
     }),
-    text: (reply) => (Array.isArray(reply.content) ? reply.content : [])
-      .filter((block) => block.type === 'text').map((block) => block.text).join(''),
+    parse: (reply) => {
+      const blocks = Array.isArray(reply.content) ? reply.content : [];
+      return {
+        text: blocks.filter((b) => b.type === 'text').map((b) => b.text).join(''),
+        toolCalls: blocks.filter((b) => b.type === 'tool_use').map((b) => ({ id: b.id, name: b.name, arguments: parseArguments(b.input) })),
+        stop: reply.stop_reason,
+      };
+    },
   },
   'bedrock-converse': {
     path: (model) => `/model/${encodeURIComponent(model)}/converse`,
     body: ({
-      system, user, temperature, maxTokens,
+      system, messages, tools, temperature, maxTokens,
     }) => ({
       system: [{ text: system }],
-      messages: [{
-        role: 'user',
-        content: readParts(user).map((p) => (p.type === 'text'
-          ? { text: p.text }
-          : { image: { format: IMAGE_FORMATS[p.mediaType], source: { bytes: p.data } } })),
-      }],
+      messages: messages.map((m) => {
+        if (m.role === 'assistant') {
+          return {
+            role: 'assistant',
+            content: [
+              ...(m.text ? [{ text: m.text }] : []),
+              ...(m.toolCalls || []).map((c) => ({ toolUse: { toolUseId: c.id, name: c.name, input: c.arguments } })),
+            ],
+          };
+        }
+        if (m.role === 'tool') {
+          return {
+            role: 'user',
+            content: [
+              ...m.results.map((r) => ({
+                toolResult: { toolUseId: r.id, content: [{ text: r.content }], ...(r.isError && { status: 'error' }) },
+              })),
+              ...(m.text ? [{ text: m.text }] : []),
+            ],
+          };
+        }
+        return {
+          role: 'user',
+          content: readParts(m.content).map((p) => (p.type === 'text'
+            ? { text: p.text }
+            : { image: { format: IMAGE_FORMATS[p.mediaType], source: { bytes: p.data } } })),
+        };
+      }),
       inferenceConfig: { maxTokens, ...(temperature !== undefined && { temperature }) },
+      ...(tools?.length && {
+        toolConfig: {
+          tools: tools.map((t) => ({ toolSpec: { name: t.name, description: t.description, inputSchema: { json: t.inputSchema } } })),
+        },
+      }),
     }),
-    text: (reply) => (reply.output?.message?.content || [])
-      .filter((block) => typeof block.text === 'string').map((block) => block.text).join(''),
+    parse: (reply) => {
+      const blocks = reply.output?.message?.content || [];
+      return {
+        text: blocks.filter((b) => typeof b.text === 'string').map((b) => b.text).join(''),
+        toolCalls: blocks.filter((b) => b.toolUse).map((b) => ({
+          id: b.toolUse.toolUseId, name: b.toolUse.name, arguments: parseArguments(b.toolUse.input),
+        })),
+        stop: reply.stopReason,
+      };
+    },
   },
 };
+
+const TRUNCATED = ['max_tokens', 'length'];
 
 /**
  * @returns {Object|null} Provider, or null when not configured
@@ -214,12 +331,12 @@ export function createLlm(env, { fetchImpl = (...args) => fetch(...args) } = {})
   const authHeaders = keyHeader === 'authorization'
     ? { authorization: `Bearer ${env.LLM_API_KEY}` }
     : { [keyHeader]: env.LLM_API_KEY };
-  const timeoutMs = Number(env.LLM_TIMEOUT_MS || 120000);
+  const defaultTimeoutMs = Number(env.LLM_TIMEOUT_MS || 120000);
   const maxTokens = Number(env.LLM_MAX_TOKENS || 8192);
   // optional parameters still sent; dropped for good once the provider rejected them
   const optional = new Set(status.api === 'openai-chat' ? ['temperature', 'response_format'] : ['temperature']);
 
-  async function send(body) {
+  async function send(body, timeoutMs) {
     let response;
     try {
       response = await fetchImpl(url, {
@@ -236,6 +353,54 @@ export function createLlm(env, { fetchImpl = (...args) => fetch(...args) } = {})
       }
       throw new LlmError(`LLM request failed: ${e.message}`, { reason: 'network error' });
     }
+  }
+
+  /** Sends a request and returns the parsed turn: {text, toolCalls, stop}. */
+  async function turn({
+    system, messages, tools, temperature = 0, timeoutMs = defaultTimeoutMs,
+  }) {
+    const request = (params) => send(api.body({
+      model: env.LLM_MODEL,
+      system,
+      messages,
+      tools,
+      maxTokens,
+      temperature: params.has('temperature') ? temperature : undefined,
+      jsonMode: params.has('response_format'),
+    }), timeoutMs);
+    // a 400 may be an unsupported optional parameter: retry without the ones the error names
+    // (all if it names none), at most once per parameter, and remember what worked
+    const params = new Set(optional);
+    const dropped = [];
+    let { response, text } = await request(params);
+    while (response.status === 400 && params.size) {
+      const body = text;
+      const named = [...params].filter((name) => body.includes(name));
+      (named.length ? named : [...params]).forEach((name) => {
+        params.delete(name);
+        dropped.push(name);
+      });
+      // eslint-disable-next-line no-await-in-loop
+      ({ response, text } = await request(params));
+    }
+    if (response.ok) dropped.forEach((name) => optional.delete(name));
+    if (!response.ok) {
+      const detail = snippet(text);
+      throw new LlmError(`LLM request failed: HTTP ${response.status}${detail ? `: ${detail}` : ''}`, {
+        reason: `HTTP ${response.status}`, status: response.status,
+      });
+    }
+    let reply;
+    try {
+      reply = JSON.parse(text);
+    } catch (e) {
+      throw new LlmError('LLM response was not JSON', { reason: 'invalid JSON' });
+    }
+    const parsed = api.parse(reply);
+    if (TRUNCATED.includes(parsed.stop) && !parsed.toolCalls.length) {
+      throw new LlmError('LLM reply was cut off at the output limit; raise LLM_MAX_TOKENS', { reason: 'output too long' });
+    }
+    return parsed;
   }
 
   return {
@@ -255,49 +420,31 @@ export function createLlm(env, { fetchImpl = (...args) => fetch(...args) } = {})
      * @param {Array|string} options.user - User content (string or OpenAI-style content parts)
      * @returns {Promise<Object>} Parsed JSON object
      */
-    async completeJson({ system, user, temperature = 0 }) {
-      const request = (params) => send(api.body({
-        model: env.LLM_MODEL,
-        system,
-        user,
-        maxTokens,
-        temperature: params.has('temperature') ? temperature : undefined,
-        jsonMode: params.has('response_format'),
-      }));
-      // a 400 may be an unsupported optional parameter: retry without the ones the error names
-      // (all if it names none), at most once per parameter, and remember what worked
-      const params = new Set(optional);
-      const dropped = [];
-      let { response, text } = await request(params);
-      while (response.status === 400 && params.size) {
-        const named = [...params].filter((name) => text.includes(name));
-        (named.length ? named : [...params]).forEach((name) => {
-          params.delete(name);
-          dropped.push(name);
-        });
-        // eslint-disable-next-line no-await-in-loop
-        ({ response, text } = await request(params));
-      }
-      if (response.ok) dropped.forEach((name) => optional.delete(name));
-      if (!response.ok) {
-        const detail = snippet(text);
-        throw new LlmError(`LLM request failed: HTTP ${response.status}${detail ? `: ${detail}` : ''}`, {
-          reason: `HTTP ${response.status}`, status: response.status,
-        });
-      }
-      let reply;
-      try {
-        reply = JSON.parse(text);
-      } catch (e) {
-        throw new LlmError('LLM response was not JSON', { reason: 'invalid JSON' });
-      }
-      const stop = reply.stop_reason || reply.stopReason || reply.choices?.[0]?.finish_reason;
-      if (['max_tokens', 'length'].includes(stop)) {
-        throw new LlmError('LLM reply was cut off at the output limit; raise LLM_MAX_TOKENS', { reason: 'output too long' });
-      }
-      const parsed = extractJsonObject(api.text(reply));
+    async completeJson({
+      system, user, temperature = 0, timeoutMs,
+    }) {
+      const { text } = await turn({
+        system, messages: [{ role: 'user', content: user }], temperature, timeoutMs,
+      });
+      const parsed = extractJsonObject(text);
       if (!parsed) throw new LlmError('LLM reply had no JSON object', { reason: 'invalid JSON' });
       return parsed;
+    },
+    /**
+     * One turn of a tool-using conversation, with the API's native tool calling.
+     * @param {Object} options
+     * @param {string} options.system
+     * @param {Array} options.messages - See the message format at the top of this file
+     * @param {Array} options.tools - [{name, description, inputSchema}]; names: [a-zA-Z0-9_-]{1,64}
+     * @param {number} [options.timeoutMs]
+     * @returns {Promise<{text: string, toolCalls: Array<{id, name, arguments}>, stop: string}>}
+     */
+    chat({
+      system, messages, tools = [], temperature = 0, timeoutMs,
+    }) {
+      return turn({
+        system, messages, tools, temperature, timeoutMs,
+      });
     },
   };
 }

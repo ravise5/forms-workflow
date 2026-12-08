@@ -1,10 +1,12 @@
 /* eslint-env mocha */
 import assert from 'assert';
 import { readFileSync } from 'fs';
-import { assessLabel, layout, runOverlay } from '../../tools/form-automations/views/diagram.js';
 import {
-  allSteps, canMove, countSteps, createStep, insertStep, locate, moveStep, parseValue, removeStep,
-  setPath, updateStep,
+  assessLabel, layout, runOverlay, toolSummary,
+} from '../../tools/form-automations/views/diagram.js';
+import {
+  allSteps, availablePaths, canMove, countSteps, createStep, escalationTarget, insertStep, locate,
+  moveStep, parseValue, removeStep, setPath, updateStep,
 } from '../../tools/form-automations/views/workflow-edit.js';
 
 const claims = () => JSON.parse(readFileSync(new URL('../../hackathon/workflows/claims-triage.json', import.meta.url), 'utf8'));
@@ -51,8 +53,35 @@ describe('Form Automations workflow editing', () => {
       assert.deepEqual(decision.when.all[0], { path: 'steps.damage.output.estimate', op: 'lt', value: 1000 });
       const status = createStep('update_status', insertStep(definition, { owner: null, key: 'steps' }, 0, createStep('update_status', definition)));
       assert.equal(status.id, 'update_status_2');
-      const agent = createStep('agent', definition, { agents: [{ id: 'agt_1', name: 'Acme Fraud Check', tool: 'check_claim_fraud' }] });
-      assert.deepEqual([agent.id, agent.agent, agent.task], ['acme_fraud_check_2', 'agt_1', 'check_claim_fraud']);
+    });
+
+    it('should create agent steps that use an MCP connection and hand failures to a person', () => {
+      const definition = claims();
+      const agent = createStep('agent', definition, {
+        connections: [{ id: 'slack', type: 'slack', name: 'Slack' }, { id: 'hubspot', type: 'mcp', name: 'HubSpot' }],
+      });
+      assert.equal(agent.id, 'hubspot');
+      assert.deepEqual(agent.tools, [{ connection: 'hubspot', mode: 'all' }]);
+      assert.equal(agent.onError, 'human_review');
+      assert.ok(agent.instructions.includes('HubSpot'));
+      assert.equal(agent.input.policyNumber, '{{ input.policyNumber }}');
+      assert.ok(!('agent' in agent) && !('agentName' in agent), 'no registry fields');
+      const bare = createStep('agent', definition, { connections: [] });
+      assert.deepEqual([bare.id, bare.tools], ['agent', []]);
+    });
+
+    it('should find the review an agent step hands the run to', () => {
+      const definition = claims();
+      const fraud = locate(definition, 'acme_fraud_check').step;
+      assert.equal(escalationTarget(definition, fraud).id, 'review');
+      assert.equal(escalationTarget(definition, locate(definition, 'case').step), null, 'only reviews after the step');
+      assert.equal(escalationTarget(definition, { ...fraud, escalateTo: 'nope' }), null);
+    });
+
+    it('should offer agent outputs, including declared fields, to later conditions', () => {
+      const paths = availablePaths(claims(), 'route').map((p) => p.path);
+      assert.ok(paths.includes('steps.acme_fraud_check.output.nextAction'));
+      assert.ok(paths.includes('steps.acme_fraud_check.output.fields.riskScore'));
     });
 
     it('should remove a step with everything inside it', () => {
@@ -89,6 +118,20 @@ describe('Form Automations workflow editing', () => {
       const review = model.nodes.find((n) => n.key === 'review');
       assert.ok(review.y > route.y && review.x > route.x, 'the review hangs off the decision');
       assert.ok(model.edges.every((e) => e.d.startsWith('M')));
+    });
+
+    it('should make agent nodes taller for their tools', () => {
+      const model = layout(claims());
+      const agent = model.nodes.find((n) => n.key === 'acme_fraud_check');
+      const policy = model.nodes.find((n) => n.key === 'policy');
+      assert.ok(agent.h > policy.h);
+      assert.ok(model.nodes.find((n) => n.key === 'route').y >= agent.y + agent.h);
+      assert.deepEqual(
+        toolSummary(agent.step, [{ id: 'acme-fraud-check', name: 'Acme Fraud Check' }]),
+        [{
+          id: 'acme-fraud-check', name: 'Acme Fraud Check', tools: 'check_claim_fraud, get_claim_history', short: '2 tools',
+        }],
+      );
     });
 
     it('should offer an insertion point in empty branches', () => {
@@ -153,6 +196,59 @@ describe('Form Automations workflow editing', () => {
       assert.equal(states.review.state, 'done');
       assert.equal(states.reject_review.state, 'skipped');
       assert.equal(states.approve_auto.state, 'skipped');
+    });
+
+    it('should show an agent that handed the run to a person, and skip what it jumped over', () => {
+      const escalation = {
+        from: 'acme_fraud_check', fromName: 'Acme Fraud Check', to: 'review', cause: 'needs_human', reason: 'High risk',
+      };
+      const overlay = runOverlay(claims(), {
+        status: 'waiting',
+        steps: [
+          entry('start', 'ok'), entry('damage', 'ok'), entry('policy', 'ok'),
+          entry('acme_fraud_check', 'escalated', { escalation }), entry('review', 'waiting'),
+        ],
+      });
+      const { states } = overlay;
+      assert.equal(states.acme_fraud_check.state, 'escalated');
+      assert.deepEqual([states.route.state, states.route.jumped], ['skipped', true]);
+      assert.equal(states.approve_auto.state, 'skipped');
+      assert.equal(states.review.state, 'waiting');
+      assert.equal(states.case.state, 'pending');
+      assert.deepEqual(overlay.escalations.map((e) => [e.from, e.to]), [['acme_fraud_check', 'review']]);
+    });
+
+    it('should skip the other branches around a review the agent jumped into', () => {
+      const definition = {
+        steps: [
+          { id: 'a', type: 'agent' },
+          {
+            id: 'd', type: 'decision', then: [{ id: 'r', type: 'human_review', on: { approve: [{ id: 'ok', type: 'update_status' }] } }, { id: 'after_r', type: 'update_status' }], else: [{ id: 'e1', type: 'update_status' }],
+          },
+          { id: 'f', type: 'update_status' },
+        ],
+      };
+      const { states } = runOverlay(definition, {
+        status: 'succeeded',
+        steps: [
+          entry('a', 'escalated', { escalation: { from: 'a', to: 'r', cause: 'needs_human' } }),
+          entry('r', 'waiting'), entry('r', 'ok', { branch: 'on.approve' }),
+          entry('ok', 'ok'), entry('after_r', 'ok'), entry('f', 'ok'),
+        ],
+      });
+      assert.deepEqual(
+        ['a', 'd', 'r', 'ok', 'after_r', 'e1', 'f'].map((id) => states[id].state),
+        ['escalated', 'skipped', 'done', 'done', 'done', 'skipped', 'done'],
+      );
+      assert.equal(states.e1.jumped, true);
+    });
+
+    it('should show an agent that failed but let the run continue', () => {
+      const { states } = runOverlay(claims(), {
+        status: 'succeeded',
+        steps: [entry('start', 'ok'), entry('acme_fraud_check', 'error')],
+      });
+      assert.equal(states.acme_fraud_check.state, 'warning');
     });
 
     it('should show a failed step', () => {

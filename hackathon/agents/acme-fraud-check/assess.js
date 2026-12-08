@@ -1,13 +1,33 @@
 /*
- * Acme Fraud Check: a deterministic stand-in for a customer-owned fraud agent.
- * Input and output follow the agent task contract:
- *   request  {task, instructions, submission: {id, form, data, attachments[]}, context}
- *   response {decision, confidence, summary, fields, nextAction, audit}
+ * Acme Fraud Check: deterministic stand-in for the insurer's own claims systems, exposed as MCP
+ * tools (see mcp.js). No AI.
+ *   check_claim_fraud  fraud risk for a claim
+ *   get_claim_history  earlier claims on a policy
+ *   get_policy         policy status, deductible and vehicle (mock policy table)
  */
-export const AGENT = { name: 'acme-fraud-check', version: '1.3.0' };
+import { readFileSync } from 'node:fs';
 
+export const SERVER = { name: 'acme-fraud-check', title: 'Acme Fraud Check', version: '2.0.0' };
+
+const POLICIES = JSON.parse(readFileSync(new URL('../../demo/data/policies.json', import.meta.url), 'utf8'));
 const WATCHLIST = new Set(['P-66666']);
 const DAY_MS = 24 * 3600 * 1000;
+
+const HISTORY = {
+  'P-88231': [],
+  'P-10442': [{
+    date: '2025-03-14', type: 'glass', amount: 380, status: 'paid',
+  }],
+  'P-66666': [
+    {
+      date: '2026-02-02', type: 'collision', amount: 7400, status: 'paid',
+    },
+    {
+      date: '2026-08-19', type: 'theft', amount: 12800, status: 'under investigation',
+    },
+  ],
+  'P-30017': [],
+};
 
 const OUTCOMES = [
   {
@@ -21,73 +41,33 @@ const OUTCOMES = [
   },
 ];
 
-export const REQUEST_SCHEMA = {
-  type: 'object',
-  properties: {
-    task: { type: 'string' },
-    instructions: { type: 'string' },
-    submission: {
-      type: 'object',
-      properties: {
-        id: { type: 'string' },
-        form: { type: 'string' },
-        data: {
-          type: 'object',
-          properties: {
-            policyNumber: { type: 'string' },
-            incidentDate: { type: 'string', description: 'YYYY-MM-DD' },
-            amount: { type: 'number' },
-            description: { type: 'string' },
-          },
-        },
-        attachments: {
-          type: 'array',
-          items: { type: 'object', properties: { name: { type: 'string' }, url: { type: 'string' } } },
-        },
-      },
-      required: ['data'],
-    },
-    context: {
-      type: 'object',
-      description: 'Results of previous steps, e.g. {"previousSteps": {"damageAssessor": {"estimate": 3400}}}',
-    },
-  },
-  required: ['submission'],
-};
+const normalize = (policyNumber) => String(policyNumber ?? '').trim().toUpperCase();
 
-export const RESPONSE_SCHEMA = {
-  type: 'object',
-  properties: {
-    decision: { type: 'string', enum: OUTCOMES.map((o) => o.decision) },
-    confidence: { type: 'number' },
-    summary: { type: 'string' },
-    fields: { type: 'object' },
-    nextAction: { type: 'string', enum: ['continue', 'needs_human', 'request_more_info', 'reject'] },
-    audit: { type: 'object' },
-  },
-  required: ['decision', 'confidence', 'summary', 'nextAction'],
-};
+export function getPolicy({ policyNumber }) {
+  const row = POLICIES.rows.find((r) => r.policyNumber === normalize(policyNumber));
+  return row ? { found: true, ...row } : { found: false, policyNumber: normalize(policyNumber), status: 'not_found' };
+}
+
+export function getClaimHistory({ policyNumber }, { now = Date.now() } = {}) {
+  const claims = HISTORY[normalize(policyNumber)] || [];
+  const recent = claims.filter((c) => now - Date.parse(c.date) < 365 * DAY_MS);
+  return { policyNumber: normalize(policyNumber), claims, claimsLast12Months: recent.length };
+}
 
 /**
- * @param {Object} request - Agent task request
- * @returns {Object} Agent task response
+ * @param {Object} claim - {policyNumber, incidentDate (YYYY-MM-DD), amount, photoCount, description}
+ * @returns {{decision, confidence, riskScore, findings, nextAction, summary}}
  */
-export function checkClaimFraud(request, { now = Date.now() } = {}) {
-  const started = Date.now();
-  const data = request?.submission?.data;
-  if (!data || typeof data !== 'object') {
-    throw new Error('submission.data is required');
-  }
-  const attachments = request.submission.attachments || [];
-  const estimate = request.context?.previousSteps?.damageAssessor?.estimate;
-  const amount = Number(estimate ?? data.amount ?? 0);
+export function checkClaimFraud(claim, { now = Date.now() } = {}) {
+  if (!claim?.policyNumber) throw new Error('policyNumber is required');
+  const amount = Number(claim.amount ?? 0);
   const findings = [];
   let riskScore = 12;
-  if (WATCHLIST.has(data.policyNumber)) {
+  if (WATCHLIST.has(normalize(claim.policyNumber))) {
     riskScore += 60;
     findings.push('Policy is on the special investigations watchlist.');
   }
-  if (!attachments.length) {
+  if (claim.photoCount !== undefined && Number(claim.photoCount) === 0) {
     riskScore += 25;
     findings.push('No photos of the damage were provided.');
   }
@@ -95,7 +75,7 @@ export function checkClaimFraud(request, { now = Date.now() } = {}) {
     riskScore += 20;
     findings.push(`Claimed amount ($${amount}) is unusually high.`);
   }
-  const incident = Date.parse(data.incidentDate);
+  const incident = Date.parse(claim.incidentDate);
   if (Number.isNaN(incident) || incident > now + DAY_MS) {
     riskScore += 30;
     findings.push('Incident date is missing or in the future.');
@@ -103,17 +83,20 @@ export function checkClaimFraud(request, { now = Date.now() } = {}) {
     riskScore += 15;
     findings.push('Claim was reported more than 90 days after the incident.');
   }
+  const recent = getClaimHistory(claim, { now }).claimsLast12Months;
+  if (recent >= 2) {
+    riskScore += 20;
+    findings.push(`${recent} claims in the last 12 months.`);
+  }
   const outcome = OUTCOMES.find((o) => riskScore < o.below);
   return {
     decision: outcome.decision,
     confidence: outcome.confidence,
+    riskScore,
+    findings,
+    nextAction: outcome.nextAction,
     summary: findings.length
       ? findings.join(' ')
-      : 'No prior claims in 12 months; incident details consistent with photos.',
-    fields: { riskScore, findings },
-    nextAction: outcome.nextAction,
-    audit: {
-      agent: AGENT.name, version: AGENT.version, task: request.task || 'check_claim_fraud', durationMs: Date.now() - started,
-    },
+      : 'No prior claims in 12 months; incident details consistent with the report.',
   };
 }

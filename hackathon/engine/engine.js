@@ -14,7 +14,7 @@
 import { createCryptoBox } from '../lib/crypto-box.js';
 import { isSafeKey, own } from '../lib/own.js';
 import { verify } from '../lib/webhooks.js';
-import { validateDefinition, walkSteps } from '../workflow/definition.js';
+import { validateDefinition } from '../workflow/definition.js';
 import { resumeRun, startRun } from './interpreter.js';
 
 const MAX_RUNS = 300;
@@ -118,7 +118,7 @@ export async function createEngine({
       const response = await fetchImpl(`${base}${path}`, {
         method,
         headers: { 'content-type': 'application/json', authorization: `Bearer ${engineKey}` },
-        body: JSON.stringify(body),
+        ...(body !== undefined && { body: JSON.stringify(body) }),
         signal: AbortSignal.timeout(60000),
       });
       const result = await response.json().catch(() => ({}));
@@ -128,24 +128,37 @@ export async function createEngine({
       return result;
     };
     return {
+      call,
       updateSubmission: (id, patch) => call('PATCH', `/submissions/${encodeURIComponent(id)}`, patch),
       createResumeLink: (body) => call('POST', '/resume-links', body),
-      invokeAgent: (agentId, request) => call('POST', `/agents/${encodeURIComponent(agentId)}/invoke`, request),
       connectionAction: (id, action, payload) => call('POST', `/connections/${encodeURIComponent(id)}/actions/${encodeURIComponent(action)}`, payload),
       assess: steps.assess,
       lookup: steps.lookup,
+      runAgent: steps.runAgent,
+    };
+  }
+
+  /** Gateway calls scoped to one submission (MCP tools are checked against its automation). */
+  function withSubmission(deps, submissionId) {
+    return {
+      ...deps,
+      listTools: async (connection) => (await deps.call('GET', `/connections/${encodeURIComponent(connection)}/tools?submissionId=${encodeURIComponent(submissionId)}`)).tools,
+      callTool: (connection, tool, args, { stepId } = {}) => deps.call('POST', `/connections/${encodeURIComponent(connection)}/tools/${encodeURIComponent(tool)}`, {
+        submissionId, stepId, arguments: args,
+      }),
     };
   }
 
   async function execute(workflow, run, event, resume) {
-    const deps = await gatewayDeps(workflow);
+    // MCP tool calls are made for the run's (original) submission, also after a review
+    const deps = withSubmission(await gatewayDeps(workflow), resume ? run.submissionId : event.data.submissionId);
     const onTrace = (entry) => {
       if (entry.status !== 'running') log(`${run.id} #${run.number} ${entry.name}: ${entry.status}`, entry.detail ? { detail: entry.detail } : undefined);
       persist();
     };
     if (resume) {
       await resumeRun({
-        run, event, deps, onTrace,
+        run, event, deps, onTrace, definition: definitionOf(workflow, run),
       });
     } else {
       await startRun({
@@ -235,9 +248,6 @@ export async function createEngine({
     if (!/^[\w-]{1,80}$/.test(id) || !isSafeKey(id)) throw new EngineError(400, 'invalid_id', 'Invalid workflow id');
     const body = await readJson(request);
     const errors = validateDefinition(body.definition);
-    walkSteps(body.definition?.steps, (step) => {
-      if (step?.type === 'agent' && !step.agent) errors.push(`step ${step.id}: agent "${step.agentName}" isn't registered`);
-    });
     if (errors.length) throw new EngineError(400, 'invalid_definition', errors.join('; '));
     const existing = own(state.workflows, id);
     if (!existing && (!body.webhookSecret || !body.engineKey)) {

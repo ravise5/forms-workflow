@@ -2,9 +2,12 @@
  * Rule-based (no AI) generator for the "Claim triage" template.
  * Extracts slots from a plain-language description with keyword rules, reports which sentences
  * it understood, and builds a forms-workflow/v1 definition. It never invents steps it can't run:
- * anything it doesn't understand is reported back as "not handled".
+ * anything it doesn't understand is reported back as "not handled", and services without a
+ * connection are reported as not connected (no step is added for them).
+ * Third parties reached through MCP connections get agent steps (an LLM with those tools).
  */
 import { SCHEMA } from '../../workflow/definition.js';
+import { detectServices } from './services.js';
 
 export const TEMPLATE = {
   id: 'claim-triage',
@@ -23,8 +26,24 @@ export const INPUTS = {
 };
 
 const NOT_AGENTS = new Set(['ai', 'llm', 'gpt', 'slack', 'salesforce', 'teams', 'email', 'otherwise']);
+// services the template's own steps handle (review requests, emails, the case)
+const BUILT_IN = new Set(['slack', 'salesforce']);
 
 const slug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40) || 'agent';
+const squash = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/** A connected MCP connection named like `name`. */
+function mcpNamed(name, connections) {
+  const key = squash(name);
+  return connections.find((c) => c.type === 'mcp' && c.connected
+    && [squash(c.name), squash(c.id)].some((n) => n && (n.includes(key) || key.includes(n))));
+}
+
+/** Tool names of a connection matching a pattern; all of them (null) when none match. */
+function toolsMatching(connection, pattern) {
+  const names = (connection.tools || []).map((t) => t.name).filter((n) => pattern.test(n));
+  return names.length ? names : null;
+}
 
 /**
  * Maps template inputs to form fields by name, label and field type.
@@ -69,6 +88,8 @@ const RULES = [
   { slot: 'slack', label: 'Review requests in Slack', test: /\bslack\b/ },
   { slot: 'salesforce', label: 'Salesforce case', test: /\bsalesforce\b.*\b(case|record|ticket)\b|\b(case|record)\b.*\bsalesforce\b/ },
   { slot: 'emailCustomer', label: 'Email the customer', test: /\b(e-?mail|notify|tell|inform)\b.*\b(customer|claimant|applicant|policyholder|user)\b/ },
+  { slot: 'fraud', test: /\bfraud\b/ },
+  { slot: 'hubspot', test: /\bhub ?spot\b/ },
 ];
 
 const UNSUPPORTED = [
@@ -85,8 +106,13 @@ export function splitSentences(prompt) {
  * Reads slots from the description.
  * @returns {{slots: Object, sentences: Array, notes: string[]}}
  */
-export function extractSlots(prompt, { agents = [] } = {}) {
-  const slots = { agents: [], missingAgents: [] };
+export function extractSlots(prompt, { connections = [] } = {}) {
+  const slots = { agents: [], missing: [], extra: [] };
+  const addAgent = (agent) => {
+    if (slots.agents.some((a) => a.connection === agent.connection)) return false;
+    slots.agents.push(agent);
+    return true;
+  };
   const notes = [];
   const sentences = splitSentences(prompt).map((text) => {
     const lower = text.toLowerCase();
@@ -103,22 +129,56 @@ export function extractSlots(prompt, { agents = [] } = {}) {
         if (label) matched.push(label);
       }
     });
-    agents.forEach((agent) => {
-      if (lower.includes(agent.name.toLowerCase()) && !slots.agents.some((a) => a.id === agent.id)) {
-        slots.agents.push(agent);
-        matched.push(`Agent: ${agent.name}`);
-      }
-    });
+    const notConnected = (name) => {
+      if (!slots.missing.includes(name)) slots.missing.push(name);
+      unsupported.push(`${name} isn't connected: add it as an MCP connection, then generate again.`);
+    };
+    // "Run Acme Fraud Check": an agent step with that MCP connection's tools
     const named = /\b(?:[Rr]un|[Cc]all|[Uu]se|[Aa]sk|[Cc]heck with)\s+(?:the\s+|our\s+)?((?:[A-Z][\w-]*\s?){1,4})/g;
     [...text.matchAll(named)].forEach(([, raw]) => {
       const name = raw.trim();
-      if (NOT_AGENTS.has(name.toLowerCase())) return;
-      const known = agents.some((a) => a.name.toLowerCase() === name.toLowerCase());
-      if (!known && !slots.missingAgents.includes(name)) {
-        slots.missingAgents.push(name);
-        matched.push(`Agent: ${name} (not registered yet)`);
+      if (NOT_AGENTS.has(name.toLowerCase()) || BUILT_IN.has(name.toLowerCase())) return;
+      const connection = mcpNamed(name, connections);
+      if (!connection) {
+        notConnected(name);
+        return;
       }
+      const tools = toolsMatching(connection, /fraud|history|risk|check/i);
+      if (addAgent({
+        kind: 'check', stepId: slug(name), name, connection: connection.id, names: tools,
+      })) matched.push(`Agent: ${name} (MCP, ${tools ? tools.join(', ') : 'all tools'})`);
     });
+    // "check for fraud": an MCP connection with a fraud tool
+    if (/\bfraud\b/.test(lower) && !slots.agents.some((a) => a.kind === 'check')) {
+      const connection = connections.find((c) => c.type === 'mcp' && c.connected && (c.tools || []).some((t) => /fraud/i.test(t.name)));
+      if (connection) {
+        const tools = toolsMatching(connection, /fraud|history/i);
+        if (addAgent({
+          kind: 'check', stepId: slug(connection.name), name: connection.name, connection: connection.id, names: tools,
+        })) matched.push(`Agent: ${connection.name} (MCP, ${tools ? tools.join(', ') : 'all tools'})`);
+      }
+    }
+    // "add the customer to HubSpot"
+    if (/\bhub ?spot\b/.test(lower)) {
+      const connection = mcpNamed('HubSpot', connections);
+      if (!connection) notConnected('HubSpot');
+      else if (addAgent({
+        kind: 'crm', stepId: 'hubspot', name: 'Add the customer to HubSpot', connection: connection.id, names: toolsMatching(connection, /contact/i),
+      })) matched.push(`Agent: HubSpot (MCP, ${toolsMatching(connection, /contact/i)?.join(', ') || 'all tools'})`);
+    }
+    // any other named service: an agent step with its MCP tools and this sentence as instructions
+    detectServices(text, connections).filter((svc) => !BUILT_IN.has(svc.name.toLowerCase()) && !/hub ?spot/i.test(svc.name)
+      && !slots.agents.some((a) => squash(a.name) === squash(svc.name)) && !slots.missing.includes(svc.name))
+      .forEach((svc) => {
+        const connection = mcpNamed(svc.name, connections);
+        if (!connection) {
+          notConnected(svc.name);
+          return;
+        }
+        if (addAgent({
+          kind: 'task', stepId: slug(svc.name), name: svc.name, connection: connection.id, names: null, sentence: text,
+        })) matched.push(`Agent: ${svc.name} (MCP, all tools)`);
+      });
     UNSUPPORTED.forEach(({ test, message }) => {
       if (test.test(lower)) unsupported.push(message);
     });
@@ -159,6 +219,34 @@ export function caseStep({ connection, assess, firstAgent }) {
   };
 }
 
+/** Agent step that keeps the customer in a CRM (HubSpot) up to date. */
+export function crmStep(agent, tools) {
+  return {
+    id: agent.stepId,
+    type: 'agent',
+    name: agent.name,
+    instructions: 'Make sure the customer is a contact in the CRM: search for their email first. If there is no contact, '
+      + 'create one with their name and email (lifecycle stage "customer") and a note with the claim number and outcome. '
+      + "Don't create duplicates.",
+    input: {
+      fullName: '{{ input.fullName }}',
+      email: '{{ input.email }}',
+      claim: '#{{ run.number }}',
+      outcome: "{{ review.data.decision | default: 'auto-approved' }}",
+    },
+    tools,
+    output: {
+      fields: {
+        contactId: { type: 'string', description: 'The contact\'s id' },
+        created: { type: 'boolean', description: 'Whether a new contact was created' },
+      },
+    },
+    maxToolCalls: 4,
+    timeoutSeconds: 120,
+    onError: 'continue',
+  };
+}
+
 /**
  * Builds the claim triage definition from slots.
  * @param {Object} slots
@@ -171,14 +259,9 @@ export function buildDefinition(slots, {
   name = 'Claim triage', mapping = {}, reviewFormUrl, connections = {},
 } = {}) {
   const reviewConnection = slots.slack || !connections.email ? connections.review : connections.email;
-  const agents = [
-    ...slots.agents.map((a) => ({
-      stepId: slug(a.name), id: a.id, name: a.name, task: a.task,
-    })),
-    ...slots.missingAgents.map((n) => ({
-      stepId: slug(n), id: null, name: n, task: 'run',
-    })),
-  ];
+  // checks run before the decision; other agent steps (CRM, other services) at the end
+  const agents = slots.agents.filter((a) => a.kind === 'check');
+  const later = slots.agents.filter((a) => a.kind !== 'check');
   const deductible = slots.policyLookup ? 'steps.policy.output.deductible' : '0';
   const inputs = Object.fromEntries(Object.entries(INPUTS).map(([key, { label }]) => [key, {
     field: mapping[key] ?? null,
@@ -213,23 +296,34 @@ export function buildDefinition(slots, {
       id: 'policy', type: 'lookup', name: 'Policy lookup', table: 'policies', key: '{{ input.policyNumber }}',
     });
   }
+  const tools = (agent) => [{ connection: agent.connection, mode: agent.names ? 'selected' : 'all', ...(agent.names && { names: agent.names }) }];
   agents.forEach((agent) => {
     steps.push({
       id: agent.stepId,
       type: 'agent',
       name: agent.name,
-      ...(agent.id ? { agent: agent.id } : {}),
-      agentName: agent.name,
-      task: agent.task,
-      instructions: 'Assess fraud risk for this auto claim.',
-      data: {
+      instructions: `Check this auto insurance claim for fraud with ${agent.name}. Use the fraud check tool with the policy number, `
+        + 'incident date, claimed amount and number of photos, and look at the claim history if a tool offers it. '
+        + 'Report the fraud check\'s decision (e.g. low_risk), confidence and findings; don\'t change its verdict. '
+        + 'Use nextAction "continue" for low risk and "needs_human" otherwise.',
+      input: {
         policyNumber: '{{ input.policyNumber }}',
         incidentDate: '{{ input.incidentDate }}',
         amount: slots.assess ? '{{ steps.damage.output.estimate }}' : null,
+        photoCount: '{{ input.photos | count }}',
         description: '{{ input.description }}',
       },
-      attachments: '{{ input.photos }}',
-      context: slots.assess ? { previousSteps: { damageAssessor: { estimate: '{{ steps.damage.output.estimate }}' } } } : {},
+      tools: tools(agent),
+      output: {
+        fields: {
+          riskScore: { type: 'number', description: 'Risk score from the fraud check' },
+          findings: { type: 'array', description: 'Findings from the fraud check' },
+        },
+      },
+      maxToolCalls: 4,
+      timeoutSeconds: 120,
+      // without a review step there's no one to hand the claim to: stop rather than guess
+      onError: slots.review ? 'human_review' : 'fail',
     });
   });
 
@@ -260,8 +354,8 @@ export function buildDefinition(slots, {
   const summaryLines = [
     `*Claim #{{ run.number }} needs review*: ${slots.assess ? usd('steps.damage.output.estimate') : 'no estimate'}${firstAgent ? `, {{ steps.${firstAgent}.output.decision | replace: '_', ' ' }}` : ''}`,
     slots.assess ? 'Estimate: {{ steps.damage.output.summary }} ({{ steps.damage.source.label }})' : null,
-    ...agents.map((a) => `${a.name}: {{ steps.${a.stepId}.output.summary }}`),
-    slots.autoApprove ? 'Why: {{ steps.route.output.reasons | join: \'; \' }}' : null,
+    ...agents.map((a) => `${a.name}: {{ steps.${a.stepId}.output.summary | default: 'not checked' }}`),
+    slots.autoApprove || agents.length ? 'Why: {{ escalation.reason | default: steps.route.output.reasons | join: \'; \' }}' : null,
   ].filter(Boolean);
 
   const review = {
@@ -284,9 +378,12 @@ export function buildDefinition(slots, {
       assessmentEstimate: slots.assess ? '{{ steps.damage.output.estimate }}' : null,
       assessmentSource: slots.assess ? '{{ steps.damage.source.label }}' : 'Not assessed',
       fraudSummary: firstAgent
-        ? `{{ steps.${firstAgent}.output.decision }} (confidence {{ steps.${firstAgent}.output.confidence }}): {{ steps.${firstAgent}.output.summary }}`
+        ? `{{ steps.${firstAgent}.output.decision | default: 'not checked' }} (confidence {{ steps.${firstAgent}.output.confidence | default: '-' }}): `
+          + `{{ steps.${firstAgent}.output.summary | default: escalation.reason }}`
         : 'No agent checks',
-      reviewReasons: slots.autoApprove ? "{{ steps.route.output.reasons | join: '\\n' }}" : 'All claims are reviewed',
+      reviewReasons: slots.autoApprove || agents.length
+        ? "{{ escalation.reason | default: steps.route.output.reasons | join: '\\n' | default: 'All claims are reviewed' }}"
+        : 'All claims are reviewed',
       photoLinks: "{{ input.photos | map: 'url' | join: '\\n' }}",
       approvedAmount: slots.assess ? '{{ steps.damage.output.estimate }}' : null,
     },
@@ -377,6 +474,19 @@ export function buildDefinition(slots, {
     steps.push(...fallback);
   }
   if (slots.salesforce) steps.push(caseStep({ connection: connections.records, assess: slots.assess, firstAgent }));
+  later.forEach((agent) => steps.push(agent.kind === 'crm' ? crmStep(agent, tools(agent)) : {
+    id: agent.stepId,
+    type: 'agent',
+    name: agent.name,
+    instructions: `${agent.sentence} Use the ${agent.name} tools. Claim #{{ run.number }}.`,
+    input: {
+      customer: '{{ input.fullName }}', email: '{{ input.email }}', policyNumber: '{{ input.policyNumber }}', outcome: "{{ review.data.decision | default: 'auto-approved' }}",
+    },
+    tools: tools(agent),
+    maxToolCalls: 6,
+    timeoutSeconds: 120,
+    onError: 'continue',
+  }));
 
   return {
     schema: SCHEMA,
@@ -392,14 +502,13 @@ export function buildDefinition(slots, {
  * @param {Object} request
  * @param {string} request.prompt
  * @param {Object} request.form - {path, title, fields: [{name, label, fieldType}]}
- * @param {Array} request.agents - Registered agents ({id, name, task})
- * @param {Array} request.connections - Connections ({id, type, connected})
+ * @param {Array} request.connections - Connections ({id, type, name, connected, tools})
  * @param {string} request.reviewFormUrl
  */
 export function generateFromTemplate({
-  prompt, form = {}, agents = [], connections = [], reviewFormUrl,
+  prompt, form = {}, connections = [], reviewFormUrl,
 }) {
-  const { slots, sentences, notes } = extractSlots(prompt, { agents });
+  const { slots, sentences, notes } = extractSlots(prompt, { connections });
   const byType = (type) => connections.find((c) => c.type === type)?.id || type;
   if (slots.review && !reviewFormUrl) notes.push('Set the review form page before activating.');
   const mapping = autoMapFields(form.fields);

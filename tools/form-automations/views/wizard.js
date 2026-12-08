@@ -64,6 +64,31 @@ async function chooseForm(app, state, go) {
   ];
 }
 
+/** Generates the workflow from state.prompt; a saved draft keeps its id and is updated on save. */
+async function generateWorkflow(app, state) {
+  const draftId = state.automation?.id || state.draftId || null;
+  const { form } = state;
+  const result = await app.api.post('automations/generate', {
+    prompt: state.prompt,
+    form: { path: form.path, title: form.title, fields: form.fields },
+    reviewFormUrl: state.reviewFormUrl || undefined,
+    generator: state.generator,
+  });
+  Object.assign(state, {
+    generation: result,
+    definition: result.definition,
+    baseline: result.definition,
+    name: result.definition.name,
+    automation: null,
+    draftId,
+    test: null,
+    history: [],
+    refinementIds: [],
+    refinements: [],
+    selected: null,
+  });
+}
+
 function describe(app, state, go) {
   const { llm } = app.session;
   const prompt = h('textarea', { rows: 6, placeholder: DEMO_PROMPT, class: 'fa-prompt-input' });
@@ -82,25 +107,7 @@ function describe(app, state, go) {
     Object.assign(state, {
       prompt: prompt.value, generator: generator.value, reviewFormUrl: reviewUrl.value,
     });
-    const { form } = state;
-    const result = await app.api.post('automations/generate', {
-      prompt: state.prompt,
-      form: { path: form.path, title: form.title, fields: form.fields },
-      reviewFormUrl: state.reviewFormUrl || undefined,
-      generator: state.generator,
-    });
-    Object.assign(state, {
-      generation: result,
-      definition: result.definition,
-      baseline: result.definition,
-      name: result.definition.name,
-      automation: null,
-      test: null,
-      history: [],
-      refinementIds: [],
-      refinements: [],
-      selected: null,
-    });
+    await generateWorkflow(app, state);
     go('review');
   }, app));
   return [
@@ -134,8 +141,63 @@ function sentenceReport(generation) {
   }));
 }
 
+const squash = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/** The MCP connections that look like they're for a named service. */
+function connectionsFor(name, connections) {
+  const key = squash(name);
+  return connections.filter((c) => c.type === 'mcp' && [squash(c.name), squash(c.id)]
+    .some((n) => n && (n.includes(key) || (key.length > 4 && key.includes(n)))));
+}
+
+/** Services the description names: "HubSpot isn't connected → Add MCP connection". */
+function servicesCard(app, state, connections, regenerate) {
+  const services = state.generation?.services || [];
+  if (!services.length) return null;
+  const used = new Set(JSON.stringify(state.definition).match(/"connection":\s*"[^"]+"/g)
+    ?.map((m) => m.split('"')[3]) || []);
+  const suggestions = app.session.suggestions?.connections || [];
+  const rows = services.map((service) => {
+    const matches = connectionsFor(service.name, connections);
+    const usable = matches.filter((c) => c.connected);
+    const inUse = usable.some((c) => used.has(c.id));
+    const legacy = !usable.length && service.connected;
+    if (inUse || legacy) {
+      return h('li', { class: 'ok', dataset: { service: service.name } }, '✓ ', h('strong', {}, service.name), legacy ? ' connected (app connection)' : ` used through ${usable.filter((c) => used.has(c.id)).map((c) => c.name).join(', ')}`);
+    }
+    if (usable.length) {
+      return h(
+        'li',
+        { class: 'warning', dataset: { service: service.name } },
+        '! ',
+        h('strong', {}, service.name),
+        ` is connected now (${usable.map((c) => c.name).join(', ')}) but the workflow doesn't use it yet. `,
+        regenerate,
+      );
+    }
+    const suggestion = suggestions.find((sg) => squash(sg.name).includes(squash(service.name))
+      || squash(sg.id).includes(squash(service.name)));
+    const query = new URLSearchParams({ add: suggestion?.id || '', name: service.name, from: 'new' });
+    return h(
+      'li',
+      { class: 'missing', dataset: { service: service.name } },
+      '✗ ',
+      h('strong', {}, service.name),
+      ' isn\'t connected → ',
+      h('a', { href: `#connections?${query}`, class: 'fa-link', dataset: { addConnection: service.name } }, 'Add MCP connection'),
+      h('span', { class: 'fa-muted' }, ', then generate again.'),
+    );
+  });
+  return h(
+    'div',
+    { class: 'fa-card fa-services', dataset: { panel: 'services' } },
+    h('h3', {}, 'Services in your description'),
+    h('ul', { class: 'fa-requirements' }, rows),
+  );
+}
+
 async function review(app, state, go) {
-  const [{ agents }, { connections }] = await Promise.all([app.api.get('agents'), app.api.get('connections')]);
+  const { connections } = await app.api.get('connections');
   const { generation, form } = state;
   if (!state.baseline) state.baseline = JSON.parse(JSON.stringify(state.definition));
   const generatedBy = state.automation?.generatedBy || generation?.generatedBy;
@@ -187,7 +249,6 @@ async function review(app, state, go) {
   const editor = createWorkflowEditor({
     app,
     state,
-    agents,
     connections,
     form,
     onChange: ({ valid, pending }) => {
@@ -202,16 +263,26 @@ async function review(app, state, go) {
     if (!await editor.flush()) throw new Error('Fix the problems in the workflow first');
     state.name = name.value;
     const { definition } = state;
-    state.automation = state.automation
-      ? await app.api.patch(`automations/${state.automation.id}`, { name: state.name, definition, refinementIds: state.refinementIds })
-      : await app.api.post('automations', {
+    let saved;
+    if (state.automation) {
+      saved = await app.api.patch(`automations/${state.automation.id}`, { name: state.name, definition, refinementIds: state.refinementIds });
+    } else if (state.draftId) {
+      // generated again after the draft was saved: update that draft
+      saved = await app.api.patch(`automations/${state.draftId}`, {
         name: state.name,
-        form: { path: form.path, title: form.title, fields: form.fields },
-        prompt: state.prompt,
         definition,
-        generationId: generation?.generationId,
         refinementIds: state.refinementIds,
+        generationId: generation?.generationId,
       });
+    }
+    state.automation = saved || await app.api.post('automations', {
+      name: state.name,
+      form: { path: form.path, title: form.title, fields: form.fields },
+      prompt: state.prompt,
+      definition,
+      generationId: generation?.generationId,
+      refinementIds: state.refinementIds,
+    });
     Object.assign(state, {
       definition: state.automation.definition,
       baseline: state.automation.definition,
@@ -225,8 +296,18 @@ async function review(app, state, go) {
   const report = state.automation?.generation || generation;
   const shown = new Set((report?.sentences || []).flatMap((s) => s.unsupported));
   const notes = (report?.notes || []).filter((n) => !shown.has(n));
+  const regenerate = button('Generate again', null, { kind: 'primary' });
+  regenerate.addEventListener('click', busy(regenerate, async () => {
+    const edited = JSON.stringify(state.definition) !== JSON.stringify(state.baseline);
+    // eslint-disable-next-line no-alert
+    if (edited && !window.confirm('Generating again replaces your edits to this workflow. Continue?')) return;
+    // eslint-disable-next-line no-use-before-define
+    await generateWorkflow(app, state);
+    go('review');
+  }, app));
   return [
     banner,
+    servicesCard(app, state, connections, regenerate),
     sentenceReport(report),
     notes.length ? h('ul', { class: 'fa-notes' }, notes.map((n) => h('li', {}, n))) : null,
     h('h3', {}, 'Workflow'),
@@ -243,24 +324,31 @@ function check(app, state, go) {
   const { automation } = state;
   const recheck = button('Re-check', null);
   recheck.addEventListener('click', busy(recheck, async () => {
-    // saving again resolves agents registered since the workflow was generated
+    // saving again picks up connections and tools added since the workflow was generated
     state.automation = await app.api.patch(`automations/${automation.id}`, { definition: automation.definition });
     state.definition = state.automation.definition;
     go('check');
   }, app));
   const linkFor = (r) => {
     if (r.ok) return null;
-    if (r.kind === 'agent') return h('a', { href: '#agents' }, 'Register it');
-    if (r.kind === 'connection') return h('a', { href: '#connections' }, 'Connect it');
+    if (r.kind === 'connection' || r.kind === 'tool') return h('a', { href: '#connections' }, r.kind === 'tool' ? 'Check its tools' : 'Connect it');
+    if (r.kind === 'llm') return h('a', { href: '#connections' }, 'LLM settings');
     return h('a', { href: '', onClick: (e) => { e.preventDefault(); go('review'); } }, 'Map it');
   };
+  const KIND_LABELS = {
+    field: 'Field', connection: 'Connection', tool: 'Tool', llm: 'LLM',
+  };
+  const mark = (r) => {
+    if (r.ok) return { cls: 'ok', text: '✓ ' };
+    return r.blocking === false ? { cls: 'missing warning', text: '! ' } : { cls: 'missing', text: '✗ ' };
+  };
   return [
-    h('p', { class: 'fa-lead' }, 'Everything the workflow needs: agents, connections and form fields.'),
+    h('p', { class: 'fa-lead' }, 'Everything the workflow needs: form fields, MCP connections and their tools, and an LLM for agent steps.'),
     h('ul', { class: 'fa-requirements', dataset: { list: 'requirements' } }, automation.requirements.map((r) => h(
       'li',
-      { class: r.ok ? 'ok' : 'missing' },
-      r.ok ? '✓ ' : '✗ ',
-      h('strong', {}, `${r.kind === 'field' ? 'Field' : r.kind[0].toUpperCase() + r.kind.slice(1)}: ${r.name}`),
+      { class: mark(r).cls, dataset: { kind: r.kind } },
+      mark(r).text,
+      h('strong', {}, `${KIND_LABELS[r.kind] || r.kind}: ${r.name}`),
       ` ${r.message} `,
       linkFor(r),
     ))),
@@ -329,7 +417,7 @@ function test(app, state, go) {
     await showRun(outcome.submissionId);
   }, app));
   return [
-    h('p', { class: 'fa-lead' }, 'Runs the workflow once in the engine with sample data, before it goes live. It really calls the agent and connected apps; their messages and records are marked [TEST].'),
+    h('p', { class: 'fa-lead' }, 'Runs the workflow once in the engine with sample data, before it goes live. Agent steps really run on the LLM and call MCP tools; the tool calls are marked as a test, and the mock apps show them as [TEST].'),
     field('Sample submission', data),
     photosField ? h('label', { class: 'fa-check' }, photos, ' Attach the sample damage photos') : null,
     h('div', { class: 'fa-actions' }, button('Back', () => go('check')), run, next),
