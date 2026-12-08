@@ -127,7 +127,7 @@ export function extractSlots(prompt, { agents = [] } = {}) {
   sentences.flatMap((s) => s.unsupported).forEach((n) => notes.push(n));
   if (slots.aiMentioned && slots.assess) {
     notes.push('You asked for AI. The damage assessment uses the configured LLM provider at run time; '
-      + "when none is configured it falls back to a rule-based estimator (no AI), and each run's timeline says which one ran.");
+      + 'when none is configured, or a call fails, it uses a rule-based estimator (no AI), and each run says which one ran.');
   }
   if (slots.threshold && !slots.assess) {
     notes.push('The amount threshold needs an estimate, so a damage assessment step was added.');

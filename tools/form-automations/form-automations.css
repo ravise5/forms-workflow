@@ -921,7 +921,8 @@ button.fa-node-selected:hover {
 
 .fa-node-type {
     overflow: hidden;
-    min-width: 0;
+    flex: 0 1000 auto;
+    min-width: 24px;
     text-overflow: ellipsis;
 }
 
@@ -955,8 +956,11 @@ button.fa-node-selected:hover {
 }
 
 .fa-chip {
-    flex: none;
+    overflow: hidden;
+    flex: 0 1 auto;
+    min-width: 0;
     padding: 0 6px;
+    text-overflow: ellipsis;
     border-radius: 9px;
     font-size: 10.5px;
     line-height: 16px;
@@ -983,6 +987,11 @@ button.fa-node-selected:hover {
 .fa-chip-info {
     background: var(--fa-info-bg);
     color: var(--fa-info);
+}
+
+.fa-chip-notice {
+    background: var(--fa-notice-bg);
+    color: var(--fa-notice);
 }
 
 .fa-chip-negative {

@@ -76,6 +76,7 @@ export function generatorBadge(generatedBy, edited) {
     'span',
     { class: 'fa-generator' },
     badge(generatedBy.type === 'manual' ? 'Written by hand' : label, kind, generatedBy.label),
+    generatedBy.fallback ? badge(`LLM failed (${generatedBy.fallback.reason}) → rules`, 'notice', generatedBy.fallbackReason) : null,
     edited ? badge('edited', 'neutral', 'Changed after it was generated') : null,
   );
 }
@@ -86,7 +87,7 @@ export function sourceBadge(source) {
   const kinds = {
     llm: 'ai', rules: 'rules', agent: 'info', table: 'neutral',
   };
-  return badge(source.label, kinds[source.type] || 'neutral');
+  return badge(source.label, source.fallback ? 'notice' : kinds[source.type] || 'neutral');
 }
 
 export function button(label, onClick, { kind = 'secondary', disabled = false, title } = {}) {

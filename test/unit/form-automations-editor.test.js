@@ -1,7 +1,7 @@
 /* eslint-env mocha */
 import assert from 'assert';
 import { readFileSync } from 'fs';
-import { layout, runOverlay } from '../../tools/form-automations/views/diagram.js';
+import { assessLabel, layout, runOverlay } from '../../tools/form-automations/views/diagram.js';
 import {
   allSteps, canMove, countSteps, createStep, insertStep, locate, moveStep, parseValue, removeStep,
   setPath, updateStep,
@@ -97,6 +97,25 @@ describe('Form Automations workflow editing', () => {
       const model = layout(definition);
       assert.ok(model.inserts.some((p) => p.list.owner === 'route' && p.list.key === 'then' && p.index === 0));
       assert.ok(model.edges.some((e) => e.kind === 'branch' && e.empty && e.key === 'then'));
+    });
+  });
+
+  describe('assessment labels', () => {
+    const llm = { configured: true, model: 'claude' };
+    const damage = { task: 'estimate_vehicle_damage', mode: 'auto' };
+    const letter = { task: 'summarize_letter', mode: 'auto' };
+
+    it('should only promise a rules fallback for tasks that have rules', () => {
+      assert.equal(assessLabel(damage, llm).text, 'AI: claude, rules if it fails');
+      assert.equal(assessLabel(letter, llm).text, 'AI: claude');
+      assert.equal(assessLabel({ ...damage, mode: 'llm' }, llm).text, 'AI only: claude');
+    });
+
+    it('should say rules (no AI) or that an LLM is needed when none is configured', () => {
+      assert.deepEqual(assessLabel(damage, { configured: false }).text, 'rules (no AI)');
+      assert.deepEqual(assessLabel(letter, null).kind, 'negative');
+      assert.deepEqual(assessLabel({ ...letter, mode: 'rules' }, llm).text, 'no rule-based logic');
+      assert.equal(assessLabel(letter, llm, ['summarize_letter']).text, 'AI: claude, rules if it fails');
     });
   });
 

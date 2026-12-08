@@ -119,7 +119,7 @@ function llmCard(llm) {
       llm.configured ? badge('Configured', 'ai') : badge('Not configured', 'notice'),
     ),
     llm.configured
-      ? h('p', {}, `${llm.label}. Used to generate workflows from text and by "Assess" steps.${llm.vision ? ' Photos are sent to the model.' : ''}`)
+      ? h('p', {}, `${llm.label}. Used to generate and refine workflows and by "Assess" steps.${llm.vision ? ' Photos are sent to the model.' : ''} If a call fails, rule-based logic is used and labeled as such.`)
       : h(
         'p',
         {},

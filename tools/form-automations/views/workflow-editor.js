@@ -26,9 +26,11 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 /** Badge for who refined a workflow; only real LLM output is labeled as AI. */
 export function refinedBadge(refinedBy) {
   if (!refinedBy) return null;
-  return refinedBy.type === 'llm'
-    ? badge('Refined by AI', 'ai', refinedBy.label)
-    : badge('Refined by rules (no AI)', 'rules', refinedBy.label);
+  if (refinedBy.type === 'llm') return badge('Refined by AI', 'ai', refinedBy.label);
+  return [
+    badge('Refined by rules (no AI)', 'rules', refinedBy.label),
+    refinedBy.fallback ? [' ', badge(`LLM failed (${refinedBy.fallback.reason}) → rules`, 'notice', refinedBy.fallbackReason)] : null,
+  ];
 }
 
 function describeLocation(definition, where) {
@@ -112,6 +114,7 @@ export function createWorkflowEditor({
     agents,
     connections,
     llm: app.session.llm,
+    ruleTasks: app.session.assess?.ruleTasks,
     get errors() { return validation.errors; },
     toast: (message, kind) => app.toast(message, kind),
     apply: (mutator, options) => apply(mutator, options),
@@ -317,6 +320,7 @@ export function createWorkflowEditor({
     definition: state.definition,
     mode: 'edit',
     llm: app.session.llm,
+    ruleTasks: app.session.assess?.ruleTasks,
     agents,
     connections,
     formTitle: form.title,

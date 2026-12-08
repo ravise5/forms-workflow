@@ -49,6 +49,7 @@ function workflowView(app, definition, { agents, connections, formTitle }) {
     definition,
     mode: 'view',
     llm: app.session.llm,
+    ruleTasks: app.session.assess?.ruleTasks,
     agents,
     connections,
     formTitle,

@@ -4,6 +4,7 @@
  * forms-workflow/v1 definition. Its output is validated like any other definition and checked
  * against what's actually registered; anything invalid is rejected, not repaired silently.
  */
+import { LlmError } from '../../lib/llm.js';
 import { validateDefinition, walkSteps } from '../../workflow/definition.js';
 import { generateFromTemplate } from './claim-triage.js';
 import { DEMO_FORM, DEMO_PROMPT, STATIC_AGENT } from './demo.js';
@@ -96,7 +97,7 @@ ${JSON.stringify(exampleDefinition())}`;
     ...(definition && typeof definition === 'object' ? checkGeneratedReferences(definition, { agents, connections, form }) : []),
   ];
   if (errors.length) {
-    throw new Error(`invalid definition: ${errors.slice(0, 3).join('; ')}${errors.length > 3 ? ` (+${errors.length - 3} more)` : ''}`);
+    throw new LlmError(`invalid definition: ${errors.slice(0, 3).join('; ')}${errors.length > 3 ? ` (+${errors.length - 3} more)` : ''}`, { reason: 'invalid workflow' });
   }
   return {
     definition,
@@ -136,7 +137,7 @@ ${JSON.stringify(definition)}`;
     ...(next && typeof next === 'object' ? checkGeneratedReferences(next, { agents, connections, form }) : []),
   ];
   if (errors.length) {
-    throw new Error(`invalid definition: ${errors.slice(0, 3).join('; ')}${errors.length > 3 ? ` (+${errors.length - 3} more)` : ''}`);
+    throw new LlmError(`invalid definition: ${errors.slice(0, 3).join('; ')}${errors.length > 3 ? ` (+${errors.length - 3} more)` : ''}`, { reason: 'invalid workflow' });
   }
   return {
     definition: next,

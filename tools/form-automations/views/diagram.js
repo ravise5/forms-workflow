@@ -122,15 +122,33 @@ export function branchesOf(step) {
   return [];
 }
 
-/** Is the assessment step going to use an LLM? Says "rules (no AI)" otherwise. */
-export function assessLabel(step, llm) {
-  if (step.mode === 'rules') return { text: 'rules (no AI)', kind: 'rules' };
-  if (!llm?.configured) {
-    return step.mode === 'llm'
-      ? { text: 'LLM not configured', kind: 'negative' }
-      : { text: 'rules (no AI)', kind: 'rules', title: 'No LLM provider is configured, so this step runs on rule-based logic' };
+// ai_assess tasks with rule-based logic; the gateway's session says which (session.assess)
+export const DEFAULT_RULE_TASKS = ['estimate_vehicle_damage'];
+
+/**
+ * What an assessment step will run on. Only says "rules if it fails" when the task has rules.
+ * @param {Object} step - {mode, task}
+ * @param {Object} llm - session.llm
+ * @param {string[]} [ruleTasks] - tasks with rule-based logic
+ */
+export function assessLabel(step, llm, ruleTasks = DEFAULT_RULE_TASKS) {
+  const rules = ruleTasks.includes(step.task);
+  const mode = step.mode || 'auto';
+  if (mode === 'rules') {
+    return rules
+      ? { text: 'rules (no AI)', kind: 'rules' }
+      : { text: 'no rule-based logic', kind: 'negative', title: `"${step.task}" has no rule-based logic, so this step fails` };
   }
-  return { text: step.mode === 'llm' ? `AI: ${llm.model}` : `AI: ${llm.model}, rules fallback`, kind: 'ai' };
+  if (!llm?.configured) {
+    if (mode === 'llm') return { text: 'LLM not configured', kind: 'negative' };
+    return rules
+      ? { text: 'rules (no AI)', kind: 'rules', title: 'No LLM provider is configured, so this step runs on rule-based logic' }
+      : { text: 'needs an LLM', kind: 'negative', title: `No LLM provider is configured and "${step.task}" has no rule-based logic` };
+  }
+  if (mode === 'llm') return { text: `AI only: ${llm.model}`, kind: 'ai', title: 'If the LLM call fails, the step fails' };
+  return rules
+    ? { text: `AI: ${llm.model}, rules if it fails`, kind: 'ai', title: 'If the LLM call fails, the rule-based logic runs and the run says so' }
+    : { text: `AI: ${llm.model}`, kind: 'ai', title: `"${step.task}" has no rule-based logic: if the LLM call fails, the step fails` };
 }
 
 /** One-line summary of what a step does. */
@@ -428,12 +446,10 @@ function terminalContent(node, options) {
 function chipFor(step, entry, options) {
   if (step.type === 'ai_assess') {
     const source = entry?.source;
-    if (source) {
-      return source.type === 'llm'
-        ? { text: `AI: ${source.model || 'LLM'}`, kind: 'ai', title: source.label }
-        : { text: 'rules (no AI)', kind: 'rules', title: source.label };
-    }
-    return assessLabel(step, options.llm);
+    if (source?.type === 'llm') return { text: `AI: ${source.model || 'LLM'}`, kind: 'ai', title: source.label };
+    if (source?.fallback) return { text: 'LLM failed → rules (no AI)', kind: 'notice', title: source.label };
+    if (source) return { text: 'rules (no AI)', kind: 'rules', title: source.label };
+    return assessLabel(step, options.llm, options.ruleTasks);
   }
   if (step.type === 'agent') {
     if (!step.agent) return { text: 'not registered', kind: 'negative' };
@@ -449,6 +465,7 @@ function chipFor(step, entry, options) {
  * @param {Object} options.definition
  * @param {'view'|'edit'|'run'} options.mode
  * @param {Object} [options.llm] - session.llm, for honest AI/rules labels
+ * @param {string[]} [options.ruleTasks] - session.assess.ruleTasks
  * @param {Array} [options.agents]
  * @param {Array} [options.connections]
  * @param {string} [options.formTitle]

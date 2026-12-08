@@ -73,6 +73,7 @@ function stepDetail(step, info, run, close) {
     notRun ? h('p', { class: 'fa-muted' }, notRun) : null,
     entry ? definitionList([
       ['Ran on', entry.source ? sourceBadge(entry.source) : null],
+      ['LLM error', entry.source?.fallback?.message],
       ['Started', formatDate(entry.at)],
       ['Duration', entry.durationMs !== undefined && info.state !== 'running' ? formatDuration(entry.durationMs) : null],
       ['Waited', decided?.waitedMs !== undefined ? `${formatDuration(decided.waitedMs)} for ${step.assignee || 'the reviewer'}` : null],
@@ -213,6 +214,7 @@ export function createRunView(app) {
             definition: run.definition,
             mode: 'run',
             llm: app.session.llm,
+            ruleTasks: app.session.assess?.ruleTasks,
             formTitle: (run.formPath || '').split('/').slice(-2).join('/'),
             onSelect: (id) => {
               selected = selected === id ? null : id;

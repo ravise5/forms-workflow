@@ -5,7 +5,7 @@ import {
   badge, button, field, h,
 } from '../dom.js';
 import {
-  assessLabel, humanize, icon, TYPE_INFO,
+  assessLabel, DEFAULT_RULE_TASKS, humanize, icon, TYPE_INFO,
 } from './diagram.js';
 import {
   availablePaths, canMove, countSteps, formatValue, getPath, locate, moveStep, parseValue,
@@ -187,14 +187,20 @@ function typeFields(ctx, step) {
         textField(ctx, step, 'publicMessage', 'Message shown to the customer', { multiline: true, optional: true }),
       ];
     case 'ai_assess': {
-      const label = assessLabel(step, ctx.llm);
+      const ruleTasks = ctx.ruleTasks || DEFAULT_RULE_TASKS;
+      const label = assessLabel(step, ctx.llm, ruleTasks);
+      const rules = ruleTasks.includes(step.task);
+      const llm = ctx.llm?.configured ? ctx.llm.model : null;
+      let auto = 'Automatic: needs an LLM (no rule-based logic for this task)';
+      if (llm) auto = rules ? `Automatic: AI (${llm}), rules if the call fails` : `Automatic: AI (${llm})`;
+      else if (rules) auto = 'Automatic: rules (no AI) until an LLM is configured';
       return [
         h('p', {}, 'Runs on: ', badge(label.text, label.kind, label.title)),
         selectField(ctx, step, 'mode', 'Mode', [
-          ['auto', ctx.llm?.configured ? `Automatic: AI (${ctx.llm.model}), rules as fallback` : 'Automatic: rules (no AI) until an LLM is configured'],
-          ['rules', 'Rules only (no AI)'],
-          ['llm', ctx.llm?.configured ? `AI only (${ctx.llm.model})` : 'AI only (no LLM configured: runs fail)'],
-        ], 'Only the "estimate_vehicle_damage" task has a rule-based fallback.'),
+          ['auto', auto],
+          ['rules', rules ? 'Rules only (no AI)' : 'Rules only (not available for this task)'],
+          ['llm', llm ? `AI only (${llm}): fails if the call fails` : 'AI only (no LLM configured: runs fail)'],
+        ], `Tasks with rule-based logic: ${ruleTasks.join(', ')}. In automatic mode they run on rules when no LLM is configured or a call fails, and the run says so.`),
         textField(ctx, step, 'task', 'Task'),
         textField(ctx, step, 'instructions', 'Instructions', { multiline: true, rows: 4 }),
       ];
@@ -393,7 +399,7 @@ export function renderInsertMenu(ctx, position, onPick) {
           type: 'button', class: 'fa-type-option', dataset: { type }, onClick: () => onPick(type),
         },
         h('span', { class: `fa-node-icon fa-node-type-${type.replace(/_/g, '-')}` }, icon((TYPE_INFO[type] || {}).icon)),
-        h('span', {}, h('strong', {}, label), h('span', { class: 'fa-muted' }, type === 'ai_assess' ? assessLabel({ mode: 'auto' }, ctx.llm).text : help)),
+        h('span', {}, h('strong', {}, label), h('span', { class: 'fa-muted' }, type === 'ai_assess' ? assessLabel({ mode: 'auto', task: 'estimate_vehicle_damage' }, ctx.llm, ctx.ruleTasks).text : help)),
       ),
     ))),
   );

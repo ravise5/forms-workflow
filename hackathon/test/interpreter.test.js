@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { resumeRun, startRun } from '../engine/interpreter.js';
-import { createAssessor, estimateDamageByRules } from '../engine/steps.js';
+import { createAssessor, estimateDamageByRules, RULE_TASKS } from '../engine/steps.js';
 import { createLlm } from '../lib/llm.js';
+import { RULE_ASSESS_TASKS } from '../workflow/definition.js';
 
 const definition = JSON.parse(readFileSync(new URL('../workflows/claims-triage.json', import.meta.url), 'utf8'));
 const POLICIES = {
@@ -141,4 +142,64 @@ test('assess steps use the LLM when configured and say so', async () => {
   assert.equal(createLlm({}), null);
   await assert.rejects(createAssessor({ llm: null })({ task: 'summarize_letter', input: {} }), /no rule-based fallback/);
   assert.equal(estimateDamageByRules({ description: 'scratched door' }).estimate, 900);
+});
+
+function failingLlm(status = 400) {
+  const calls = [];
+  return {
+    calls,
+    llm: createLlm({
+      LLM_BASE_URL: 'https://llm.test/v1', LLM_API_KEY: 'k', LLM_MODEL: 'model-x', LLM_API: 'anthropic-messages',
+    }, {
+      fetchImpl: async (url, init) => {
+        calls.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ error: { message: 'model not available' } }), { status });
+      },
+    }),
+  };
+}
+
+test('a failed LLM call falls back to the rule-based logic and says so', async () => {
+  const { llm } = failingLlm(400);
+  const logged = [];
+  const assess = createAssessor({ llm, log: (message) => logged.push(message) });
+  const result = await assess({ task: 'estimate_vehicle_damage', input: { description: 'dented bumper' }, mode: 'auto' });
+  assert.equal(result.output.estimate, 2200);
+  assert.equal(result.source.type, 'rules');
+  assert.equal(result.source.label, 'LLM failed (HTTP 400) → Rule-based estimator (no AI)');
+  assert.deepEqual(
+    { ...result.source.fallback, message: undefined },
+    {
+      from: 'llm', model: 'model-x', host: 'llm.test', reason: 'HTTP 400', message: undefined,
+    },
+  );
+  assert.match(result.source.fallback.message, /model not available/);
+  assert.match(logged[0], /LLM failed \(HTTP 400\), used the rule-based logic/);
+
+  // "AI only" and tasks without rules don't fall back
+  await assert.rejects(assess({ task: 'estimate_vehicle_damage', input: {}, mode: 'llm' }), /HTTP 400/);
+  await assert.rejects(assess({ task: 'summarize_letter', input: {}, mode: 'auto' }), /HTTP 400/);
+
+  // an answer that doesn't fit the task is a failure too
+  const wrong = createLlm({ LLM_BASE_URL: 'https://llm.test/v1', LLM_API_KEY: 'k', LLM_MODEL: 'model-x' }, {
+    fetchImpl: async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"price": "a lot"}' } }] })),
+  });
+  const fallback = await createAssessor({ llm: wrong })({ task: 'estimate_vehicle_damage', input: { description: 'door' } });
+  assert.equal(fallback.source.label, 'LLM failed (invalid output) → Rule-based estimator (no AI)');
+  assert.deepEqual(Object.keys(RULE_TASKS), RULE_ASSESS_TASKS, 'the app is told which tasks have rules');
+});
+
+test('a run whose LLM call fails still reaches the reviewer, with the fallback on the trace and the review form', async () => {
+  const { llm } = failingLlm(503);
+  const { deps, calls } = fakeDeps({ assess: createAssessor({ llm }) });
+  const run = { id: 'run_9', number: 1050, steps: [] };
+  await startRun({
+    definition, event: event(MAYA), run, deps,
+  });
+  assert.equal(run.status, 'waiting');
+  const damage = run.steps.find((s) => s.stepId === 'damage');
+  assert.equal(damage.status, 'ok');
+  assert.equal(damage.source.label, 'LLM failed (HTTP 503) → Rule-based estimator (no AI)');
+  assert.equal(calls.links[0].prefill.assessmentSource, 'LLM failed (HTTP 503) → Rule-based estimator (no AI)');
+  assert.equal(calls.links[0].prefill.assessmentEstimate, 3400);
 });

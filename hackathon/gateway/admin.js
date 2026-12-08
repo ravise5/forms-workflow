@@ -23,7 +23,8 @@
 import { llmStatus } from '../lib/llm.js';
 import { generateSecret } from '../lib/webhooks.js';
 import {
-  checkRequirements, resolveAgentPlaceholders, validateDefinition, validateDefinitionDetailed,
+  checkRequirements, resolveAgentPlaceholders, RULE_ASSESS_TASKS, validateDefinition,
+  validateDefinitionDetailed,
 } from '../workflow/definition.js';
 import { diffDefinitions } from '../workflow/diff.js';
 import { normalizeFormPath } from './config.js';
@@ -210,6 +211,10 @@ export function createAdminApi({
     return automations.resolve(record.id);
   }
 
+  function logFallback(what, by) {
+    if (by?.fallback) log(`${what}: LLM failed (${by.fallback.reason}), used the rule-based logic`, { error: by.fallbackReason });
+  }
+
   async function generate(request) {
     const body = await readJson(request);
     const form = readForm(body.form);
@@ -224,6 +229,7 @@ export function createAdminApi({
       reviewFormUrl: readUrl(body.reviewFormUrl, 'reviewFormUrl'),
       generator: body.generator,
     });
+    logFallback('generate', result.generatedBy);
     const generationId = randomId('gen', 12);
     await store.put(`generation:${generationId}`, {
       id: generationId,
@@ -277,6 +283,7 @@ export function createAdminApi({
       })),
       connections: available.connections,
     });
+    logFallback('refine', result.refinedBy);
     const changes = diffDefinitions(body.definition, result.definition);
     const refinementId = randomId('ref', 12);
     await store.put(`refinement:${refinementId}`, {
@@ -500,8 +507,10 @@ export function createAdminApi({
         gateway: publicBase(request),
         engines: describeEngines(env),
         engine: engine.info,
-        llm: llm ? { ...llmStatus(env), label: `AI: ${llm.model} via ${llm.host}` } : llmStatus(env),
+        llm: llm ? { ...llmStatus(env), label: `AI: ${llm.model} via ${llm.host} (${llm.api})` } : llmStatus(env),
         generator: generator.describe(),
+        // ai_assess tasks with rule-based logic: used without an LLM, or when an LLM call fails
+        assess: { ruleTasks: RULE_ASSESS_TASKS },
         connectionTypes: describeTypes(),
         // local demo only: agents that can be registered in one click (the key is still pasted)
         suggestions: {

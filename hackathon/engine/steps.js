@@ -1,16 +1,33 @@
 /*
  * `ai_assess` and `lookup` step implementations for the local engine.
  *
- * ai_assess uses the configured LLM provider (lib/llm.js). Without one, it falls back to a
- * rule-based implementation for the tasks that have one, and labels the result as such.
+ * ai_assess modes:
+ *   auto   the LLM when one is configured, otherwise the task's rule-based logic. If the LLM call
+ *          fails (HTTP error, timeout, invalid output), the rule-based logic runs instead and the
+ *          result says so: "LLM failed (HTTP 400) → Rule-based estimator (no AI)".
+ *   llm    the LLM only; a failed call fails the step.
+ *   rules  the rule-based logic only.
  * Nothing here presents rule-based output as AI.
  */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { LlmError, llmFailureReason } from '../lib/llm.js';
 import { own } from '../lib/own.js';
 import { bytesToBase64 } from '../lib/webhooks.js';
 
 export const RULES_SOURCE = { type: 'rules', label: 'Rule-based estimator (no AI)' };
+
+/** Source of a result the rules produced because the LLM call failed. */
+export function fallbackSource(llm, error) {
+  const reason = llmFailureReason(error);
+  return {
+    type: 'rules',
+    label: `LLM failed (${reason}) → ${RULES_SOURCE.label}`,
+    fallback: {
+      from: 'llm', model: llm.model, host: llm.host, reason, message: String(error?.message || '').slice(0, 300),
+    },
+  };
+}
 
 const PARTS = [
   { pattern: /bumper/, label: 'rear bumper dent', cost: 2200 },
@@ -36,7 +53,8 @@ export function estimateDamageByRules(input = {}) {
   };
 }
 
-const RULE_TASKS = { estimate_vehicle_damage: estimateDamageByRules };
+// keep in sync with RULE_ASSESS_TASKS in workflow/definition.js (a test checks)
+export const RULE_TASKS = { estimate_vehicle_damage: estimateDamageByRules };
 
 const OUTPUT_SHAPES = {
   estimate_vehicle_damage: {
@@ -67,35 +85,49 @@ async function imageParts(attachments, fetchImpl) {
 /**
  * @param {Object} options
  * @param {Object|null} options.llm - Provider from createLlm(), or null
+ * @param {Function} [options.log]
  */
-export function createAssessor({ llm, fetchImpl = (...args) => fetch(...args) }) {
-  return async function assess({
-    task, instructions, input, attachments, mode = 'auto',
+export function createAssessor({ llm, fetchImpl = (...args) => fetch(...args), log = () => {} }) {
+  async function assessWithLlm({
+    task, instructions, input, attachments,
   }) {
+    const shape = own(OUTPUT_SHAPES, task);
+    const images = llm.vision ? await imageParts(attachments, fetchImpl) : [];
+    const output = await llm.completeJson({
+      system: 'You are a careful assistant inside a business workflow. Follow the instructions and '
+        + `respond with a JSON object only. ${shape?.prompt || ''}`,
+      user: [
+        { type: 'text', text: `Instructions: ${instructions || task}\n\nInput:\n${JSON.stringify(input, null, 2)}` },
+        ...images,
+      ],
+    });
+    if (shape && !shape.check(output)) {
+      throw new LlmError(`The LLM returned an output that doesn't match "${task}"`, { reason: 'invalid output' });
+    }
+    const photos = images.length ? `, ${images.length} photo(s) sent` : ', photos not sent';
+    return {
+      output,
+      source: {
+        type: 'llm', label: `AI: ${llm.model} via ${llm.host}${photos}`, model: llm.model, host: llm.host,
+      },
+    };
+  }
+
+  return async function assess(request) {
+    const {
+      task, input, attachments, mode = 'auto',
+    } = request;
+    const rule = own(RULE_TASKS, task);
     if (mode === 'llm' || (mode === 'auto' && llm)) {
       if (!llm) throw new Error('This step requires an LLM provider, but none is configured');
-      const shape = own(OUTPUT_SHAPES, task);
-      const images = llm.vision ? await imageParts(attachments, fetchImpl) : [];
-      const output = await llm.completeJson({
-        system: 'You are a careful assistant inside a business workflow. Follow the instructions and '
-          + `respond with a JSON object only. ${shape?.prompt || ''}`,
-        user: [
-          { type: 'text', text: `Instructions: ${instructions || task}\n\nInput:\n${JSON.stringify(input, null, 2)}` },
-          ...images,
-        ],
-      });
-      if (shape && !shape.check(output)) {
-        throw new Error(`The LLM returned an output that doesn't match "${task}"`);
+      try {
+        return await assessWithLlm(request);
+      } catch (e) {
+        if (mode !== 'auto' || !rule) throw e;
+        log(`ai_assess ${task}: LLM failed (${llmFailureReason(e)}), used the rule-based logic instead`, { error: e.message });
+        return { output: rule(input, attachments), source: fallbackSource(llm, e) };
       }
-      const photos = images.length ? `, ${images.length} photo(s) sent` : ', photos not sent';
-      return {
-        output,
-        source: {
-          type: 'llm', label: `AI: ${llm.model} via ${llm.host}${photos}`, model: llm.model, host: llm.host,
-        },
-      };
     }
-    const rule = own(RULE_TASKS, task);
     if (!rule) {
       throw new Error(`No LLM provider is configured and "${task}" has no rule-based fallback`);
     }

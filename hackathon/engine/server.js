@@ -41,7 +41,7 @@ const engine = await createEngine({
   save: (state) => writeJsonFile(stateFile, state),
   env: { ...process.env, ENGINE_ADMIN_KEY: requireEnv('ENGINE_ADMIN_KEY'), ENGINE_MASTER_KEY: requireEnv('ENGINE_MASTER_KEY') },
   steps: {
-    assess: createAssessor({ llm }),
+    assess: createAssessor({ llm, log }),
     lookup: createLookup(resolve(HACKATHON_DIR, process.env.ENGINE_TABLES_DIR || 'demo/data')),
   },
   staticWorkflow: loadStaticWorkflow(),
@@ -53,6 +53,6 @@ serveHandler(engine.handle, {
   log,
   onListen: () => {
     log(`management API http://localhost:${port}/api, executions http://localhost:${port}/`);
-    log(llm ? `ai_assess steps use ${llm.label}` : 'no LLM provider configured: ai_assess steps use rule-based fallbacks (no AI)');
+    log(llm ? `ai_assess steps use ${llm.label}; rule-based logic if a call fails` : 'no LLM provider configured: ai_assess steps use rule-based logic (no AI)');
   },
 });

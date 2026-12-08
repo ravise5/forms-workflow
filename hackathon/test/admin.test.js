@@ -5,6 +5,7 @@ import { createGateway } from '../gateway/handler.js';
 import MemoryStore from '../gateway/store.js';
 import { DEMO_FORM, DEMO_PROMPT } from '../gateway/generator/demo.js';
 import { generateKey } from '../lib/crypto-box.js';
+import { LlmError } from '../lib/llm.js';
 
 const ENV = {
   GATEWAY_SIGNING_SECRET: 'sign',
@@ -331,4 +332,49 @@ test('run details include the workflow definition for the diagram', async () => 
   assert.equal(run.definition.steps.find((s) => s.id === 'route').type, 'decision');
   assert.equal(run.engineRun.status, 'waiting');
   assert.equal(run.engineRun.definition, undefined, 'sent once, at the top level');
+});
+
+test('generation and refinement fall back to rules when the LLM call fails, and say so', async () => {
+  let respond;
+  const llm = {
+    model: 'model-x', host: 'llm.test', api: 'anthropic-messages', completeJson: async (request) => respond(request),
+  };
+  const gateway = await createGateway({
+    config: CONFIG, store: new MemoryStore(), env: ENV, fetchImpl: fakeFetch([]), engine: fakeEngine(), llm,
+  });
+  const post = async (path, body) => (await gateway.handle(new Request(`https://gw.test/adobe/forms/af/admin/${path}`, {
+    method: 'POST', headers: { authorization: 'Bearer dev-token', 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }))).json();
+
+  await connect((method, path, body) => post(path, body));
+  respond = async () => { throw new LlmError('LLM request failed: HTTP 400: model not available', { reason: 'HTTP 400', status: 400 }); };
+  const generated = await post('automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
+  assert.equal(generated.generatedBy.type, 'template');
+  assert.equal(generated.generatedBy.label, 'LLM failed (HTTP 400) → Rule-based template "Claim triage" (no AI)');
+  assert.deepEqual(generated.generatedBy.fallback, {
+    from: 'llm', model: 'model-x', host: 'llm.test', reason: 'HTTP 400',
+  });
+  assert.match(generated.generatedBy.fallbackReason, /model not available/);
+
+  respond = async () => { throw new LlmError('LLM request timed out after 120000 ms', { reason: 'timeout' }); };
+  const refinedByRules = await post('automations/refine', { definition: generated.definition, instruction: 'Auto-approve under $1,500 instead.', form: DEMO_FORM });
+  assert.equal(refinedByRules.refinedBy.label, 'LLM failed (timeout) → Rule-based refiner (no AI)');
+  assert.equal(refinedByRules.changes.steps[0].settings[0].after, '1500');
+
+  // the LLM's own refinement, validated like a generated workflow
+  respond = async ({ user }) => {
+    assert.equal(user, 'Rename the first step.');
+    const definition = structuredClone(generated.definition);
+    definition.steps[0].name = 'Claim received';
+    return { definition, notes: ['Renamed it.'] };
+  };
+  const refinedByLlm = await post('automations/refine', { definition: generated.definition, instruction: 'Rename the first step.', form: DEMO_FORM });
+  assert.deepEqual([refinedByLlm.refinedBy.type, refinedByLlm.refinedBy.label], ['llm', 'AI: model-x via llm.test']);
+  assert.deepEqual(refinedByLlm.changes.steps.map((c) => [c.stepId, c.settings[0].after]), [['start', 'Claim received']]);
+  assert.deepEqual(refinedByLlm.notes, ['From the LLM: Renamed it.']);
+
+  // an LLM refinement that breaks the workflow is rejected, and the rules are used instead
+  respond = async () => ({ definition: { ...generated.definition, steps: [{ id: 'x', type: 'teleport' }] } });
+  const invalid = await post('automations/refine', { definition: generated.definition, instruction: 'Auto-approve under $900.', form: DEMO_FORM });
+  assert.equal(invalid.refinedBy.label, 'LLM failed (invalid workflow) → Rule-based refiner (no AI)');
 });

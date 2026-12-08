@@ -23,6 +23,8 @@ import { own } from '../lib/own.js';
 export const SCHEMA = 'forms-workflow/v1';
 export const ENGINE_STATUSES = ['PROCESSING', 'AWAITING_INPUT', 'IN_REVIEW', 'COMPLETED', 'REJECTED', 'FAILED'];
 export const ASSESS_MODES = ['auto', 'llm', 'rules'];
+// ai_assess tasks with rule-based logic (engine/steps.js), used without an LLM or when it fails
+export const RULE_ASSESS_TASKS = ['estimate_vehicle_damage'];
 const MAX_STEPS = 60;
 const MAX_DEPTH = 5;
 const ID = /^[a-z][a-z0-9_]{0,40}$/i;

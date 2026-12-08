@@ -83,7 +83,7 @@ test('the template reports what it did and did not understand', () => {
   });
   assert.ok(notes.some((n) => n.includes('Not handled by this template: "Celebrate with cake."')));
   assert.ok(notes.some((n) => /Text messages aren't supported/.test(n)));
-  assert.ok(notes.some((n) => /falls back to a rule-based estimator \(no AI\)/.test(n)));
+  assert.ok(notes.some((n) => /or a call fails, it uses a rule-based estimator \(no AI\)/.test(n)));
   assert.deepEqual(sentences[1].matched, ['Agent: Acme Fraud Check (not registered yet)']);
 
   const requirements = checkRequirements(definition, { agents: [], connections: CONNECTIONS.map((c) => ({ ...c, connected: true })) });

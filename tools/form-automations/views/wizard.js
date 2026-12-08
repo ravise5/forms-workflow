@@ -108,7 +108,7 @@ function describe(app, state, go) {
     field('Describe the workflow in plain language', prompt),
     h('div', { class: 'fa-actions' }, button('Use the demo description', () => { prompt.value = DEMO_PROMPT; })),
     field('Generator', generator, llm.configured
-      ? `AI generation uses ${llm.label}.`
+      ? `AI generation uses ${llm.label}. If the call fails, the rule-based template is used and the result says so.`
       : 'No LLM provider is configured, so the rule-based template reads your description with keyword rules and reports which sentences it understood. Nothing is labeled as AI.'),
     field('Review form page', reviewUrl, 'Where reviewers decide. The workflow sends them a prefilled link to this page.'),
     h('div', { class: 'fa-actions' }, button('Back', () => go('form')), generate),
