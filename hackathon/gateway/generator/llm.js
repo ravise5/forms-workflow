@@ -107,3 +107,43 @@ ${JSON.stringify(exampleDefinition())}`;
     notes: (Array.isArray(result.notes) ? result.notes : []).map((n) => `From the LLM: ${String(n).slice(0, 300)}`),
   };
 }
+
+/**
+ * Applies a follow-up instruction to an existing definition with the LLM. The result is
+ * validated and reference-checked like a generated one.
+ */
+export async function refineWithLlm(llm, {
+  definition, instruction, form = {}, agents = [], connections = [],
+}) {
+  const system = `You edit workflow definitions that run after an AEM form is submitted.
+${SCHEMA_GUIDE}
+
+Apply the user's instruction to the current definition and change nothing else. Keep step ids of unchanged steps.
+Use only the agent and connection ids listed below. Don't invent capabilities; list anything you couldn't do in "notes".
+Respond with a JSON object: {"definition": <the complete updated definition>, "notes": [string]}.
+
+Registered agents: ${JSON.stringify(agents.map((a) => ({ id: a.id, name: a.name, task: a.tool || a.task })))}
+Connections: ${JSON.stringify(connections.map((c) => ({ id: c.id, type: c.type, name: c.name })))}
+Form fields: ${JSON.stringify((form.fields || []).map((f) => ({ name: f.name, label: f.label, type: f.fieldType })))}
+
+Current definition:
+${JSON.stringify(definition)}`;
+
+  const result = await llm.completeJson({ system, user: instruction });
+  const next = result.definition;
+  const errors = [
+    ...validateDefinition(next),
+    ...(next && typeof next === 'object' ? checkGeneratedReferences(next, { agents, connections, form }) : []),
+  ];
+  if (errors.length) {
+    throw new Error(`invalid definition: ${errors.slice(0, 3).join('; ')}${errors.length > 3 ? ` (+${errors.length - 3} more)` : ''}`);
+  }
+  return {
+    definition: next,
+    refinedBy: {
+      type: 'llm', label: `AI: ${llm.model} via ${llm.host}`, model: llm.model, host: llm.host,
+    },
+    sentences: [],
+    notes: (Array.isArray(result.notes) ? result.notes : []).map((n) => `From the LLM: ${String(n).slice(0, 300)}`),
+  };
+}

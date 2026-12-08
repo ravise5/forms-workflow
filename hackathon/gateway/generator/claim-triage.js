@@ -77,7 +77,7 @@ const UNSUPPORTED = [
   { test: /\b(microsoft )?teams\b/, message: "Microsoft Teams isn't a connection type yet; use Slack or email." },
 ];
 
-function splitSentences(prompt) {
+export function splitSentences(prompt) {
   return String(prompt || '').split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
 }
 
@@ -137,6 +137,27 @@ export function extractSlots(prompt, { agents = [] } = {}) {
 }
 
 const usd = (expr) => `{{ ${expr} | usd }}`;
+
+/** The "Create Salesforce case" step. */
+export function caseStep({ connection, assess, firstAgent }) {
+  return {
+    id: 'case',
+    type: 'create_record',
+    name: 'Create Salesforce case',
+    connection,
+    object: 'Case',
+    fields: {
+      Subject: 'Auto claim #{{ run.number }}: {{ input.fullName }}',
+      Description: '{{ input.description }}',
+      Origin: 'Web form',
+      Status: 'New',
+      Outcome__c: "{{ review.data.decision | default: 'auto-approved' }}",
+      Policy_Number__c: '{{ input.policyNumber }}',
+      ...(assess ? { Estimate__c: '{{ steps.damage.output.estimate }}' } : {}),
+      ...(firstAgent ? { Fraud_Risk__c: `{{ steps.${firstAgent}.output.decision }}` } : {}),
+    },
+  };
+}
 
 /**
  * Builds the claim triage definition from slots.
@@ -345,6 +366,7 @@ export function buildDefinition(slots, {
       id: 'route',
       type: 'decision',
       name: 'Auto-approve?',
+      labels: { then: 'Auto-approve', else: slots.review ? 'Needs adjuster' : 'Hand over' },
       when: { all: conditions },
       then: approveAuto,
       else: slots.review ? [review] : fallback,
@@ -354,25 +376,7 @@ export function buildDefinition(slots, {
   } else {
     steps.push(...fallback);
   }
-  if (slots.salesforce) {
-    steps.push({
-      id: 'case',
-      type: 'create_record',
-      name: 'Create Salesforce case',
-      connection: connections.records,
-      object: 'Case',
-      fields: {
-        Subject: 'Auto claim #{{ run.number }}: {{ input.fullName }}',
-        Description: '{{ input.description }}',
-        Origin: 'Web form',
-        Status: 'New',
-        Outcome__c: "{{ review.data.decision | default: 'auto-approved' }}",
-        Policy_Number__c: '{{ input.policyNumber }}',
-        ...(slots.assess ? { Estimate__c: '{{ steps.damage.output.estimate }}' } : {}),
-        ...(firstAgent ? { Fraud_Risk__c: `{{ steps.${firstAgent}.output.decision }}` } : {}),
-      },
-    });
-  }
+  if (slots.salesforce) steps.push(caseStep({ connection: connections.records, assess: slots.assess, firstAgent }));
 
   return {
     schema: SCHEMA,

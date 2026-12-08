@@ -180,26 +180,43 @@ function compare(op, actual, expected) {
 
 /**
  * Evaluates a condition. `reasons` lists the rendered `reason` of every leaf condition that
- * failed, which explains why a decision went the way it did.
- * @returns {{result: boolean, reasons: string[]}}
+ * failed, which explains why a decision went the way it did; `checks` lists every leaf with the
+ * value it compared.
+ * @returns {{result: boolean, reasons: string[], checks: Array}}
  */
 export function evaluateCondition(condition, vars) {
   if (condition.all) {
     const results = condition.all.map((c) => evaluateCondition(c, vars));
-    return { result: results.every((r) => r.result), reasons: results.flatMap((r) => r.reasons) };
+    return {
+      result: results.every((r) => r.result),
+      reasons: results.flatMap((r) => r.reasons),
+      checks: results.flatMap((r) => r.checks),
+    };
   }
   if (condition.any) {
     const results = condition.any.map((c) => evaluateCondition(c, vars));
     const result = results.some((r) => r.result);
-    return { result, reasons: result ? [] : results.flatMap((r) => r.reasons) };
+    return { result, reasons: result ? [] : results.flatMap((r) => r.reasons), checks: results.flatMap((r) => r.checks) };
   }
   if (condition.not) {
     const inner = evaluateCondition(condition.not, vars);
-    return { result: !inner.result, reasons: inner.result ? [render(condition.reason || 'condition was true', vars)] : [] };
+    return {
+      result: !inner.result,
+      reasons: inner.result ? [render(condition.reason || 'condition was true', vars)] : [],
+      checks: inner.checks.map((c) => ({ ...c, negated: true })),
+    };
   }
-  const result = compare(condition.op, getPath(vars, condition.path), render(condition.value, vars));
+  const actual = getPath(vars, condition.path);
+  const expected = render(condition.value, vars);
+  const result = compare(condition.op, actual, expected);
   const reason = condition.reason ? render(condition.reason, vars) : `${condition.path} ${condition.op} ${JSON.stringify(condition.value)}`;
-  return { result, reasons: result ? [] : [reason] };
+  return {
+    result,
+    reasons: result ? [] : [reason],
+    checks: [{
+      path: condition.path, op: condition.op, value: expected, actual: actual ?? null, ok: result, reason: result ? null : reason,
+    }],
+  };
 }
 
 /** Returns validation errors for a condition. */

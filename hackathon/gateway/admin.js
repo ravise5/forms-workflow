@@ -12,8 +12,10 @@
  *   GET|PATCH|DELETE agents/{id}
  *   POST   agents/{id}/discover | agents/{id}/test {request}
  *   POST   automations/generate          {prompt, form, reviewFormUrl, generator}
- *   GET    automations   POST automations {name, form, prompt, definition, generationId}
- *   GET|PATCH automations/{id}
+ *   POST   automations/refine            {definition, instruction, form, generator} → new definition + changes
+ *   POST   automations/validate          {definition, form} → errors by step, requirements
+ *   GET    automations   POST automations {name, form, prompt, definition, generationId, refinementIds}
+ *   GET|PATCH automations/{id}            PATCH {name, definition, refinementIds}
  *   POST   automations/{id}/test         sample submission (multipart or JSON) → test run
  *   POST   automations/{id}/activate | automations/{id}/deactivate
  *   GET    runs?automationId=&limit=     GET runs/{submissionId}
@@ -21,8 +23,9 @@
 import { llmStatus } from '../lib/llm.js';
 import { generateSecret } from '../lib/webhooks.js';
 import {
-  checkRequirements, resolveAgentPlaceholders, validateDefinition,
+  checkRequirements, resolveAgentPlaceholders, validateDefinition, validateDefinitionDetailed,
 } from '../workflow/definition.js';
+import { diffDefinitions } from '../workflow/diff.js';
 import { normalizeFormPath } from './config.js';
 import { describeTypes } from './connections.js';
 import { describeEngines } from './engines/index.js';
@@ -140,6 +143,7 @@ export function createAdminApi({
       form: record.form || null,
       definition: record.definition || null,
       generation: record.generation || null,
+      refinements: record.refinements || [],
       requirements,
       ready: requirements.every((r) => r.ok),
       version: record.version || null,
@@ -237,6 +241,71 @@ export function createAdminApi({
     });
   }
 
+  function readFormOptional(form) {
+    return form === undefined || form === null ? { path: '/', title: '', fields: [] } : readForm(form);
+  }
+
+  async function validate(request) {
+    const body = await readJson(request);
+    const form = readFormOptional(body.form);
+    const errors = validateDefinitionDetailed(body.definition);
+    const available = await availability();
+    const requirements = errors.length ? [] : checkRequirements(
+      resolveAgentPlaceholders(body.definition, available.agents),
+      { ...available, formFields: form.fields.map((f) => f.name) },
+    );
+    return json(200, {
+      valid: !errors.length, errors, requirements, ready: !errors.length && requirements.every((r) => r.ok),
+    });
+  }
+
+  async function refine(request) {
+    const body = await readJson(request);
+    const form = readFormOptional(body.form);
+    const errors = validateDefinition(body.definition);
+    if (errors.length) {
+      throw new HttpError(400, 'invalid_definition', `Fix the workflow before refining it: ${errors.slice(0, 3).join('; ')}`, { errors });
+    }
+    const available = await availability();
+    const result = await generator.refine({
+      definition: body.definition,
+      instruction: body.instruction,
+      generator: body.generator,
+      form,
+      agents: available.agents.map((a) => ({
+        id: a.id, name: a.name, description: a.description, tool: a.tool, task: a.tool || 'invoke',
+      })),
+      connections: available.connections,
+    });
+    const changes = diffDefinitions(body.definition, result.definition);
+    const refinementId = randomId('ref', 12);
+    await store.put(`refinement:${refinementId}`, {
+      id: refinementId,
+      instruction: body.instruction,
+      refinedBy: result.refinedBy,
+      changed: changes.steps.length + changes.general.length,
+      definitionHash: await hashDefinition(result.definition),
+      createdAt: iso(now()),
+    });
+    return json(200, {
+      refinementId,
+      ...result,
+      changes,
+      requirements: checkRequirements(result.definition, { ...available, formFields: form.fields.map((f) => f.name) }),
+    });
+  }
+
+  /** Refinements applied before saving, as recorded by the gateway (labels are never client-set). */
+  async function readRefinements(ids) {
+    if (ids === undefined) return [];
+    if (!Array.isArray(ids) || ids.length > 50) throw new HttpError(400, 'invalid_body', 'refinementIds must be a list');
+    const found = await Promise.all(ids.map((id) => (typeof id === 'string' ? store.get(`refinement:${id}`) : null)));
+    if (found.some((r) => !r)) throw new HttpError(400, 'invalid_body', 'Unknown refinementId');
+    return found.map((r) => ({
+      id: r.id, instruction: r.instruction, refinedBy: r.refinedBy, changed: r.changed, at: r.createdAt,
+    }));
+  }
+
   async function readDefinition(definition) {
     const errors = validateDefinition(definition);
     if (errors.length) throw new HttpError(400, 'invalid_definition', `The workflow is invalid: ${errors.slice(0, 3).join('; ')}`, { errors });
@@ -250,6 +319,7 @@ export function createAdminApi({
     const definition = await readDefinition(body.definition);
     const generation = body.generationId ? await store.get(`generation:${body.generationId}`) : null;
     if (body.generationId && !generation) throw new HttpError(400, 'invalid_body', 'Unknown generationId');
+    const refinements = await readRefinements(body.refinementIds);
     const at = iso(now());
     const record = {
       id: randomId('auto', 10),
@@ -264,6 +334,7 @@ export function createAdminApi({
       // set by the gateway, never by the client, so the label can't misrepresent the generator
       generatedBy: generation?.generatedBy || { type: 'manual', label: 'Written by hand' },
       generation: generation ? { id: generation.id, sentences: generation.sentences, notes: generation.notes } : null,
+      refinements,
       edited: generation ? (await hashDefinition(body.definition)) !== generation.definitionHash : false,
       version: 1,
       createdBy: user.name,
@@ -284,6 +355,8 @@ export function createAdminApi({
       changes.definition = await readDefinition(body.definition);
       changes.edited = record.edited || JSON.stringify(body.definition) !== JSON.stringify(record.definition);
       changes.version = (record.version || 1) + 1;
+      const refinements = await readRefinements(body.refinementIds);
+      if (refinements.length) changes.refinements = [...(record.refinements || []), ...refinements].slice(-50);
     }
     const candidate = {
       ...record, ...changes, updatedAt: iso(now()), updatedBy: user.name,
@@ -381,9 +454,10 @@ export function createAdminApi({
     const names = Object.fromEntries((await automations.list()).map((a) => [a.id, a.name || a.id]));
     let engineRun = null;
     let engineError = null;
+    let ranDefinition = null;
     if (submission.executionRef) {
       try {
-        engineRun = await engine.getRun(submission.executionRef);
+        ({ definition: ranDefinition = null, ...engineRun } = await engine.getRun(submission.executionRef));
       } catch (e) {
         engineError = e.message;
       }
@@ -396,6 +470,8 @@ export function createAdminApi({
     ]);
     return json(200, {
       ...summarizeRun(submission, names),
+      // the definition the engine ran (local engine), else the automation's current one
+      definition: ranDefinition || automation?.definition || null,
       data: rest.data,
       outputs: rest.outputs,
       history: rest.history,
@@ -478,6 +554,8 @@ export function createAdminApi({
         return json(200, { automations: records.map((r) => summarize(r, stats)) });
       }
       if (is('POST', 2) && id === 'generate') return generate(request);
+      if (is('POST', 2) && id === 'refine') return refine(request);
+      if (is('POST', 2) && id === 'validate') return validate(request);
       if (is('POST', 1)) return createAutomation(request, user);
       if (is('GET', 2)) {
         const record = await automations.getRecord(id);

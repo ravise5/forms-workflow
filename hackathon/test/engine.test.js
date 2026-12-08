@@ -94,3 +94,22 @@ test('runs only signed events for active workflows, and calls the gateway with t
   });
   assert.equal(resumed.status, 409);
 });
+
+test('runs show the definition version they executed, also for workflows stored before versions were kept', async () => {
+  const { engine, admin, state } = await setup();
+  const spec = {
+    definition, webhookSecret: WEBHOOK_SECRET, engineKey: 'engine-key-123', gatewayUrl: 'https://gw.test',
+  };
+  await admin('PUT', 'workflows/wf_1', spec);
+  delete state.workflows.wf_1.definitions; // as stored by an older engine
+  await admin('POST', 'workflows/wf_1/activate');
+  const { executionId } = await (await webhook(engine, 'wf_1')).json();
+  await new Promise((resolve) => { setTimeout(resolve, 50); });
+  const changed = structuredClone(definition);
+  changed.steps[0].name = 'Version 2';
+  await admin('PUT', 'workflows/wf_1', { definition: changed });
+  const run = await (await admin('GET', `runs/${executionId}`)).json();
+  assert.equal(run.version, 1);
+  assert.equal(run.definition.steps[0].name, 'Mark as processing');
+  assert.equal(run.steps.find((s) => s.stepId === 'route').branch, 'then');
+});

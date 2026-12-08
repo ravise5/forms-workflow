@@ -12,8 +12,16 @@ const log = createLogger('gateway');
 const port = Number(process.env.GATEWAY_PORT || 8787);
 const configPath = resolve(HACKATHON_DIR, process.env.AUTOMATIONS_CONFIG || 'config/automations.json');
 
+const config = JSON.parse(readFileSync(configPath, 'utf8'));
+// "workflow": the definition the engine runs for a config automation, shown read-only in the app
+Object.values(config.automations || {}).forEach((automation) => {
+  if (typeof automation.workflow === 'string') {
+    automation.definition = JSON.parse(readFileSync(resolve(HACKATHON_DIR, automation.workflow), 'utf8'));
+  }
+});
+
 const gateway = await createGateway({
-  config: JSON.parse(readFileSync(configPath, 'utf8')),
+  config,
   store: new FileStore(resolve(HACKATHON_DIR, process.env.GATEWAY_DATA_DIR || '.data')),
   env: process.env,
   log,

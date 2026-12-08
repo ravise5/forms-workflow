@@ -19,6 +19,9 @@ import { own } from '../lib/own.js';
 const clean = (value) => Object.fromEntries(Object.entries(value)
   .filter(([, v]) => v !== undefined && v !== null && v !== ''));
 
+// resume links are bearer links to the review form: keep them out of run traces
+const maskLink = (url) => String(url ?? '').replace(/([?&]resume=)[^&#]+/, '$1••••');
+
 const short = (text, max = 160) => {
   const s = String(text ?? '');
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
@@ -35,33 +38,43 @@ const EXECUTORS = {
     const target = step.submission ? render(step.submission, vars) : vars.submission.submissionId;
     const publicMessage = render(step.publicMessage, vars);
     const outputs = step.outputs ? render(step.outputs, vars) : undefined;
-    await deps.updateSubmission(target, clean({ status: step.status, publicMessage, outputs }));
-    return { detail: `${step.status}${publicMessage ? `: ${publicMessage}` : ''}` };
+    const patch = clean({ status: step.status, publicMessage, outputs });
+    await deps.updateSubmission(target, patch);
+    return { detail: `${step.status}${publicMessage ? `: ${publicMessage}` : ''}`, input: { submission: target, ...patch } };
   },
 
   async ai_assess(step, ctx) {
     const { vars, deps } = ctx;
     const attachments = render(step.attachments, vars);
-    const result = await deps.assess({
+    const request = {
       task: step.task,
       instructions: render(step.instructions, vars),
       input: render(step.input || {}, vars),
       attachments: Array.isArray(attachments) ? attachments : [],
       mode: step.mode || 'auto',
-    });
+    };
+    const result = await deps.assess(request);
     vars.steps[step.id] = result;
-    return { detail: result.output?.summary || JSON.stringify(result.output), source: result.source };
+    return {
+      detail: result.output?.summary || JSON.stringify(result.output),
+      source: result.source,
+      input: { ...request, attachments: request.attachments.map((a) => a?.name).filter(Boolean) },
+      output: result.output,
+    };
   },
 
   async lookup(step, ctx) {
     const { vars, deps } = ctx;
-    const result = await deps.lookup(step.table, render(step.key, vars));
+    const key = render(step.key, vars);
+    const result = await deps.lookup(step.table, key);
     vars.steps[step.id] = result;
     const { output } = result;
     const detail = output.found
       ? Object.entries(output).filter(([k]) => k !== 'found').map(([k, v]) => `${k}: ${v}`).join(', ')
       : 'not found';
-    return { detail, source: result.source };
+    return {
+      detail, source: result.source, input: { table: step.table, key }, output,
+    };
   },
 
   async agent(step, ctx) {
@@ -85,14 +98,25 @@ const EXECUTORS = {
     return {
       detail: `${response.decision} (${response.confidence}): ${response.summary}`,
       source: { type: 'agent', label: `Agent ${step.agentName || step.agent}` },
+      input: {
+        ...request,
+        submission: { ...request.submission, attachments: request.submission.attachments.map((a) => a.name) },
+      },
+      output: response,
     };
   },
 
   async decision(step, ctx) {
-    const { result, reasons } = evaluateCondition(step.when, ctx.vars);
+    const { result, reasons, checks } = evaluateCondition(step.when, ctx.vars);
     ctx.vars.steps[step.id] = { output: { result, reasons } };
     const detail = result ? 'yes' : `no: ${reasons.join('; ')}`;
-    return { detail, branch: result ? step.then : (step.else || []) };
+    return {
+      detail,
+      next: result ? step.then : (step.else || []),
+      branch: result ? 'then' : 'else',
+      input: { checks },
+      output: { result, reasons },
+    };
   },
 
   async human_review(step, ctx) {
@@ -109,6 +133,10 @@ const EXECUTORS = {
     return {
       detail: `Waiting for ${step.assignee || 'a reviewer'} (link sent via ${notify.connection})`,
       waiting: { step, continuation: [] },
+      input: {
+        form: render(step.form, vars), assignee: step.assignee, prefill, notify: { ...notify, link: maskLink(link.url) },
+      },
+      output: { link: maskLink(link.url), expiresAt: link.expiresAt },
     };
   },
 
@@ -121,18 +149,27 @@ const EXECUTORS = {
       submissionId: vars.submission.submissionId, ...message,
     }));
     vars.steps[step.id] = { output: result || {} };
-    return { detail: `${step.connection}: ${short(message.subject || message.text, 100)}` };
+    return {
+      detail: `${step.connection}: ${short(message.subject || message.text, 100)}`,
+      input: { connection: step.connection, ...clean(message) },
+      output: result || {},
+    };
   },
 
   async create_record(step, ctx) {
     const { vars, deps } = ctx;
+    const fields = clean(render(step.fields, vars));
     const result = await deps.connectionAction(step.connection, 'create_record', {
       submissionId: vars.submission.submissionId,
       object: step.object,
-      fields: clean(render(step.fields, vars)),
+      fields,
     });
     vars.steps[step.id] = { output: result };
-    return { detail: `${step.connection}: ${step.object} ${result?.id || ''}`.trim() };
+    return {
+      detail: `${step.connection}: ${step.object} ${result?.id || ''}`.trim(),
+      input: { connection: step.connection, object: step.object, fields },
+      output: result,
+    };
   },
 };
 
@@ -148,7 +185,9 @@ async function executeStep(step, ctx) {
     if (!execute) throw new Error(`Unknown step type "${step.type}"`);
     outcome = await execute(step, ctx);
   } catch (e) {
-    Object.assign(entry, { status: 'failed', detail: short(e.message, 400), durationMs: Date.now() - started });
+    Object.assign(entry, {
+      status: 'failed', detail: short(e.message, 400), durationMs: Date.now() - started, finishedAt: new Date().toISOString(),
+    });
     ctx.trace(entry);
     throw e;
   }
@@ -156,12 +195,16 @@ async function executeStep(step, ctx) {
     status: outcome.waiting ? 'waiting' : 'ok',
     detail: short(outcome.detail, 400),
     ...(outcome.source && { source: outcome.source }),
+    ...(outcome.branch && { branch: outcome.branch }),
+    ...(outcome.input !== undefined && { input: outcome.input }),
+    ...(outcome.output !== undefined && { output: outcome.output }),
     durationMs: Date.now() - started,
+    ...(!outcome.waiting && { finishedAt: new Date().toISOString() }),
   });
   ctx.trace(entry);
   if (outcome.waiting) return { waiting: outcome.waiting };
   // eslint-disable-next-line no-use-before-define
-  if (outcome.branch) return executeSteps(outcome.branch, ctx);
+  if (outcome.next) return executeSteps(outcome.next, ctx);
   return {};
 }
 
@@ -244,14 +287,21 @@ export async function resumeRun({
   const review = { submissionId: event.data.submissionId, data: event.data.data || {} };
   run.vars.review = review;
   const ctx = context(run, deps, onTrace);
-  const decision = review.data[step.decisionField || 'decision'];
+  const decision = own(review.data, step.decisionField || 'decision');
+  const matched = Array.isArray(own(step.on, decision));
+  const waitingEntry = [...run.steps].reverse().find((s) => s.stepId === step.id && s.status === 'waiting');
   const entry = {
     stepId: step.id,
     type: 'human_review',
     name: `${step.name || step.id}: decision received`,
     status: 'ok',
     at: new Date().toISOString(),
+    finishedAt: new Date().toISOString(),
     detail: `${decision ?? 'no decision'}${review.data.adjusterNotes ? `: ${short(review.data.adjusterNotes, 200)}` : ''}`,
+    branch: matched ? `on.${decision}` : 'otherwise',
+    input: { review: review.submissionId, decision: decision ?? null },
+    output: review.data,
+    ...(waitingEntry && { waitedMs: Date.now() - Date.parse(waitingEntry.at) }),
   };
   ctx.trace(entry);
   try {
@@ -265,7 +315,7 @@ export async function resumeRun({
     run.error = e.message;
     return run;
   }
-  const branch = (step.on || {})[decision] || step.otherwise || [];
+  const branch = matched ? own(step.on, decision) : (step.otherwise || []);
   run.waiting = null;
   return drive(run, [...branch, ...continuation], ctx);
 }

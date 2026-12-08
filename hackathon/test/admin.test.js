@@ -252,3 +252,83 @@ test('the LLM generator is used when configured, and falls back honestly', async
   assert.match(fallback.generatedBy.fallbackReason, /unknown agent "agt_invented"/);
   assert.match(fallback.notes[0], /so the rule-based template was used/);
 });
+
+test('validates edited workflows and reports problems by step', async () => {
+  const { call } = await setup();
+  await connect(call);
+  const { body: generated } = await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
+  const ok = await call('POST', 'automations/validate', { definition: generated.definition, form: DEMO_FORM });
+  assert.deepEqual([ok.status, ok.body.valid, ok.body.errors], [200, true, []]);
+  assert.ok(ok.body.requirements.some((r) => r.kind === 'agent' && !r.ok), 'the fraud agent is not registered in this test');
+
+  const moved = structuredClone(generated.definition);
+  const [damage] = moved.steps.splice(1, 1);
+  moved.steps.push(damage);
+  const bad = await call('POST', 'automations/validate', { definition: moved, form: DEMO_FORM });
+  assert.equal(bad.body.valid, false);
+  assert.ok(bad.body.errors.some((e) => e.stepId === 'route' && /uses step "damage" before it runs/.test(e.message)));
+  assert.deepEqual(bad.body.requirements, []);
+  // saving runs the same check
+  const { status, body } = await call('POST', 'automations', {
+    name: 'Claims', form: DEMO_FORM, definition: moved, generationId: generated.generationId,
+  });
+  assert.equal(status, 400);
+  assert.match(body.message, /before it runs/);
+});
+
+test('refines a workflow, shows what changed and records who refined it', async () => {
+  const { call } = await setup();
+  await connect(call);
+  const { body: generated } = await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
+  const { status, body: refined } = await call('POST', 'automations/refine', {
+    definition: generated.definition, instruction: 'Auto-approve under $1,500 instead.', form: DEMO_FORM,
+  });
+  assert.equal(status, 200);
+  assert.equal(refined.refinedBy.label, 'Rule-based refiner (no AI)');
+  assert.deepEqual(refined.changes.steps.map((c) => [c.stepId, c.kinds, c.settings?.[0]]), [
+    ['route', ['changed'], { path: 'when.all[0].value', before: '2000', after: '1500' }],
+  ]);
+  assert.match(refined.refinementId, /^ref_/);
+
+  // the client can't relabel a refinement; the gateway records its own
+  const { body: draft } = await call('POST', 'automations', {
+    name: 'Claims',
+    form: DEMO_FORM,
+    definition: refined.definition,
+    generationId: generated.generationId,
+    refinementIds: [refined.refinementId],
+    refinements: [{ refinedBy: { type: 'llm', label: 'AI' } }],
+  });
+  assert.equal(draft.edited, true);
+  assert.deepEqual(draft.refinements.map((r) => [r.instruction, r.refinedBy.type, r.changed]), [['Auto-approve under $1,500 instead.', 'rules', 1]]);
+  assert.equal((await call('POST', 'automations', {
+    name: 'Claims', form: DEMO_FORM, definition: refined.definition, refinementIds: ['ref_made_up'],
+  })).status, 400);
+
+  const invalid = structuredClone(generated.definition);
+  invalid.steps[0].status = 'DONE';
+  const rejected = await call('POST', 'automations/refine', { definition: invalid, instruction: 'Auto-approve under $1,500.' });
+  assert.equal(rejected.status, 400);
+  assert.match(rejected.body.message, /Fix the workflow before refining it/);
+});
+
+test('run details include the workflow definition for the diagram', async () => {
+  const { call, gateway } = await setup();
+  await connect(call);
+  const { body: generated } = await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
+  const { body: draft } = await call('POST', 'automations', {
+    name: 'Claims', form: DEMO_FORM, definition: generated.definition, generationId: generated.generationId,
+  });
+  await call('POST', 'agents', {
+    name: 'Acme Fraud Check', protocol: 'mcp', url: 'https://acme.test/mcp', auth: { type: 'bearer' }, credential: ACME_KEY,
+  });
+  await call('PATCH', `automations/${draft.id}`, { definition: draft.definition });
+  const form = new FormData();
+  form.append('data', JSON.stringify({ policyNumber: 'P-88231', description: 'bumper', email: 'm@e.test' }));
+  const { body: testRun } = await call('POST', `automations/${draft.id}/test`, null, { form });
+  assert.ok(gateway);
+  const { body: run } = await call('GET', `runs/${testRun.submissionId}`);
+  assert.equal(run.definition.steps.find((s) => s.id === 'route').type, 'decision');
+  assert.equal(run.engineRun.status, 'waiting');
+  assert.equal(run.engineRun.definition, undefined, 'sent once, at the top level');
+});

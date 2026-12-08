@@ -19,6 +19,7 @@ import { resumeRun, startRun } from './interpreter.js';
 
 const MAX_RUNS = 300;
 const MAX_SEEN = 500;
+const MAX_VERSIONS = 20;
 
 class EngineError extends Error {
   constructor(status, code, message) {
@@ -55,12 +56,20 @@ function summarizeRun(run) {
   };
 }
 
-function publicRun(run) {
+function publicRun(run, definition) {
   return {
     ...summarizeRun(run),
+    version: run.version || null,
     waitingFor: run.waiting ? { stepId: run.waiting.step.id, name: run.waiting.step.name } : null,
     steps: run.steps,
+    definition: definition || null,
   };
+}
+
+/** The definition a run executed: its workflow version, or the current one for older runs. */
+function definitionOf(workflow, run) {
+  if (!workflow) return null;
+  return own(workflow.definitions, String(run.version)) || workflow.definition;
 }
 
 /**
@@ -166,6 +175,7 @@ export async function createEngine({
         number: state.counter,
         workflowId: workflow.id,
         workflowName: workflow.name,
+        version: workflow.version || 1,
         test: test || Boolean(event.data.test),
         status: 'running',
         startedAt: new Date().toISOString(),
@@ -234,14 +244,21 @@ export async function createEngine({
       throw new EngineError(400, 'missing_secrets', 'webhookSecret and engineKey are required for a new workflow');
     }
     const now = new Date().toISOString();
+    const version = (existing?.version || 0) + 1;
+    // keep earlier versions so older runs can show the definition they executed
+    const earlier = { ...(existing?.definitions || {}) };
+    // workflows stored before versions were kept only have their current definition
+    if (existing && !own(earlier, String(existing.version))) earlier[String(existing.version)] = existing.definition;
+    const kept = Object.entries(earlier).sort(([a], [b]) => Number(b) - Number(a)).slice(0, MAX_VERSIONS - 1);
     const workflow = {
       id,
       name: body.name || body.definition.name,
       automationId: body.automationId || existing?.automationId || null,
       gatewayUrl: body.gatewayUrl || existing?.gatewayUrl,
       definition: body.definition,
+      definitions: Object.fromEntries([[String(version), body.definition], ...kept]),
       active: existing?.active || false,
-      version: (existing?.version || 0) + 1,
+      version,
       secrets: existing?.secrets,
       seen: existing?.seen || [],
       createdAt: existing?.createdAt || now,
@@ -308,7 +325,8 @@ export async function createEngine({
       if (id) {
         const run = state.runs.find((r) => r.id === id);
         if (!run) throw new EngineError(404, 'run_not_found', 'Run not found');
-        return json(200, publicRun(run));
+        const workflow = staticWorkflow?.id === run.workflowId ? staticWorkflow : own(state.workflows, run.workflowId);
+        return json(200, publicRun(run, definitionOf(workflow, run)));
       }
       const workflowId = url.searchParams.get('workflowId');
       const limit = Math.min(Number(url.searchParams.get('limit') || 50), MAX_RUNS);

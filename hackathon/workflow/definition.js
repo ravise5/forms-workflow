@@ -10,9 +10,10 @@
  * }
  *
  * Step types: update_status, ai_assess, lookup, agent, decision, human_review, notify,
- * create_record. `decision` has `then`/`else` step lists; `human_review` pauses the run until the
- * review form is submitted and continues with `on[<decision>]` (or `otherwise`), then with the
- * steps after it. Values may use the expression language in lib/expressions.js.
+ * create_record. `decision` has `then`/`else` step lists (and optional display `labels`:
+ * {then, else}); `human_review` pauses the run until the review form is submitted and continues
+ * with `on[<decision>]` (or `otherwise`), then with the steps after it. Values may use the
+ * expression language in lib/expressions.js.
  */
 import {
   checkCondition, checkExpression, listExpressions,
@@ -81,15 +82,30 @@ export function collectReferences(definition) {
   return { agents, connections: [...connections], inputs: Object.keys(definition?.inputs || {}) };
 }
 
+function checkReference(root, name, where, known) {
+  if (root === 'input' && !known.inputs.has(name)) return [`${where}: unknown input "${name}"`];
+  if (root !== 'steps') return [];
+  if (!known.steps.has(name)) return [`${where}: unknown step "${name}"`];
+  if (known.available && !known.available.has(name)) return [`${where}: uses step "${name}" before it runs`];
+  return [];
+}
+
 function checkTemplates(value, where, known) {
   return listExpressions(value).flatMap((expression) => {
     const errors = checkExpression(expression).map((e) => `${where}: ${e}`);
     [...expression.matchAll(/\b(input|steps)\.([\w$-]+)/g)].forEach(([, root, name]) => {
-      if (root === 'input' && !known.inputs.has(name)) errors.push(`${where}: unknown input "${name}"`);
-      if (root === 'steps' && !known.steps.has(name)) errors.push(`${where}: unknown step "${name}"`);
+      errors.push(...checkReference(root, name, where, known));
     });
     return errors;
   });
+}
+
+function conditionPaths(condition) {
+  if (!condition || typeof condition !== 'object') return [];
+  const list = condition.all || condition.any;
+  if (Array.isArray(list)) return list.flatMap(conditionPaths);
+  if (condition.not) return conditionPaths(condition.not);
+  return typeof condition.path === 'string' ? [condition.path] : [];
 }
 
 function checkStep(step, where, known) {
@@ -114,8 +130,16 @@ function checkStep(step, where, known) {
       if (!step.agent && !step.agentName) errors.push(`${where} (${step.id}): "agent" (an agent id) is required`);
       break;
     case 'decision':
+      if (step.labels !== undefined && (typeof step.labels !== 'object' || step.labels === null || Array.isArray(step.labels)
+        || ['then', 'else'].some((k) => step.labels[k] !== undefined && typeof step.labels[k] !== 'string'))) {
+        errors.push(`${where}: labels must be {"then": text, "else": text}`);
+      }
       errors.push(...checkCondition(when, `${where}.when`));
       if (when) errors.push(...checkTemplates(when, `${where}.when`, known));
+      conditionPaths(when).forEach((path) => {
+        const [root, name] = path.split('.');
+        if (name) errors.push(...checkReference(root, name, `${where}.when`, known));
+      });
       if (!Array.isArray(thenSteps)) errors.push(`${where}: "then" must be a list of steps`);
       if (elseSteps !== undefined && !Array.isArray(elseSteps)) errors.push(`${where}: "else" must be a list of steps`);
       break;
@@ -136,45 +160,73 @@ function checkStep(step, where, known) {
 }
 
 /**
- * Validates a definition's structure and expressions. Agent placeholders (an agent step with
- * `agentName` but no `agent` id) are valid here; they show up as unmet requirements.
- * @returns {string[]} Errors; empty when valid
+ * Validates a definition and says which step each error belongs to.
+ * @returns {Array<{message: string, stepId: string|null}>} Errors; empty when valid
  */
-export function validateDefinition(definition) {
-  if (!definition || typeof definition !== 'object' || Array.isArray(definition)) return ['Definition must be an object'];
+export function validateDefinitionDetailed(definition) {
+  if (!definition || typeof definition !== 'object' || Array.isArray(definition)) return [{ message: 'Definition must be an object', stepId: null }];
   const errors = [];
-  if (definition.schema !== SCHEMA) errors.push(`schema must be "${SCHEMA}"`);
-  if (typeof definition.name !== 'string' || !definition.name.trim()) errors.push('name is required');
+  const seen = new Set();
+  const add = (message, stepId) => {
+    if (seen.has(`${stepId}\n${message}`)) return;
+    seen.add(`${stepId}\n${message}`);
+    errors.push({ message, stepId });
+  };
+  const stepErrors = (stepId, messages) => messages.forEach((message) => add(message, stepId));
+  const general = (message) => add(message, null);
+  if (definition.schema !== SCHEMA) general(`schema must be "${SCHEMA}"`);
+  if (typeof definition.name !== 'string' || !definition.name.trim()) general('name is required');
   const inputs = definition.inputs || {};
   if (typeof inputs !== 'object' || Array.isArray(inputs)) {
-    errors.push('inputs must be an object');
+    general('inputs must be an object');
   } else {
     Object.entries(inputs).forEach(([name, input]) => {
-      if (!ID.test(name)) errors.push(`input "${name}": invalid name`);
-      if (input?.field !== null && typeof input?.field !== 'string') errors.push(`input "${name}": field must be a form field name or null`);
+      if (!ID.test(name)) general(`input "${name}": invalid name`);
+      if (input?.field !== null && typeof input?.field !== 'string') general(`input "${name}": field must be a form field name or null`);
     });
   }
   if (!Array.isArray(definition.steps) || !definition.steps.length) {
-    return [...errors, 'steps must be a non-empty list'];
+    general('steps must be a non-empty list');
+    return errors;
   }
   const known = { inputs: new Set(Object.keys(inputs)), steps: new Set() };
   let count = 0;
   walkSteps(definition.steps, (step, { depth, path }) => {
     count += 1;
     if (!step || typeof step !== 'object') {
-      errors.push(`${path}: step must be an object`);
+      general(`${path}: step must be an object`);
       return;
     }
-    if (!ID.test(step.id || '')) errors.push(`${path}: id must be letters, digits or _`);
-    else if (known.steps.has(step.id)) errors.push(`${path}: duplicate step id "${step.id}"`);
+    const stepId = typeof step.id === 'string' ? step.id : null;
+    if (!ID.test(step.id || '')) stepErrors(stepId, [`${path}: id must be letters, digits or _`]);
+    else if (known.steps.has(step.id)) stepErrors(stepId, [`${path}: duplicate step id "${step.id}"`]);
     else known.steps.add(step.id);
-    if (depth >= MAX_DEPTH) errors.push(`${path}: steps are nested too deeply`);
+    if (depth >= MAX_DEPTH) stepErrors(stepId, [`${path}: steps are nested too deeply`]);
   });
-  if (count > MAX_STEPS) errors.push(`at most ${MAX_STEPS} steps are allowed`);
-  walkSteps(definition.steps, (step, { path }) => {
-    if (step && typeof step === 'object') errors.push(...checkStep(step, path, known));
+  if (count > MAX_STEPS) general(`at most ${MAX_STEPS} steps are allowed`);
+  // steps can only use outputs of steps that run before them: earlier steps, the enclosing
+  // step (in its branches) and anything nested in earlier steps (which may have run)
+  const check = (list, available, path) => list.forEach((step, index) => {
+    const here = `${path}[${index}]`;
+    if (!step || typeof step !== 'object') return;
+    stepErrors(typeof step.id === 'string' ? step.id : null, checkStep(step, here, { ...known, available }));
+    // branches exclude each other: each starts from what ran before the step
+    childLists(step).forEach(([name, children]) => {
+      if (Array.isArray(children)) check(children, new Set([...available, step.id]), `${here}.${name}`);
+    });
+    walkSteps([step], (s) => available.add(s?.id));
   });
+  check(definition.steps, new Set(), 'steps');
   return errors;
+}
+
+/**
+ * Validates a definition's structure and expressions. Agent placeholders (an agent step with
+ * `agentName` but no `agent` id) are valid here; they show up as unmet requirements.
+ * @returns {string[]} Errors; empty when valid
+ */
+export function validateDefinition(definition) {
+  return validateDefinitionDetailed(definition).map((e) => e.message);
 }
 
 /**

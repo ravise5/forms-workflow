@@ -88,5 +88,16 @@ in `hackathon/README.md`.
 (DA App SDK) that creates automations from a plain-language description, registers agents, stores
 connection credentials (write-only, through the gateway's admin API) and shows runs. Activating an
 automation writes only `fd:submit.workflow.automationId` (and `actionName: workflow`) into the form
-definition. Without the SDK (page opened directly) it runs in local mode against the hackathon
+definition.
+
+Workflows are shown as a flow diagram (`views/diagram.js`: dependency-free auto-layout, DOM nodes
+over an SVG edge layer, labeled branches that merge back). In the wizard's review step it's
+editable (`views/workflow-editor.js`, `views/step-editor.js`): select a step to edit it in a side
+panel, add/move/delete steps, refine with a follow-up instruction (`POST admin/automations/refine`,
+which returns a step-level diff). Edits are pure functions on the definition
+(`views/workflow-edit.js`), validated by the gateway (`POST admin/automations/validate`) before
+save. In Runs (and the wizard's test step) the engine's trace is overlaid on the diagram: per-step
+state, the path taken, and step inputs, outputs and durations; it polls while the run is live.
+Labels stay honest: assessment steps say "rules (no AI)" unless an LLM is configured, and generated
+or refined workflows say whether rules or an LLM produced them. Without the SDK (page opened directly) it runs in local mode against the hackathon
 gateway; see `hackathon/README.md`.

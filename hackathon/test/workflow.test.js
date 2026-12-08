@@ -5,7 +5,7 @@ import {
   checkExpression, evaluateCondition, render,
 } from '../lib/expressions.js';
 import {
-  checkRequirements, resolveAgentPlaceholders, validateDefinition,
+  checkRequirements, resolveAgentPlaceholders, validateDefinition, validateDefinitionDetailed,
 } from '../workflow/definition.js';
 import { generateFromTemplate } from '../gateway/generator/claim-triage.js';
 import { DEMO_FORM, DEMO_PROMPT, STATIC_AGENT } from '../gateway/generator/demo.js';
@@ -59,7 +59,9 @@ test('conditions explain why they failed', () => {
       { path: 'steps.fraud.output.nextAction', op: 'eq', value: 'continue' },
     ],
   };
-  assert.deepEqual(evaluateCondition(condition, vars), { result: false, reasons: ['estimate $3,400 is too high'] });
+  const { result, reasons, checks } = evaluateCondition(condition, vars);
+  assert.deepEqual({ result, reasons }, { result: false, reasons: ['estimate $3,400 is too high'] });
+  assert.deepEqual(checks.map(({ actual, ok }) => ({ actual, ok })), [{ actual: 3400, ok: false }, { actual: 'continue', ok: true }]);
 });
 
 test('the rule-based template reproduces the committed claims workflow', () => {
@@ -102,3 +104,81 @@ test('validation rejects unknown references and bad steps', () => {
   assert.ok(errors.some((e) => /duplicate step id "start"/.test(e)));
   assert.ok(errors.some((e) => /unknown step type "teleport"/.test(e)));
 });
+
+function describeEdits() {
+  const errorsFor = (definition) => validateDefinitionDetailed(definition);
+
+  test('edits: moving a step after the steps that use its output is reported on those steps', () => {
+    const definition = claims();
+    const [damage] = definition.steps.splice(1, 1);
+    definition.steps.splice(4, 0, damage); // after the decision that uses its estimate
+    const errors = errorsFor(definition);
+    const route = errors.filter((e) => e.stepId === 'route').map((e) => e.message);
+    assert.ok(route.some((m) => /steps\[3\]\.when: uses step "damage" before it runs/.test(m)), route.join('\n'));
+    assert.ok(errors.some((e) => e.stepId === 'acme_fraud_check' && /uses step "damage" before it runs/.test(e.message)));
+    assert.ok(errors.some((e) => e.stepId === 'review' && /uses step "damage" before it runs/.test(e.message)));
+    assert.ok(!errors.some((e) => e.stepId === 'damage'), 'the moved step itself is fine');
+  });
+
+  test('edits: each problem is reported once per step', () => {
+    const definition = claims();
+    definition.steps.splice(1, 1); // remove the assessment that several fields of a step use
+    const errors = errorsFor(definition);
+    const keys = errors.map((e) => `${e.stepId}|${e.message}`);
+    assert.equal(new Set(keys).size, keys.length);
+    assert.ok(errors.some((e) => e.stepId === 'review' && /unknown step "damage"/.test(e.message)));
+  });
+
+  test('edits: steps in a branch may use the step that owns the branch and earlier branches', () => {
+    const definition = claims();
+    const review = definition.steps.find((s) => s.id === 'route').else[0];
+    review.on.approve[0].publicMessage = 'Reviewed via {{ steps.review.output.link }} after {{ steps.route.output.result }}';
+    definition.steps.push({
+      id: 'after', type: 'update_status', status: 'COMPLETED', publicMessage: '{{ steps.approve_auto.output.status | default: \'n/a\' }}',
+    });
+    assert.deepEqual(errorsFor(definition), []);
+  });
+
+  test('edits: a branch cannot use steps of another branch of the same step', () => {
+    const definition = claims();
+    const route = definition.steps.find((s) => s.id === 'route');
+    route.else[0].on.reject[0].publicMessage = '{{ steps.approve_review.output.status }}';
+    route.else[0].publicMessage = '{{ steps.approve_auto.output.status }}';
+    route.else.push({
+      id: 'check_auto', type: 'decision', when: { path: 'steps.email_auto.output.id', op: 'exists' }, then: [],
+    });
+    const errors = errorsFor(definition);
+    assert.ok(errors.some((e) => e.stepId === 'reject_review' && /uses step "approve_review" before it runs/.test(e.message)));
+    assert.ok(errors.some((e) => e.stepId === 'review' && /uses step "approve_auto" before it runs/.test(e.message)));
+    assert.ok(errors.some((e) => e.stepId === 'check_auto' && /uses step "email_auto" before it runs/.test(e.message)));
+  });
+
+  test('edits: a step cannot use its own output or a later step', () => {
+    const definition = claims();
+    definition.steps[0].publicMessage = '{{ steps.start.output.x }} {{ steps.policy.output.status }}';
+    const messages = errorsFor(definition).filter((e) => e.stepId === 'start').map((e) => e.message);
+    assert.equal(messages.length, 2);
+    assert.ok(messages.every((m) => /before it runs/.test(m)));
+  });
+
+  test('edits: decision conditions and branch labels are checked', () => {
+    const definition = claims();
+    const route = definition.steps.find((s) => s.id === 'route');
+    route.when.all[0].path = 'steps.nope.output.estimate';
+    route.when.all[1].op = 'approximately';
+    route.labels = { then: 5 };
+    const messages = errorsFor(definition).filter((e) => e.stepId === 'route').map((e) => e.message);
+    assert.ok(messages.some((m) => /unknown step "nope"/.test(m)));
+    assert.ok(messages.some((m) => /op/.test(m)));
+    assert.ok(messages.some((m) => /labels must be/.test(m)));
+  });
+
+  test('edits: a renamed id that collides, and an empty workflow, are rejected', () => {
+    const definition = claims();
+    definition.steps[2].id = 'damage';
+    assert.ok(errorsFor(definition).some((e) => e.stepId === 'damage' && /duplicate step id "damage"/.test(e.message)));
+    assert.deepEqual(errorsFor({ ...claims(), steps: [] }).map((e) => [e.stepId, e.message]), [[null, 'steps must be a non-empty list']]);
+  });
+}
+
+describeEdits();

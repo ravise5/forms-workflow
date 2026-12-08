@@ -1,0 +1,301 @@
+// Edits on a forms-workflow/v1 definition. Every operation returns a new definition; the
+// definition stays the single source of truth (the diagram and the side panel only read it).
+// Lists are addressed as {owner, key}: owner null and key "steps" is the top level; otherwise
+// owner is a step id and key is "then", "else", "on.<decision>" or "otherwise".
+
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+export const STEP_TYPE_OPTIONS = [
+  ['update_status', 'Update status', 'Change the status the customer sees'],
+  ['ai_assess', 'Assessment', 'Estimate or classify (LLM if configured, else rules)'],
+  ['lookup', 'Look up data', 'Find a record by key'],
+  ['agent', 'Call agent', 'Run a registered MCP/HTTP agent'],
+  ['decision', 'Decision', 'Branch on a condition'],
+  ['human_review', 'Human review', 'Send a prefilled review form and wait'],
+  ['notify', 'Notify', 'Slack message or email'],
+  ['create_record', 'Create record', 'Create a record, e.g. a Salesforce case'],
+];
+
+function branchList(step, key, create) {
+  if (key === 'then' || key === 'else' || key === 'otherwise') {
+    if (!Array.isArray(step[key]) && create) step[key] = [];
+    return step[key];
+  }
+  if (key.startsWith('on.')) {
+    const name = key.slice(3);
+    if (create && (!step.on || typeof step.on !== 'object')) step.on = {};
+    if (!step.on || !Object.hasOwn(step.on, name)) {
+      if (!create) return undefined;
+      step.on[name] = [];
+    }
+    return step.on[name];
+  }
+  return undefined;
+}
+
+function childKeys(step) {
+  if (step?.type === 'decision') return ['then', 'else'];
+  if (step?.type === 'human_review') return [...Object.keys(step.on || {}).map((k) => `on.${k}`), 'otherwise'];
+  return [];
+}
+
+/** Finds a step: {step, list, index, owner, key}, or null. */
+export function locate(definition, id) {
+  const search = (list, owner, key) => {
+    if (!Array.isArray(list)) return null;
+    for (let index = 0; index < list.length; index += 1) {
+      const step = list[index];
+      if (step?.id === id) {
+        return {
+          step, list, index, owner, key,
+        };
+      }
+      const found = childKeys(step)
+        .reduce((hit, k) => hit || search(branchList(step, k, false), step.id, k), null);
+      if (found) return found;
+    }
+    return null;
+  };
+  return search(definition?.steps, null, 'steps');
+}
+
+export function listAt(definition, { owner, key }, create = true) {
+  if (!owner) return definition.steps;
+  const found = locate(definition, owner);
+  return found ? branchList(found.step, key, create) : undefined;
+}
+
+export function allSteps(definition) {
+  const out = [];
+  const visit = (list) => (list || []).forEach((step) => {
+    if (!step || typeof step !== 'object') return;
+    out.push(step);
+    childKeys(step).forEach((k) => visit(branchList(step, k, false)));
+  });
+  visit(definition?.steps);
+  return out;
+}
+
+/** Number of steps in a step, including nested ones. */
+export function countSteps(step) {
+  return 1 + childKeys(step).reduce((sum, k) => sum + (branchList(step, k, false) || [])
+    .reduce((n, s) => n + countSteps(s), 0), 0);
+}
+
+export function uniqueId(definition, base) {
+  const ids = new Set(allSteps(definition).map((s) => s.id));
+  const root = String(base).toLowerCase().replace(/[^a-z0-9_]+/g, '_').replace(/^_+|_+$/g, '')
+    .slice(0, 30) || 'step';
+  const start = /^[a-z]/.test(root) ? root : `step_${root}`;
+  if (!ids.has(start)) return start;
+  let n = 2;
+  while (ids.has(`${start}_${n}`)) n += 1;
+  return `${start}_${n}`;
+}
+
+/**
+ * Paths a condition or template at a position can use: inputs and outputs of earlier steps.
+ * @returns {Array<{path, label}>}
+ */
+export function availablePaths(definition, before) {
+  const paths = Object.entries(definition?.inputs || {}).map(([name, spec]) => ({ path: `input.${name}`, label: spec.label || name }));
+  const outputs = {
+    ai_assess: ['estimate', 'summary'],
+    lookup: ['found', 'status', 'deductible', 'vehicle'],
+    agent: ['decision', 'confidence', 'nextAction', 'summary'],
+    decision: ['result'],
+    human_review: [],
+    create_record: ['id'],
+  };
+  const steps = allSteps(definition);
+  const stop = before ? steps.findIndex((s) => s.id === before) : -1;
+  (stop >= 0 ? steps.slice(0, stop) : steps).forEach((step) => {
+    (outputs[step.type] || []).forEach((field) => paths.push({ path: `steps.${step.id}.output.${field}`, label: `${step.name || step.id}: ${field}` }));
+    if (step.type === 'human_review') paths.push({ path: `review.data.${step.decisionField || 'decision'}`, label: `${step.name || step.id}: decision` });
+  });
+  return paths;
+}
+
+/**
+ * A new step with working defaults.
+ * @param {string} type
+ * @param {Object} definition
+ * @param {Object} context - {agents, connections, reviewFormUrl, before}
+ */
+export function createStep(type, definition, {
+  agents = [], connections = [], reviewFormUrl = '', before,
+} = {}) {
+  const connection = (kind) => connections.find((c) => c.type === kind)?.id || kind;
+  const inputs = definition?.inputs || {};
+  const base = { id: uniqueId(definition, type === 'human_review' ? 'review' : type), type };
+  switch (type) {
+    case 'update_status':
+      return {
+        ...base, name: 'Update status', status: 'PROCESSING', publicMessage: 'We are working on your request.',
+      };
+    case 'ai_assess':
+      return {
+        ...base,
+        name: 'Assessment',
+        task: 'estimate_vehicle_damage',
+        mode: 'auto',
+        instructions: 'Estimate the repair cost of the damage described by the customer.',
+        input: inputs.description ? { description: '{{ input.description }}' } : {},
+      };
+    case 'lookup':
+      return {
+        ...base, name: 'Look up policy', table: 'policies', key: inputs.policyNumber ? '{{ input.policyNumber }}' : '',
+      };
+    case 'agent': {
+      const agent = agents[0];
+      return {
+        ...base,
+        id: uniqueId(definition, agent?.name || 'agent'),
+        name: agent?.name || 'Agent',
+        ...(agent ? { agent: agent.id } : {}),
+        agentName: agent?.name || 'Agent',
+        task: agent?.tool || 'invoke',
+        instructions: '',
+        data: {},
+      };
+    }
+    case 'decision': {
+      const paths = availablePaths(definition, before);
+      const numeric = paths.find((p) => /\.(estimate|amount|deductible)$/.test(p.path));
+      const path = numeric?.path || paths[0]?.path || 'input.value';
+      return {
+        ...base,
+        name: 'Decision',
+        labels: { then: 'Yes', else: 'No' },
+        when: { all: [numeric ? { path, op: 'lt', value: 1000 } : { path, op: 'exists' }] },
+        then: [],
+        else: [],
+      };
+    }
+    case 'human_review':
+      return {
+        ...base,
+        name: 'Human review',
+        assignee: 'Reviewer',
+        form: reviewFormUrl,
+        prefill: {},
+        publicMessage: 'Someone is reviewing your submission. We will update you here.',
+        notify: {
+          connection: connection('slack'),
+          to: 'Reviewers',
+          subject: 'Submission #{{ run.number }} needs review',
+          text: 'Please review submission #{{ run.number }}.',
+          linkText: 'Review',
+        },
+        decisionField: 'decision',
+        ackMessage: 'Decision recorded.',
+        on: { approve: [], reject: [] },
+      };
+    case 'notify':
+      return {
+        ...base,
+        name: 'Notify',
+        connection: connection('email'),
+        to: inputs.email ? '{{ input.email }}' : '',
+        subject: 'Update on your submission #{{ run.number }}',
+        text: 'Hi, there is an update on your submission.',
+      };
+    case 'create_record':
+      return {
+        ...base,
+        name: 'Create record',
+        connection: connection('salesforce'),
+        object: 'Case',
+        fields: { Subject: 'Submission #{{ run.number }}', Origin: 'Web form' },
+      };
+    default:
+      throw new Error(`Unknown step type "${type}"`);
+  }
+}
+
+export function insertStep(definition, list, index, step) {
+  const next = clone(definition);
+  const target = listAt(next, list, true);
+  if (!target) throw new Error('That branch no longer exists');
+  target.splice(Math.max(0, Math.min(index, target.length)), 0, clone(step));
+  return next;
+}
+
+export function removeStep(definition, id) {
+  const next = clone(definition);
+  const found = locate(next, id);
+  if (!found) return next;
+  found.list.splice(found.index, 1);
+  return next;
+}
+
+/**
+ * Moves a step up (-1) or down (+1) among its siblings. At either end of a branch it moves out
+ * of the branch, before or after the step that owns it.
+ * @returns {Object|null} The new definition, or null when the step can't move that way
+ */
+export function moveStep(definition, id, direction) {
+  const next = clone(definition);
+  const found = locate(next, id);
+  if (!found) return null;
+  const { list, index, owner } = found;
+  const target = index + direction;
+  if (target >= 0 && target < list.length) {
+    [list[index], list[target]] = [list[target], list[index]];
+    return next;
+  }
+  if (!owner) return null;
+  const parent = locate(next, owner);
+  list.splice(index, 1);
+  parent.list.splice(direction < 0 ? parent.index : parent.index + 1, 0, found.step);
+  return next;
+}
+
+export function canMove(definition, id, direction) {
+  const found = locate(definition, id);
+  if (!found) return false;
+  const target = found.index + direction;
+  return Boolean(found.owner) || (target >= 0 && target < found.list.length);
+}
+
+/** Applies `mutate(step)` to a copy of the step with this id. */
+export function updateStep(definition, id, mutate) {
+  const next = clone(definition);
+  const found = locate(next, id);
+  if (!found) return next;
+  const result = mutate(found.step);
+  if (result && typeof result === 'object') found.list[found.index] = result;
+  return next;
+}
+
+/** Sets a dotted path ("notify.connection") on an object, creating objects on the way. */
+export function setPath(object, path, value) {
+  const keys = path.split('.');
+  let target = object;
+  keys.slice(0, -1).forEach((k) => {
+    if (!target[k] || typeof target[k] !== 'object') target[k] = {};
+    target = target[k];
+  });
+  const last = keys[keys.length - 1];
+  if (value === undefined) delete target[last];
+  else target[last] = value;
+  return object;
+}
+
+export function getPath(object, path) {
+  return path.split('.').reduce((value, key) => (value && typeof value === 'object' ? value[key] : undefined), object);
+}
+
+/** Reads a condition value typed in a text box: numbers and booleans become JSON values. */
+export function parseValue(text, op) {
+  const value = String(text ?? '').trim();
+  if (op === 'in' || op === 'notIn') return value ? value.split(',').map((v) => parseValue(v)) : [];
+  if (/^-?\d+(\.\d+)?$/.test(value.replace(/,/g, '')) && value !== '') return Number(value.replace(/,/g, ''));
+  if (value === 'true' || value === 'false') return value === 'true';
+  return value;
+}
+
+export function formatValue(value) {
+  if (Array.isArray(value)) return value.join(', ');
+  return value === undefined || value === null ? '' : String(value);
+}

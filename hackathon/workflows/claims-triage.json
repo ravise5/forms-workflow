@@ -88,6 +88,10 @@
       "id": "route",
       "type": "decision",
       "name": "Auto-approve?",
+      "labels": {
+        "then": "Auto-approve",
+        "else": "Needs adjuster"
+      },
       "when": {
         "all": [
           {

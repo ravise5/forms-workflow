@@ -81,6 +81,21 @@ test('a large claim waits for a reviewer and finishes after the review', async (
   });
   assert.equal(stored.status, 'succeeded');
   assert.deepEqual(calls.patches.slice(2).map((p) => [p.id, p.status]), [['sub_2', 'COMPLETED'], ['sub_1', 'COMPLETED']]);
+  // the trace says which way each branch went, and what each step got and produced
+  const trace = (id) => stored.steps.filter((s) => s.stepId === id);
+  const [route] = trace('route');
+  assert.equal(route.branch, 'else');
+  assert.deepEqual(route.input.checks.map((c) => [c.actual, c.ok]), [[3400, false], ['continue', true], ['active', true]]);
+  assert.deepEqual(route.output, { result: false, reasons: ['estimate $3,400 is $2,000 or more'] });
+  assert.equal(trace('damage')[0].output.estimate, 3400);
+  assert.equal(trace('acme_fraud_check')[0].input.submission.data.amount, 3400);
+  assert.deepEqual(trace('acme_fraud_check')[0].input.submission.attachments, ['a.svg']);
+  const [sent, decided] = trace('review');
+  assert.equal(sent.status, 'waiting');
+  assert.equal(sent.output.link, 'http://localhost:3001/hackathon/demo/review.html?resume=••••', 'resume tokens stay out of the trace');
+  assert.ok(!JSON.stringify(stored.steps).includes('resume=tok'));
+  assert.deepEqual([decided.branch, decided.input.decision, typeof decided.waitedMs], ['on.approve', 'approve', 'number']);
+  assert.ok(stored.steps.every((s) => s.status === 'waiting' || s.finishedAt));
   assert.equal(calls.patches[3].publicMessage, "Approved: $3,150 repair estimate. We'll pay $2,650 after your $500 deductible.");
   // the Salesforce case after the review step runs as part of the continuation
   assert.equal(calls.records[0].fields.Outcome__c, 'approve');

@@ -5,7 +5,8 @@
  */
 import { HttpError } from '../http.js';
 import { generateFromTemplate, TEMPLATE } from './claim-triage.js';
-import { generateWithLlm } from './llm.js';
+import { generateWithLlm, refineWithLlm } from './llm.js';
+import { REFINER, refineWithRules } from './refine.js';
 
 export const GENERATORS = ['auto', 'template', 'llm'];
 
@@ -15,6 +16,7 @@ export function createGenerator({ llm }) {
       return {
         llm: llm ? { configured: true, label: `AI: ${llm.model} via ${llm.host}`, model: llm.model } : { configured: false, label: 'No LLM provider configured' },
         template: { ...TEMPLATE },
+        refiner: { ...REFINER },
         default: llm ? 'llm' : 'template',
       };
     },
@@ -43,6 +45,34 @@ export function createGenerator({ llm }) {
         }
       }
       return generateFromTemplate(request);
+    },
+
+    /**
+     * Applies a follow-up instruction to a definition.
+     * @param {Object} request - {definition, instruction, form, agents, connections, generator}
+     */
+    async refine(request) {
+      const generator = request.generator || 'auto';
+      if (!GENERATORS.includes(generator)) throw new HttpError(400, 'invalid_body', `generator must be one of ${GENERATORS.join(', ')}`);
+      if (typeof request.instruction !== 'string' || !request.instruction.trim() || request.instruction.length > 2000) {
+        throw new HttpError(400, 'invalid_body', 'Say what to change (at most 2000 characters)');
+      }
+      if (generator === 'llm' && !llm) {
+        throw new HttpError(400, 'llm_not_configured', 'No LLM provider is configured on the gateway (set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL)');
+      }
+      const rules = () => refineWithRules(request.definition, request.instruction, request);
+      if (generator === 'llm' || (generator === 'auto' && llm)) {
+        try {
+          return await refineWithLlm(llm, request);
+        } catch (e) {
+          if (generator === 'llm') throw new HttpError(502, 'llm_failed', `The LLM couldn't apply the change: ${e.message}`);
+          const result = rules();
+          result.refinedBy.fallbackReason = e.message;
+          result.notes.unshift(`The LLM couldn't apply the change (${e.message}), so the rule-based refiner was used.`);
+          return result;
+        }
+      }
+      return rules();
     },
   };
 }

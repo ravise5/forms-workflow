@@ -6,6 +6,7 @@
       "org": "acme",
       "site": "insurance",
       "forms": ["/hackathon/demo/forms/claim"],
+      "workflow": "workflows/claims-triage.json",
       "target": {
         "type": "generic",
         "url": "env:AUTO_CLAIMS_FNOL_WEBHOOK_URL",

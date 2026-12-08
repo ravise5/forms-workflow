@@ -2,8 +2,8 @@
 import {
   badge, busy, button, definitionList, empty, field, generatorBadge, h, setContent,
 } from '../dom.js';
-import { renderRunTimeline } from './runs.js';
-import { renderSteps } from './steps.js';
+import { createRunView } from './runs.js';
+import { createWorkflowEditor, refinedBadge } from './workflow-editor.js';
 
 export const DEMO_PROMPT = 'When a claim comes in, use AI to assess the damage photos and check the policy. '
   + 'Run Acme Fraud Check. If the estimate is under $2,000 and low risk, auto-approve. '
@@ -92,9 +92,14 @@ function describe(app, state, go) {
     Object.assign(state, {
       generation: result,
       definition: result.definition,
+      baseline: result.definition,
       name: result.definition.name,
       automation: null,
       test: null,
+      history: [],
+      refinementIds: [],
+      refinements: [],
+      selected: null,
     });
     go('review');
   }, app));
@@ -131,51 +136,101 @@ function sentenceReport(generation) {
 
 async function review(app, state, go) {
   const [{ agents }, { connections }] = await Promise.all([app.api.get('agents'), app.api.get('connections')]);
-  const { generation, definition, form } = state;
+  const { generation, form } = state;
+  if (!state.baseline) state.baseline = JSON.parse(JSON.stringify(state.definition));
   const generatedBy = state.automation?.generatedBy || generation?.generatedBy;
-  const name = h('input', { value: state.name || definition.name });
-  const mapping = h('table', { class: 'fa-table', dataset: { table: 'mapping' } }, h('thead', {}, h('tr', {}, ['Workflow input', 'Form field'].map((c) => h('th', {}, c)))), h('tbody', {}, Object.entries(definition.inputs).map(([input, spec]) => {
-    const select = h(
-      'select',
-      { value: spec.field || '', dataset: { input } },
-      h('option', { value: '' }, 'Not mapped'),
-      form.fields.map((f) => h('option', { value: f.name }, `${f.label} (${f.name})`)),
-    );
-    select.addEventListener('change', () => {
-      definition.inputs[input].field = select.value || null;
-    });
-    return h('tr', {}, h('td', {}, spec.label || input, spec.required ? [' ', badge('required', 'neutral')] : null), h('td', {}, select));
-  })));
+  const name = h('input', { value: state.name || state.definition.name });
   const save = button(state.automation ? 'Save and continue' : 'Save draft and continue', null, { kind: 'primary' });
+  const banner = h('div', {
+    class: `fa-banner fa-banner-${generatedBy?.type === 'llm' ? 'ai' : 'rules'}`,
+    dataset: { generatedBy: generatedBy?.type },
+  });
+  const renderBanner = () => {
+    const generated = JSON.stringify(generation?.definition || state.baseline);
+    const edited = Boolean(state.automation?.edited)
+      || JSON.stringify(state.definition) !== generated;
+    const refinedBy = [...state.automation?.refinements || [], ...state.refinements || []]
+      .map((r) => r.refinedBy).filter(Boolean);
+    const distinct = [...new Map(refinedBy.map((r) => [r.label, r])).values()];
+    setContent(
+      banner,
+      generatorBadge(generatedBy, edited),
+      distinct.map((r) => [' ', refinedBadge(r)]),
+      h('span', {}, ` ${generatedBy?.label || ''}`),
+      generatedBy?.fallbackReason ? h('p', {}, `The LLM was tried first: ${generatedBy.fallbackReason}`) : null,
+    );
+  };
+  const mapping = h('table', { class: 'fa-table', dataset: { table: 'mapping' } });
+  let mappedInputs = null;
+  // follows the definition, which undo, reset and refine can change too
+  const renderMapping = () => {
+    const key = JSON.stringify(state.definition.inputs || {});
+    if (key === mappedInputs) return;
+    mappedInputs = key;
+    setContent(mapping, h('thead', {}, h('tr', {}, ['Workflow input', 'Form field'].map((c) => h('th', {}, c)))), h('tbody', {}, Object.entries(state.definition.inputs || {}).map(([input, spec]) => {
+      const select = h(
+        'select',
+        { value: spec.field || '', dataset: { input } },
+        h('option', { value: '' }, 'Not mapped'),
+        form.fields.map((f) => h('option', { value: f.name }, `${f.label} (${f.name})`)),
+      );
+      // eslint-disable-next-line no-use-before-define
+      select.addEventListener('change', () => editor.apply((def) => {
+        if (!def.inputs?.[input]) return null;
+        const next = JSON.parse(JSON.stringify(def));
+        next.inputs[input].field = select.value || null;
+        return next;
+      }));
+      return h('tr', {}, h('td', {}, spec.label || input, spec.required ? [' ', badge('required', 'neutral')] : null), h('td', {}, select));
+    })));
+  };
+  const editor = createWorkflowEditor({
+    app,
+    state,
+    agents,
+    connections,
+    form,
+    onChange: ({ valid, pending }) => {
+      save.disabled = !valid || pending;
+      save.title = valid ? '' : 'Fix the problems in the workflow first';
+      renderBanner();
+      renderMapping();
+    },
+  });
+  renderMapping();
   save.addEventListener('click', busy(save, async () => {
+    if (!await editor.flush()) throw new Error('Fix the problems in the workflow first');
     state.name = name.value;
+    const { definition } = state;
     state.automation = state.automation
-      ? await app.api.patch(`automations/${state.automation.id}`, { name: state.name, definition })
+      ? await app.api.patch(`automations/${state.automation.id}`, { name: state.name, definition, refinementIds: state.refinementIds })
       : await app.api.post('automations', {
         name: state.name,
         form: { path: form.path, title: form.title, fields: form.fields },
         prompt: state.prompt,
         definition,
         generationId: generation?.generationId,
+        refinementIds: state.refinementIds,
       });
-    state.definition = state.automation.definition;
+    Object.assign(state, {
+      definition: state.automation.definition,
+      baseline: state.automation.definition,
+      refinementIds: [],
+      refinements: [],
+      history: [],
+    });
     go('check');
   }, app));
+  renderBanner();
   const report = state.automation?.generation || generation;
   const shown = new Set((report?.sentences || []).flatMap((s) => s.unsupported));
   const notes = (report?.notes || []).filter((n) => !shown.has(n));
   return [
-    h(
-      'div',
-      { class: `fa-banner fa-banner-${generatedBy?.type === 'llm' ? 'ai' : 'rules'}`, dataset: { generatedBy: generatedBy?.type } },
-      generatorBadge(generatedBy, state.automation?.edited),
-      h('span', {}, ` ${generatedBy?.label}`),
-      generatedBy?.fallbackReason ? h('p', {}, `The LLM was tried first: ${generatedBy.fallbackReason}`) : null,
-    ),
+    banner,
     sentenceReport(report),
     notes.length ? h('ul', { class: 'fa-notes' }, notes.map((n) => h('li', {}, n))) : null,
-    h('h3', {}, 'Steps'),
-    renderSteps(definition.steps, { llm: app.session.llm, agents, connections }),
+    h('h3', {}, 'Workflow'),
+    editor.el,
     h('h3', {}, 'Field mapping'),
     h('p', { class: 'fa-muted' }, 'Mapped automatically by field name, label and type. Change anything that\'s wrong.'),
     mapping,
@@ -233,10 +288,15 @@ function test(app, state, go) {
   data.value = state.sample || JSON.stringify(sample, null, 2);
   const photos = h('input', { type: 'checkbox', checked: Boolean(photosField) });
   const result = h('div', { class: 'fa-test-run' });
+  let view = null;
   const showRun = async (submissionId) => {
     const run = await app.api.get(`runs/${submissionId}`);
-    result.replaceChildren(renderRunTimeline(run));
-    if (!run.engineRun || run.engineRun.status === 'running') app.later(() => showRun(submissionId), 1200);
+    if (!view) {
+      view = createRunView(app);
+      result.replaceChildren(view.el);
+    }
+    view.update(run);
+    if (!run.engineRun || run.engineRun.status === 'running') app.later(() => showRun(submissionId), 1000);
   };
   const next = button(state.test ? 'Continue to activate' : 'Skip to activate', () => go('activate'), { kind: state.test ? 'primary' : 'secondary' });
   const run = button('Run test', null, { kind: 'primary' });
@@ -260,6 +320,7 @@ function test(app, state, go) {
     }));
     body.append('submitMetadata', JSON.stringify({ lang: 'en' }));
     files.forEach((f) => body.append(`/${photosField}/${f.name}`, f, f.name));
+    view = null;
     result.replaceChildren(h('p', { class: 'fa-muted' }, 'Running…'));
     const outcome = await app.api.postForm(`automations/${automation.id}/test`, body);
     state.test = outcome;
@@ -330,13 +391,15 @@ export default async function renderWizard(app, root, automationId) {
     app.wizard = { key: automationId || 'new', step: 'form' };
     if (automationId) {
       const automation = await app.api.get(`automations/${automationId}`);
+      const requested = new URLSearchParams(window.location.hash.split('?')[1] || '').get('step');
       Object.assign(app.wizard, {
         automation,
         definition: automation.definition,
+        baseline: automation.definition,
         name: automation.name,
         prompt: automation.prompt,
         form: await app.content.getForm(automation.form.path),
-        step: automation.ready ? 'test' : 'check',
+        step: (Object.hasOwn(RENDERERS, requested) && requested !== 'form' && requested) || (automation.ready ? 'test' : 'check'),
       });
     }
   }
