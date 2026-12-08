@@ -13,49 +13,489 @@ review form. Her decision resumes the workflow and Maya's tracker moves to **App
 Everything runs locally with mock data. No secrets are committed; `.env` is generated locally.
 Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-labeling).
 
-## What's real and what's mocked
+**Contents**: [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
 
-| Part | Where | Status |
-|---|---|---|
-| `workflow` submit action, status tracker, resume forms | `../blocks/form/workflow.js` | Real (form block code) |
-| Form Automations app (EW fullscreen app) | `../tools/form-automations.html`, `../tools/form-automations/` | Real UI. Local mode tested; Experience Workspace mode (DA App SDK, IMS token, DA admin API) not run |
-| Workflow gateway: submissions, status, resume, attachments, signed delivery | `gateway/` | Real, local stand-in for the Forms Submission Service |
-| Config API: automations, agents, connections, secrets, generation, refinement, validation, test runs, runs | `gateway/admin.js` | Real; local dev-token auth. IMS validation written but unverified |
-| Secret store (write-only, AES-256-GCM at rest, masked) | `gateway/secrets.js` | Real; master key from env instead of a secrets manager |
-| Workflow definitions and generic interpreter | `workflow/`, `engine/` | Real |
-| Local workflow engine (management API, webhooks, test runs, run history) | `engine/` | Real, stand-in for Workfront Fusion |
-| Workfront Fusion engine adapter | `gateway/engines/fusion.js` | **Stub**: documents the Fusion API v3 mapping and its gaps |
-| Text to workflow: rule-based template | `gateway/generator/claim-triage.js` | Real, deterministic, labeled "no AI" |
-| Workflow diagram, editor, run overlay | `../tools/form-automations/views/diagram.js`, `workflow-editor.js`, `step-editor.js`, `runs.js` | Real, dependency-free (DOM + SVG) |
-| Refine with a follow-up instruction | `gateway/generator/refine.js` (rules), `gateway/generator/llm.js` (LLM) | Rule-based refiner is real and deterministic, labeled "no AI"; it handles thresholds, the review channel, the Salesforce case and customer emails |
-| Text to workflow and "Assess" steps with an LLM | `gateway/generator/llm.js`, `engine/steps.js`, `lib/llm.js` | Real code for any OpenAI-compatible endpoint, **off by default**; tested against a fake endpoint only |
-| Damage assessment without an LLM | `engine/steps.js` | Rule-based estimator (keywords in the description, photos not analyzed), labeled "no AI" |
-| Agent registry, MCP discovery and calls, test panel | `gateway/agents.js`, `lib/mcp-client.js` | Real (MCP Streamable HTTP, JSON responses) |
-| Acme Fraud Check | `agents/acme-fraud-check/` | Mock MCP/HTTP server, deterministic (demo claim: `low_risk`, 0.91), no AI |
-| Slack, email, Salesforce | `mocks/` | Mock apps. The Slack and Salesforce connectors call real API shapes (incoming webhook, REST sObject create); email uses a simple HTTP API |
-| Policy lookup | `demo/data/policies.json` | Mock data table |
-| Claim PDF | — | Not built; the generator says so when asked |
+**Quick start**: `cd hackathon && npm start` (Node 22+), open the printed app link and follow the
+[Demo walkthrough](#demo-walkthrough).
 
-## Run the demo
+> **Keeping this README current.** Every change on this branch updates this file in the same commit: the
+> feature under [Features](#features) (what it does, code, real or mocked, how to try it), the steps to
+> run it, and an entry in the [Changelog](#changelog).
 
-Requires Node 22+. The services have no dependencies. The browser test needs `npm install` in the
-repository root (Playwright).
+## Features
+
+Each area says what it does, where the code is, what's real and what's mocked, and how to try it.
+Paths are relative to `hackathon/`; paths starting with `../` are relative to the repository root.
+
+### Form block: workflow submit, status tracker, resume
+
+**What it does**
+
+- A form whose `fd:submit.actionName` is `workflow` submits to the workflow gateway instead of the
+  default submit service: `POST {gateway}/submit/{base64(formPath)}?automationId=…`, with the
+  automation from `fd:submit.workflow.automationId`; files are uploaded with the submission. Other
+  submit actions (spreadsheet, AEP, …) are unchanged; the workflow code is loaded only for
+  workflow forms.
+- The gateway URL comes from `setWorkflowGatewayUrl()` (`constant.js`), otherwise the page
+  metadata `workflow-gateway`, otherwise `https://forms.adobe.com/adobe/forms/af/`. The local dev
+  server injects the metadata so the demo pages use the hackathon gateway.
+- On success (`{submissionId, statusUrl}`) the form is replaced by a status tracker: Received →
+  Processing → In review → Completed (or Rejected). It polls `statusUrl` every 3 seconds until a
+  final status, shows the workflow's public message, and marks skipped and failed steps.
+  `fd:submit.workflow.statusLabels` renames steps; the claim form uses "Automated review" and
+  "Approved".
+- Resume mode: a page opened with `?resume=<token>` loads the prefill from
+  `GET {gateway}/resume/{token}`, fills the form and submits it as a resumed submission. Forms with
+  `"resumeOnly": true` (the review form) refuse to open without a token. Invalid, used and expired
+  links are explained to the user.
+
+**Code**: `../blocks/form/workflow.js`, `../blocks/form/form.js` (`setupForm`),
+`../blocks/form/submit.js`, `../blocks/form/constant.js`, `../blocks/form/form.css`. Tests:
+`../test/unit/workflow.test.js`.
+
+**Real or mocked**: real form block code. In production the gateway is the Forms Submission
+Service, whose `workflow` route doesn't exist yet; locally the hackathon gateway stands in.
+
+**Try it**: [Act 2 and Act 3](#demo-walkthrough). Opening
+http://localhost:3001/hackathon/demo/review.html without a token shows "This form can only be
+opened from a review link."
+
+### Gateway and event contract
+
+**What it does**
+
+- Accepts submissions (multipart or JSON) for an automation that's allowed on the form. Files are
+  stored (`.data/blobs/`) and passed on as expiring signed URLs, never inline.
+- Delivers a CloudEvents 1.0 `com.adobe.forms.submission.created` event to the automation's
+  engine webhook, signed with Standard Webhooks headers plus `Idempotency-Key: <submissionId>`,
+  with retries and back-off.
+- Serves the status the tracker polls; the engine updates it (`PATCH /submissions/{id}`) and
+  creates single-use resume links for reviewers (`POST /resume-links`).
+- Accepts the reviewer's resumed submission and delivers `com.adobe.forms.submission.resumed`
+  with `correlation.resumeOf`.
+- Brokers the engine's calls to agents and connections: checks the automation may use them,
+  injects the stored credential and records the call on the submission (shown in Runs as "Calls
+  made through the gateway").
+- Hosts the [admin API](#admin-api) used by the Form Automations app.
+- Each automation maps to a webhook URL and a secret reference: app-created ones in the store, the
+  pre-configured `auto_claims_fnol` in `config/automations.json` (only `env:` references).
+
+**Code**: `gateway/handler.js` (runtime routes; Web APIs only, so it could run as an edge worker),
+`gateway/server.js` (Node adapter), `gateway/admin.js`, `gateway/automations.js`,
+`gateway/config.js`, `gateway/store.js`, `gateway/file-store.js`, `lib/webhooks.js`. Tests:
+`test/gateway.test.js`, `test/webhooks.test.js`.
+
+**Real or mocked**: real; a local stand-in for the Forms Submission Service workflow consumer and
+its status and resume API, with a single-process file store.
+
+**Try it**: during Act 2 the `npm start` output shows `[gateway] accepted created submission` and
+`[gateway] delivered com.adobe.forms.submission.created`. `npm run smoke` calls every route over
+HTTP. Contracts: [Gateway API](#gateway-api), [Event contract](#event-contract),
+[Agent task contract](#agent-task-contract).
+
+### Form Automations app
+
+An Experience Workspace fullscreen app (DA App SDK) served from the site code. Opened directly, it
+runs in **local mode** against the hackathon gateway and signs in with the dev token; framed in
+Experience Workspace, it uses the SDK's IMS token and lists forms through the DA admin API.
+
+| Screen | What you can do |
+|---|---|
+| **Automations** (`#automations`) | List: form, status, generator, run counts and success rate. Detail: the workflow as a read-only diagram (click a step for its settings), field mapping, requirements, recent runs; **Edit workflow**, **Pause** / **Activate**, **Continue setup** for drafts. The pre-configured automation is read-only. |
+| **New automation** (`#new`) | The wizard below. |
+| **Agents** (`#agents`) | Register an MCP or HTTP agent with a Bearer or custom-header key; one-click preset for Acme Fraud Check under "Ready to register". **Discover tools** (MCP `tools/list`), **Test** with a sample agent task request (the response is checked against the contract), **Remove**. |
+| **Connections** (`#connections`) | Shared by all automations and connected once by an admin. Slack, Email and Salesforce: who connected them, the masked credential, **Replace credential** (or **Connect**), **Disconnect**; **Add connection**. "Platform" shows the LLM provider and the workflow engine. "Stored secrets" lists everything the gateway holds, masked, with its owner. |
+| **Runs** (`#runs`) | Every submission, filterable by automation. Detail: the run on the workflow diagram ([below](#workflow-diagram-editor-refine-and-validation)), status history, delivery, step log, gateway calls, the related review submission, submitted data and outputs. Updates live. |
+
+The **New automation** wizard:
+
+1. **Pick a form**: forms from the content source (local: `demo/forms/`; Experience Workspace: DA).
+2. **Describe** the workflow in plain language (**Use the demo description** fills in the demo
+   text), pick the generator, and set the review form page.
+3. **Review**: which generator produced the workflow, what it understood per sentence, notes,
+   the editable diagram ([below](#workflow-diagram-editor-refine-and-validation)), the field
+   mapping (matched by field name, label and type) and the name. **Save draft and continue**.
+4. **Check**: agents, connections and mapped fields, with links to fix what's missing.
+   **Re-check** picks up agents registered since.
+5. **Test**: runs the workflow once in the engine with sample data and the sample photos. Agents
+   and apps are really called; messages and records are marked [TEST]. The diagram shows the run
+   live.
+6. **Activate**: deploys the workflow to the engine (a webhook signing secret and an engine key
+   are created in the secret store), turns it on and binds the form by setting
+   `fd:submit.workflow.automationId` ([how](#binding-an-automation-to-a-form)).
+
+Text to workflow (`POST /admin/automations/generate`) returns a definition, the field mapping
+(inside `inputs`), the requirements and `generatedBy`:
+
+- **Rule-based template** (default; no AI): keyword rules for the "Claim triage" template. It
+  reports, per sentence, what it understood, what isn't supported (PDF, SMS, Teams) and what it
+  didn't understand. Agents are matched by name; an unregistered agent becomes a placeholder and a
+  missing requirement.
+- **LLM** (when configured): the model gets the schema, the registered agents and connections, the
+  form's fields and an example; its output is validated and its references checked. Invalid output
+  is rejected; in automatic mode the template is used instead and the UI says why.
+
+`generatedBy` is set by the gateway from its stored generation, never by the client, and edits
+after generation are marked.
+
+**Code**: `../tools/form-automations.html`; `../tools/form-automations/form-automations.js`
+(shell, routing, SDK detection, sign-in), `api.js`, `dom.js`, `views/automations.js`,
+`views/wizard.js`, `views/agents.js`, `views/connections.js`, `views/runs.js`,
+`form-automations.css`. Server side: `gateway/admin.js`, `gateway/agents.js`,
+`gateway/connections.js`, `gateway/generator/` (`index.js`, `claim-triage.js`, `llm.js`,
+`demo.js`), `lib/mcp-client.js`, `scripts/static-server.js` (`/dev-content/…` for local forms).
+Tests: `test/admin.test.js`, `scripts/smoke.js`, `scripts/browser-smoke.js`.
+
+**Real or mocked**: real UI and API. Local mode is tested end to end. Experience Workspace mode
+(SDK handshake, IMS token validation, DA admin API) is written but hasn't been run. The agent
+registry and MCP client are real (MCP Streamable HTTP, JSON responses); the demo agent is a mock.
+The rule-based template is real and deterministic; the LLM generator is real code tested only
+against a fake endpoint.
+
+**Try it**: [Act 1](#demo-walkthrough).
+
+### Workflow diagram, editor, refine and validation
+
+**What it does**
+
+- **Diagram**: dependency-free (DOM boxes over an SVG arrow layer; nothing loaded from a CDN) with
+  automatic layout, Trigger and End nodes, an icon and color per step type, and zoom and **Fit**.
+  Decision branches are labeled paths that merge back: *Auto-approve* / *Needs adjuster* (from the
+  decision's `labels`), then *Approve* / *Reject* / *Request more info* for the review. Shown
+  read-only on the automation detail, editable in the wizard, and with the run overlaid in Runs
+  and in the wizard's Test step.
+- **Editing** (wizard step Review, or **Edit workflow** on an automation): click a step to edit it
+  in the side panel: name, status and customer message, assessment mode, agent, connection,
+  recipients and text, review form and assignee, review decisions, decision conditions (value,
+  operator, compared value, reason; all or any) and branch labels, or the whole step as JSON.
+  **+** on an arrow inserts a step there. **↑ Move up** / **↓ Move down** (past the end of a branch,
+  the step moves out of it), **Delete step**, **Undo**, **Reset to generated** (or **Revert to
+  saved**). Field mapping changes share the undo history. The definition stays the single source
+  of truth: the diagram and the panel only read it, and each edit produces a new definition.
+- **Validation**: every edit is checked as `forms-workflow/v1` by
+  `POST /admin/automations/validate`; problems are listed above the diagram and marked on their
+  steps. Besides the schema, a step may only use outputs of steps that run before it, which
+  catches reorders and references between branches that exclude each other. **Save** stays
+  disabled until the workflow is valid, and the gateway validates again on save.
+- **Refine**: a follow-up instruction such as *Auto-approve under $1,500 instead* is applied to the
+  current definition, so manual edits are kept (`POST /admin/automations/refine`). A card lists
+  what changed per step (before → after), the changed steps are marked in the diagram, and
+  **Undo this change** reverts it. The rule-based refiner (no AI) understands amount thresholds
+  ("under $X"), the review channel ("send review requests by email" / "in Slack"), adding or
+  removing the Salesforce case, and stopping customer emails; anything else is reported as not
+  handled. With an LLM configured, the LLM refines and the rules are the labeled fallback.
+  Refinements are recorded on the automation with labels set by the gateway.
+- **Run overlay**: each step shows *done*, *running*, *waiting for a person*, *failed*, *skipped*
+  or *not reached*. The path taken is green; the arrow into a running or waiting step is animated.
+  Clicking a step shows when it started, its duration, what it ran on, its inputs and outputs; a
+  decision lists each check with the actual value; a review shows how long the reviewer took. It
+  refreshes every 1.5 seconds while the run is live, and shows the definition version the run
+  executed. Runs recorded before `50edcaf` have no inputs or outputs, and their branches are
+  inferred.
+
+**Code**: `../tools/form-automations/views/diagram.js` (layout, rendering, run overlay),
+`views/workflow-edit.js` (pure edit operations), `views/step-editor.js` (side panel),
+`views/workflow-editor.js` (editor, validation, undo, refine), `views/runs.js`, `views/wizard.js`,
+`views/automations.js`. Server side: `workflow/definition.js` (`validateDefinitionDetailed`),
+`workflow/diff.js`, `gateway/generator/refine.js`, `gateway/generator/llm.js` (`refineWithLlm`),
+`gateway/admin.js`, `engine/interpreter.js` (trace), `engine/engine.js` (definition versions).
+Tests: `test/workflow.test.js`, `test/refine.test.js`, `test/admin.test.js`,
+`test/interpreter.test.js`, `../test/unit/form-automations-editor.test.js`,
+`scripts/browser-smoke.js`.
+
+**Real or mocked**: real. The rule-based refiner is deterministic. LLM refinement is real code that
+hasn't been run against a provider or a fake. With the Fusion stub, runs would show the definition
+without step states ([Connecting Workfront Fusion](#connecting-workfront-fusion)).
+
+**Try it**: Act 1 steps 3 and 4, and Runs after Act 3 ([Demo walkthrough](#demo-walkthrough)). To
+see validation, click *Damage assessment* and press **↓ Move down** three times: the steps that use
+its estimate are flagged ("uses step "damage" before it runs") and Save is disabled; **Undo** three
+times fixes it.
+
+### Secrets
+
+**What it does**
+
+- Credentials go in through the admin API and never come back out: connection credentials, agent
+  keys, and each automation's webhook signing secret, engine key and engine webhook URL. Responses
+  carry secret ids and masked values only.
+- Encrypted at rest with AES-256-GCM under `SECRETS_MASTER_KEY`, each bound to its record id.
+  **Connections → Stored secrets** lists them, masked, with their owner. Values can be replaced,
+  never read back.
+- Engines never receive stored credentials: they call the gateway's broker routes with their
+  engine key, and the gateway injects the agent key or connection credential. The local engine
+  keeps each workflow's webhook secret and engine key encrypted with `ENGINE_MASTER_KEY`.
+- Form definitions and DA/EW content hold only the `automationId`, because form JSON is publicly
+  readable. `config/automations.json` holds only `env:` references; the gateway refuses literal
+  secrets in it.
+- Resume tokens are stored hashed, and masked (`resume=••••`) in run traces.
+
+**Code**: `gateway/secrets.js`, `lib/crypto-box.js`, `gateway/connections.js`, `gateway/agents.js`,
+`gateway/config.js`, `engine/engine.js`. Tests: `test/secrets.test.js`, `test/admin.test.js`,
+`test/engine.test.js`.
+
+**Real or mocked**: real; the master key comes from `.env` instead of a secrets manager or KMS.
+
+**Try it**: open **Connections → Stored secrets**. Check that a credential isn't stored in clear
+text (`npm run smoke:browser` also checks that no secret from `.env` reaches the app's page):
 
 ```bash
 cd hackathon
-npm start    # creates or updates .env, starts everything, seeds the demo connections
+grep -c "$(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)" .data/store.json   # prints 0
 ```
 
-`npm start` prints the links, including one that signs you into the app:
+### Engine and interpreter
 
-| URL | Who | What |
+**What it does**
+
+- A generic interpreter runs `forms-workflow/v1` definitions: `update_status`, `ai_assess`,
+  `lookup`, `agent`, `decision`, `human_review` (waits for the review form, continues on
+  `submission.resumed`), `notify`, `create_record`. See [Workflow definitions](#workflow-definitions).
+- The local engine has a management API (`/api/workflows/{id}`: create or update, activate,
+  deactivate, test; `/api/runs`), one signed webhook per workflow (`/webhooks/{id}`) plus
+  `/webhook` for the pre-configured automation. It verifies signatures, keeps run history and up to 20 definition versions per workflow, and lists
+  executions at http://localhost:8790/. Duplicate deliveries aren't run twice.
+- Each run records a trace: per step, the status, what it ran on, inputs, outputs, the branch
+  taken, the duration, and how long a review waited.
+- The gateway talks to engines through an adapter: `createWorkflow`, `updateWorkflow`, `activate`,
+  `deactivate`, `testRun`, `listRuns`, `getRun`. `ENGINE_TYPE` selects `local` (default, over the
+  management API above; workflow secrets encrypted with `ENGINE_MASTER_KEY`) or `fusion` (a
+  documented stub).
+
+**Code**: `engine/interpreter.js`, `engine/engine.js`, `engine/steps.js` (assessment and lookup),
+`engine/server.js`, `workflow/definition.js`, `lib/expressions.js`, `gateway/engines/index.js`,
+`gateway/engines/local.js`, `gateway/engines/fusion.js`, `workflows/claims-triage.json`. Tests:
+`test/interpreter.test.js`, `test/engine.test.js`, `test/workflow.test.js`.
+
+**Real or mocked**: the interpreter and the local engine are real, standing in for Workfront
+Fusion. The Fusion adapter is a stub ([Connecting Workfront Fusion](#connecting-workfront-fusion)).
+
+**Try it**: after a run, open http://localhost:8790/, or list runs over the management API:
+
+```bash
+cd hackathon
+curl -s -H "authorization: Bearer $(grep '^ENGINE_ADMIN_KEY=' .env | cut -d= -f2-)" http://localhost:8790/api/runs
+```
+
+### Mock agents and services
+
+Everything here is a mock with deterministic behavior and no AI.
+
+| Mock | Where | What it does |
 |---|---|---|
-| `http://localhost:3001/tools/form-automations.html#token=…` | Raj | Form Automations app (local mode) |
-| http://localhost:3001/hackathon/demo/claim.html | Maya | Claim form |
-| http://localhost:8792/ | Ana | Mock Slack, email inbox and Salesforce cases |
-| http://localhost:8790/ | everyone | Local engine executions |
+| Acme Fraud Check | `agents/acme-fraud-check/`, http://localhost:8791 | Stand-in for a customer-owned agent. MCP Streamable HTTP at `/mcp` (tool `check_claim_fraud`) and plain HTTP at `POST /agent`, both with `Authorization: Bearer <ACME_FRAUD_API_KEY>`. Risk score from: the watchlist policy `P-66666`, no photos, an amount over $10,000, a missing or future incident date, an incident more than 90 days ago. Result `low_risk` (0.91, `continue`), `medium_risk` or `high_risk` (`needs_human`). The demo claim gives `low_risk`, 0.91. |
+| Slack, email, Salesforce | `mocks/`, http://localhost:8792 | A Slack incoming webhook (`/slack/services/…`), an HTTP email API (`/email/v1/send`) and Salesforce REST sObject create (`/salesforce/services/data/v60.0/sobjects/Case/`). The page at `/` is Ana's inbox: Slack messages with review links, emails and Salesforce cases (`/api/messages` as JSON). Kept in memory, so they're cleared when the services restart. The gateway's connectors call the real Slack and Salesforce API shapes; email uses a simple HTTP API. |
+| Demo connections | `scripts/seed.js` | On every start, creates the Slack, Email and Salesforce connections ("connected by Acme admin") through the admin API, so their credentials go through the secret store. Existing connections are left alone. |
+| Policy table | `demo/data/policies.json` | Lookup table: `P-88231` (Maya, active, $500 deductible), `P-10442` (active, $250), `P-66666` (active; on the fraud agent's watchlist), `P-30017` (lapsed). |
+| Damage estimator | `engine/steps.js` | Used by `ai_assess` when no LLM is configured: prices keywords in the description (bumper $2,200, tail light $1,200, windshield $450, mirror $350, door $900; otherwise $800). Photos aren't analyzed. Labeled "Rule-based estimator (no AI)". |
+| Demo forms and pages | `demo/` | Claim form (`forms/claim.json`, `claim.html`), review form (`forms/review.json`, `review.html`), sample photos (`photos/`), an index page at http://localhost:3001/hackathon/demo/. |
+| Claim PDF | — | Not built; the generator says so when asked. |
 
-If an older `npm start` is still running, stop it first (Ctrl+C); the ports are the same.
+**Try it**: **Agents → Acme Fraud Check → Test**, or call the agent directly:
+
+```bash
+cd hackathon
+curl -s -X POST http://localhost:8791/agent \
+  -H "authorization: Bearer $(grep '^ACME_FRAUD_API_KEY=' .env | cut -d= -f2-)" \
+  -H 'content-type: application/json' \
+  -d '{"task":"check_claim_fraud","submission":{"id":"sub_demo","data":{"policyNumber":"P-66666","incidentDate":"2026-12-01","amount":900},"attachments":[]}}'
+# {"decision":"high_risk","confidence":0.88,"summary":"Policy is on the special investigations watchlist. …","nextAction":"needs_human",…}
+```
+
+### AI labeling
+
+Nothing is presented as AI unless an LLM actually ran.
+
+- The app header shows "No LLM: rule-based, no AI" or the configured model.
+- Generated workflows carry **Generated by rules (no AI)** or **Generated by AI** (model and host).
+- Refinements carry **Refined by rules (no AI)** or **Refined by AI**. Both labels are set by the
+  gateway, never by the client, and an undone refinement isn't credited.
+- In the diagram, an assessment step says **rules (no AI)** unless an LLM is configured (then
+  `AI: <model>`); in a run it shows what actually ran.
+- Each run step records what it ran on: `Rule-based estimator (no AI)`, `AI: <model> via <host>`,
+  `Agent …`, `Mock data table …`. The review form shows it as "Assessment made by".
+- The claim tracker's step is "Automated review", which is true either way.
+
+**Code**: `../tools/form-automations/dom.js` (`generatorBadge`, `sourceBadge`),
+`views/diagram.js` (`assessLabel`), `views/workflow-editor.js` (`refinedBadge`), `engine/steps.js`
+(`RULES_SOURCE`), `gateway/admin.js` (server-set `generatedBy` and refinements).
+
+**Try it**: the header badge, **Connections → AI provider (LLM)**, the banner after **Generate
+workflow**, the chip on *Damage assessment* in the diagram, the step details in Runs, and the
+"Assessment made by" field on the review form. To see the AI labels, [enable an
+LLM](#enabling-a-real-llm).
+
+## Changelog
+
+Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
+contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### README restructure (docs only, 2026-12-08)
+
+- Features catalogue, Getting started, Troubleshooting and Enabling a real LLM sections; this
+  changelog. No code changes.
+
+### `50edcaf` Workflow diagrams for review, editing and runs (2026-12-08)
+
+- Dependency-free workflow diagram: automatic layout, labeled branches that merge back, zoom.
+- Wizard review: edit steps in a side panel, add, move and delete steps, edit conditions and review
+  decisions, undo; refine with a follow-up instruction and a per-step list of changes.
+- Validation endpoint (`automations/validate`) with errors per step and a run-order check; refine
+  endpoint (`automations/refine`) with a rule-based refiner (no AI) and an optional LLM.
+- Runs: the run on the diagram (step states, path taken, inputs, outputs, durations), live.
+- Engine traces record inputs, outputs, branches and review wait time (resume tokens masked); the
+  engine keeps definition versions; run details include the definition.
+- Automation detail shows the diagram, including for the pre-configured automation.
+
+### `807fdf8` Form Automations app, generic workflow engine and config API (2026-12-08)
+
+- Form Automations app (Experience Workspace fullscreen app with a local mode): Automations,
+  the new-automation wizard (form, describe, review, check, test, activate), Agents, Connections,
+  Runs.
+- Gateway admin API (automations, agents, connections, secrets, generation, test runs, runs) with
+  dev-token or IMS auth.
+- Write-only secret store (AES-256-GCM); engines reach agents and apps only through the gateway.
+- Declarative `forms-workflow/v1` definitions and a generic interpreter, replacing the hard-coded
+  claims flow.
+- Engine adapter interface with the local engine and a documented Workfront Fusion stub.
+- Text to workflow: rule-based template by default, optional OpenAI-compatible LLM, honest labels.
+- Mock Slack, email and Salesforce apps; seeded demo connections.
+
+### `984ecac` Workflow submit action and local runtime (2026-12-07)
+
+- Form block: `workflow` submit action, status tracker, resume forms (`?resume=<token>`).
+- Engine-neutral gateway: attachments behind signed URLs, CloudEvents signed with Standard
+  Webhooks headers, status, resume links and resumed submissions.
+- Mock Acme Fraud Check agent (MCP and HTTP, agent task contract).
+- Engine simulator driving the claim flow (replaced by the engine in `807fdf8`).
+- Demo claim and review forms, local pages, unit, HTTP and browser smoke tests.
+
+## Getting started
+
+### Prerequisites
+
+- **Node 22 or later** (`node --version`). The services use only Node built-ins: there's nothing
+  to install in `hackathon/`.
+- **Only for the browser test, linting and the root unit tests**: run `npm install` once in the
+  repository root. It installs Mocha and Playwright, and its `postinstall` downloads Chromium.
+- The commands below are for macOS or Linux shells.
+
+### First run
+
+```bash
+cd hackathon
+npm start
+```
+
+`npm start` (`scripts/dev.js`):
+
+1. Creates `hackathon/.env` from `.env.example` with newly generated secrets, or adds keys that an
+   older `.env` is missing (existing values are kept).
+2. Starts five services; their log lines are tagged `[web]`, `[gateway]`, `[engine]`,
+   `[acme-fraud]` and `[mocks]`.
+3. Waits until they answer, then seeds the demo connections.
+4. Prints the links:
+
+```text
+  Demo ready
+    Raj (Form Automations app):  http://localhost:3001/tools/form-automations.html#token=<ADMIN_DEV_TOKEN>
+    Maya (claim form):           http://localhost:3001/hackathon/demo/claim.html
+    Ana (Slack, email, Salesforce mocks): http://localhost:8792/
+    Engine executions:           http://localhost:8790/
+    Acme Fraud Check API key (paste when registering the agent): see ACME_FRAUD_API_KEY in hackathon/.env
+  Press Ctrl+C to stop.
+```
+
+Then follow the [Demo walkthrough](#demo-walkthrough).
+
+### What's in `.env`
+
+Never commit `.env`; it's created with mode 600. `npm run init` creates or updates it without
+starting anything. Variables set in the shell take precedence over `.env`.
+
+| Group | Variables | What they're for |
+|---|---|---|
+| Gateway | `GATEWAY_PORT`, `GATEWAY_PUBLIC_URL`, `GATEWAY_SIGNING_SECRET`, `GATEWAY_DATA_DIR`, `CORS_ALLOWED_ORIGINS`, `ATTACHMENT_URL_TTL_SECONDS`, `DELIVERY_MAX_ATTEMPTS`, `DELIVERY_RETRY_BASE_MS`, `GATEWAY_ALLOW_LOCAL_TARGETS` | Ports, signing of status tokens and attachment URLs, data folder, delivery retries |
+| Secret store | `SECRETS_MASTER_KEY` | Encrypts stored credentials (32 bytes, base64) |
+| Admin API | `ADMIN_DEV_TOKEN`, `ADMIN_DEV_USER_NAME`, `IMS_CLIENT_ID`, `ADMIN_ALLOWED_EMAIL_DOMAINS` | Local sign-in for the app; IMS sign-in (unverified) needs both IMS settings |
+| Engine | `ENGINE_TYPE`, `ENGINE_PORT`, `ENGINE_URL`, `ENGINE_PUBLIC_URL`, `ENGINE_ADMIN_KEY`, `ENGINE_MASTER_KEY` | Which engine app-created automations use; the local engine's management key and secret encryption |
+| Pre-configured automation | `AUTO_CLAIMS_FNOL_WEBHOOK_URL`, `AUTO_CLAIMS_FNOL_WEBHOOK_SECRET`, `AUTO_CLAIMS_FNOL_ENGINE_KEY`, `REVIEW_FORM_URL` | Referenced as `env:NAME` by `config/automations.json` |
+| LLM (optional; off until set) | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_API_KEY_HEADER`, `LLM_QUERY`, `LLM_VISION`, `LLM_TIMEOUT_MS` | See [Enabling a real LLM](#enabling-a-real-llm) |
+| Fraud agent | `ACME_FRAUD_PORT`, `ACME_FRAUD_MCP_URL`, `ACME_FRAUD_API_KEY` | The key you paste when registering the agent |
+| Mock apps | `MOCKS_PORT`, `MOCKS_URL`, `MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN` | Stored as the seeded connections' credentials |
+| Web | `DEMO_WEB_PORT`, `BIND_HOST` | Demo pages and the app; services listen on `127.0.0.1` unless `BIND_HOST` is set |
+
+`GATEWAY_ALLOW_LOCAL_TARGETS=true` allows `http://` and localhost targets for local development;
+without it, every outgoing target must be HTTPS and not a private address (checked by name, not
+DNS).
+
+`npm run init -- --force` regenerates every value. Secrets already stored in `.data/` can't be
+decrypted with the new master keys, so run `npm run reset` afterwards.
+
+`config/automations.json` holds the pre-configured automation, with `env:` references only; the
+gateway refuses literal secrets in it. Its `workflow` names the definition file the local engine
+runs, so the app can show it as a (read-only) diagram.
+
+### Ports and URLs
+
+| Port | Service | URL | Who uses it |
+|---|---|---|---|
+| 3001 | web (`scripts/static-server.js`) | http://localhost:3001/tools/form-automations.html#token=… | Raj: the Form Automations app |
+| | | http://localhost:3001/hackathon/demo/claim.html | Maya: the claim form |
+| | | http://localhost:3001/hackathon/demo/review.html?resume=… | Ana: the review form (from the review link only) |
+| | | http://localhost:3001/hackathon/demo/ | Everyone: index of the demo pages |
+| 8787 | gateway | http://localhost:8787/adobe/forms/af/… (`/health`) | The form block and the app call it; no UI |
+| 8790 | engine | http://localhost:8790/ | Everyone: engine executions; the gateway calls `/api` and `/webhooks` |
+| 8791 | Acme Fraud Check | http://localhost:8791/mcp, `/agent` | The gateway's agent broker; the Agents screen |
+| 8792 | mock apps | http://localhost:8792/ | Ana: mock Slack, email inbox and Salesforce cases |
+
+The smoke tests use the same services on ports +10000 (13001, 18787, 18790, 18791, 18792).
+
+### Stopping and restarting
+
+- **Stop**: Ctrl+C in the `npm start` terminal stops all five services.
+- **Restart** (Ctrl+C, then `npm start`) after changing code under `hackathon/` (gateway, engine,
+  agent, mocks), `.env` or `config/automations.json`.
+- **No restart** for changes to the app (`../tools/form-automations/`) or the form block
+  (`../blocks/form/`): reload the page (hard-refresh if it still looks old, see
+  [Troubleshooting](#troubleshooting)).
+- State in `.data/` survives restarts: submissions, attachments, secrets, agents, automations,
+  engine workflows and runs, form bindings. The mock inbox doesn't.
+- One service at a time: `npm run web`, `npm run gateway`, `npm run engine`,
+  `npm run fraud-agent`, `npm run mocks` (then `npm run seed` for the connections).
+
+### Resetting local state
+
+```bash
+# stop npm start first (Ctrl+C): the engine keeps its state in memory and would write it back
+cd hackathon
+npm run reset   # deletes .data/
+npm start
+```
+
+This clears submissions, attachments, stored secrets, registered agents, app-created automations,
+engine workflows and runs, and form bindings (the claim form goes back to `auto_claims_fnol`).
+`.env` is kept, and the demo connections are seeded again on start. Review links created before the
+reset stop working.
+
+### Running the tests
+
+| Command | Where | What it covers | Needs |
+|---|---|---|---|
+| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): gateway, webhooks, secrets, admin API, generator, refiner, validation, interpreter, engine, fraud agent | Node only |
+| `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path, and the app flow over the admin API | Node only |
+| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (including diagram, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram. Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
+| `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/` | Root `npm install` |
+| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`) and the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`), plus the rest of the boilerplate | Root `npm install` |
+| `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
+| `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
+
+The smoke tests start their own services on ports +10000 with a temporary data folder, so they can
+run while `npm start` is running. They never call an LLM.
+
+## Demo walkthrough
+
+Start with `npm start` ([Getting started](#getting-started)) and open the printed links.
 
 **Act 1: Raj builds the automation** (Form Automations app)
 
@@ -86,10 +526,10 @@ If an older `npm start` is still running, stop it first (Ctrl+C); the ports are 
    `fd:submit.workflow.automationId` is set to the new automation. Toast: "Form now submits to
    workflow".
 
-**Act 2: Maya submits.** Policy `P-88231`, "The rear bumper is dented and the tail light is
+**Act 2: Maya submits** (http://localhost:3001/hackathon/demo/claim.html). Policy `P-88231`, "The rear bumper is dented and the tail light is
 cracked", the photos from `demo/photos/`. The tracker shows Received → Automated review → In review.
 
-**Act 3: Ana reviews.** In the mock Slack, *Claim #1043 needs review: $3,400, low risk* → **Review
+**Act 3: Ana reviews** (http://localhost:8792/). In the mock Slack, *Claim #1043 needs review: $3,400, low risk* → **Review
 claim**. The review form is prefilled, including **Assessment made by: Rule-based estimator (no
 AI)**. Approve $3,150. Maya's tracker flips to **Approved** ("We'll pay $2,650 after your $500
 deductible"); the mock inbox shows her email and the Salesforce case. **Runs** in the app shows the
@@ -105,17 +545,112 @@ Auto-approve path: policy `P-10442` and "a stone chipped the windshield" ($450).
 policies: `P-66666` (fraud watchlist), `P-30017` (lapsed). `npm run reset` clears all local state
 (submissions, secrets, registered agents, app-created automations, form bindings).
 
-## Tests
+## Troubleshooting
+
+**The app shows the old UI, or a run has no diagram.** The browser can keep old module JavaScript
+(this happened during the hackathon), even though the dev server sends `cache-control: no-store`.
+Hard-refresh the app tab: **Cmd+Shift+R** on macOS, **Ctrl+Shift+R** or **Ctrl+F5** on Windows and
+Linux (or tick "Disable cache" in the DevTools Network tab). If the UI is new but runs still say
+"The workflow definition for this run is not available", or the review screen says "Couldn't check
+the workflow now", the gateway and engine are older than the app: restart `npm start`. Runs from
+before `50edcaf` show no inputs or outputs ("Inputs and outputs weren't recorded for this run").
+
+**An old `npm start` is still holding the ports.** The new one prints
+`Error: listen EADDRINUSE: address already in use 127.0.0.1:8787` and `[gateway] exited with code 1`,
+but may still print "Demo ready" because the old services answer, so you're running old code. Stop
+the old one with Ctrl+C in its terminal. If you can't find it, list what holds the ports and stop
+those processes:
 
 ```bash
-npm test               # unit tests (node:test)
-npm run smoke          # HTTP end to end: pre-configured path, and the app flow over the admin API
-npm run smoke:browser  # Chromium end to end: Act 1 in the app, Act 2 and Act 3 through the form block
-npm run lint           # repository ESLint rules (Node environment, see .eslintrc.cjs)
+lsof -nP -iTCP:3001,8787,8790,8791,8792 -sTCP:LISTEN   # PIDs of the listening services
+ps -o command= -p <PID>                                # check it's hackathon/…
+kill <PID>
 ```
 
-The smoke tests start their own services on ports +10000 with a temporary data folder, and never
-call an LLM. Form block tests live in `../test/unit/workflow.test.js`.
+**Where's the dev token and the app link?** `npm start` prints the app link with the token
+(`…/tools/form-automations.html#token=…`); scroll up to "Demo ready". The token is
+`ADMIN_DEV_TOKEN` in `hackathon/.env` (`grep '^ADMIN_DEV_TOKEN=' hackathon/.env`). The app takes it
+out of the URL and keeps it in the tab's session storage, so a fresh tab or window shows the
+sign-in screen: paste the token there or open the printed link again. "That token was not accepted"
+means the token doesn't match the running services: `.env` was regenerated (restart `npm start`
+and use the newly printed link), or the token comes from another checkout.
+
+**A review link says "This link has expired or has already been used."** Review links are single
+use and expire after at most 7 days; a link that was opened and submitted can't be used again. "This
+link is not valid." means the token is unknown, for example after `npm run reset`. Opening
+`review.html` without a link says "This form can only be opened from a review link." To get a new
+link, submit another claim that needs review (policy `P-88231`, the bumper description from Act 2)
+and use the new message in the mock Slack at http://localhost:8792/.
+If a reviewer's submit fails to reach the engine, the link is released so they can submit again.
+
+**Is an LLM configured?**
+
+- The app header shows "No LLM: rule-based, no AI" or "AI: <model> via <host>".
+- **Connections → Platform → AI provider (LLM)** says *Configured* or *Not configured*.
+- At startup the engine logs `ai_assess steps use …` or `no LLM provider configured: …`.
+- Over the API:
+
+  ```bash
+  cd hackathon
+  curl -s -H "authorization: Bearer $(grep '^ADMIN_DEV_TOKEN=' .env | cut -d= -f2-)" \
+    http://localhost:8787/adobe/forms/af/admin/session | grep -o '"llm":{[^}]*}'
+  ```
+
+**Check says the agent isn't registered.** Register Acme Fraud Check under **Agents** (Act 1 step
+2), then **Re-check** in the wizard.
+
+## Enabling a real LLM
+
+The LLM is off by default. When it's configured, text to workflow, refinement and `ai_assess`
+steps use it; every place that says AI then names the model.
+
+1. Pick a provider approved for this data (for example an Adobe-approved Azure OpenAI deployment).
+   Any OpenAI-compatible Chat Completions endpoint works.
+2. In `hackathon/.env`, uncomment and set the `LLM_*` lines (the gateway and the engine both read
+   them). For an OpenAI-compatible endpoint:
+
+   ```bash
+   LLM_BASE_URL=https://api.openai.com/v1
+   LLM_API_KEY=<your key>
+   LLM_MODEL=gpt-4o-mini
+   # LLM_VISION=true      # send PNG, JPEG, WebP and GIF photos to the model (not the SVG samples)
+   # LLM_TIMEOUT_MS=60000
+   ```
+
+   For Azure OpenAI:
+
+   ```bash
+   LLM_BASE_URL=https://<resource>.openai.azure.com/openai/deployments/<deployment>
+   LLM_API_KEY=<your key>
+   LLM_MODEL=<deployment>
+   LLM_API_KEY_HEADER=api-key
+   LLM_QUERY=api-version=2024-10-21
+   ```
+
+3. Restart: Ctrl+C, then `npm start`. The engine logs `ai_assess steps use …`.
+4. Hard-refresh the app ([Troubleshooting](#troubleshooting)).
+
+What changes in the UI:
+
+- The header badge shows `AI: <model> via <host>`; **Connections → AI provider (LLM)** says
+  *Configured*.
+- **Describe** offers "Automatic: AI (<model>), rule-based template as fallback" (the default) and
+  "AI only". The review banner says **Generated by AI**; if the model's output is invalid, the
+  template is used and the banner says why.
+- **Refine** uses the model (unless you picked the rule-based template in **Describe**), with the
+  rule-based refiner as the labeled fallback; the card says **Refined by AI**.
+- In the editor, the assessment step's chip says `AI: <model>, rules fallback`. In runs and on the
+  review form, "Assessment made by" shows `AI: <model> via <host>` and whether photos were sent.
+
+At run time an `ai_assess` step in *Automatic* mode calls the model. The "rules fallback" in the
+chip and in the step's **Mode** menu means rules are used while no LLM is configured: once one is,
+a failed call fails the step and the run rather than silently switching to rules. Set the step's
+mode to "Rules only (no AI)" to keep the rule-based estimator, and use the wizard's **Test** before
+activating.
+
+The key stays in the gateway and engine environment; it never reaches the browser or a form.
+Still to do with a real provider: prompt tuning and evaluation against sample prompts, and
+checking the workflows a model produces for other forms (the template only covers claim triage).
 
 ## Architecture
 
@@ -176,71 +711,6 @@ Values use a small expression language (`lib/expressions.js`): `{{ steps.damage.
 filters are fixed. Conditions are JSON (`{"all": [{"path", "op", "value", "reason"}]}`), so they can
 be validated, generated and explained.
 
-### Text to workflow
-
-`POST /admin/automations/generate` returns a definition, the field mapping (inside `inputs`), the
-requirements and `generatedBy`:
-
-- **Rule-based template** (default; no AI): keyword rules for the "Claim triage" template. It
-  reports, per sentence, what it understood, what isn't supported (PDF, SMS, Teams) and what it
-  didn't understand. Agents are matched by name; an unregistered agent becomes a placeholder and a
-  missing requirement.
-- **LLM** (when configured): the model gets the schema, the registered agents and connections, the
-  form's fields and an example; its output is validated and its references checked. Invalid output
-  is rejected; in automatic mode the template is used instead and the UI says why.
-
-`generatedBy` is set by the gateway from its stored generation, never by the client, and edits
-after generation are marked.
-
-Editing and refining (the review screen of the wizard, or **Edit workflow** on an automation):
-
-- `POST /admin/automations/validate {definition, form}` returns `errors: [{message, stepId}]` and
-  the requirements. Besides the schema, it checks that a step only uses outputs of steps that run
-  before it, which catches reorders that would break a run.
-- `POST /admin/automations/refine {definition, instruction, form, generator}` applies a follow-up
-  instruction to the current definition (so manual edits are kept) and returns the new definition,
-  `changes` (per step: added, removed, moved, changed settings with before/after; see
-  `workflow/diff.js`) and `refinedBy`: **Rule-based refiner (no AI)**, or the LLM when configured,
-  with the rules as a labeled fallback. Saving with `refinementIds` records the refinements on the
-  automation; like `generatedBy`, their labels come from the gateway.
-- The definition is the single source of truth: the diagram and side panel only read it, every
-  edit produces a new definition (with undo), and saving validates it again on the server.
-
-### AI labeling
-
-- The app header shows "No LLM: rule-based, no AI" or the configured model.
-- Generated workflows carry **Generated by rules (no AI)** or **Generated by AI** (model and host).
-- Refinements carry **Refined by rules (no AI)** or **Refined by AI**.
-- In the diagram, an assessment step says **rules (no AI)** unless an LLM is configured (then
-  `AI: <model>`); in a run it shows what actually ran.
-- Each run step records what it ran on: `Rule-based estimator (no AI)`, `AI: <model> via <host>`,
-  `Agent …`, `Mock data table …`. The review form shows it as "Assessment made by".
-- The claim tracker's step is "Automated review", which is true either way.
-
-### Agents, connections and secrets
-
-- **Agents** (`/admin/agents`): MCP (Streamable HTTP) or HTTP, auth by Bearer token or a custom
-  header. Registering stores the key in the secret store; discovery lists MCP tools; the test panel
-  sends an agent task request and checks the response against the contract. Engines call
-  `POST /agents/{id}/invoke` with the engine key; the gateway checks the automation may use that
-  agent, injects the key and records the call (decision, confidence, contract warnings) on the
-  submission.
-- **Connections** (`/admin/connections`): typed (Slack incoming webhook, HTTP email API,
-  Salesforce), shared by all automations, connected by an admin. Engines call
-  `POST /connections/{id}/actions/{notify|create_record}`. Test runs prefix messages with [TEST].
-- **Secrets** (`/admin/secrets`): write-only (`PUT …/credential {value}`), AES-256-GCM with
-  `SECRETS_MASTER_KEY`, bound to their record id, listed with a masked value and owner. Automation
-  webhook secrets, engine keys and engine webhook URLs live here too.
-
-### Engine adapter
-
-`gateway/engines/index.js` defines the interface: `createWorkflow`, `updateWorkflow`, `activate`,
-`deactivate`, `testRun`, `listRuns`, `getRun`. `ENGINE_TYPE` selects the adapter:
-
-- `local` (default): `engine/`, over its management API (`/api/workflows/{id}`, `/api/runs`).
-  Workflow secrets are encrypted at rest with `ENGINE_MASTER_KEY`.
-- `fusion`: a stub. See [Connecting Workfront Fusion](#connecting-workfront-fusion).
-
 ### Binding an automation to a form
 
 Activating writes only `fd:submit.workflow.automationId` (and `actionName: workflow`) into the form
@@ -254,7 +724,9 @@ definition. The app does it with the user's credentials:
   is a JSON file in DA. Universal Editor forms keep `fd:submit` in AEM instead, so binding them
   means writing the property through AEM (for example the UE/Sling API) rather than DA.
 
-## Gateway API
+## Reference
+
+### Gateway API
 
 All routes are under `/adobe/forms/af`, mirroring the FSS layout.
 
@@ -269,10 +741,41 @@ All routes are under `/adobe/forms/af`, mirroring the FSS layout.
 | POST | `/resume-links` | Engine | `{submissionId, formUrl, prefill, expiresIn?}` → `{token, url, expiresAt}` |
 | POST | `/agents/{agentId}/invoke` | Engine | Agent task request → response |
 | POST | `/connections/{id}/actions/{action}` | Engine | `{submissionId, …}`; `notify` or `create_record` |
-| * | `/admin/…` | App | Config API, see `gateway/admin.js` |
+| * | `/admin/…` | App | Config API, see [Admin API](#admin-api) |
 
 Engine calls use `Authorization: Bearer <engine key>` of the automation that owns the submission.
 Admin calls use the dev token locally or an IMS token in Experience Workspace.
+
+### Admin API
+
+Under `/adobe/forms/af/admin`, with `Authorization: Bearer <ADMIN_DEV_TOKEN>` locally (an IMS token
+in Experience Workspace). Secrets go in and never come back out: responses carry secret ids and
+masked values only.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `session` | Who's signed in; engine, LLM and generator status |
+| GET | `connections`, `secrets` | Connections with masked credentials; stored secrets, masked |
+| POST | `connections` | `{id, type, name, config, credential?}` |
+| PUT, DELETE | `connections/{id}/credential` | Store `{value}` or remove the credential |
+| GET, POST | `agents` | List, or register `{name, protocol, url, auth, credential?, tool?}` |
+| GET, PATCH, DELETE | `agents/{id}` | Detail, update, remove |
+| POST | `agents/{id}/discover`, `agents/{id}/test` | MCP tool discovery; test call `{request}` |
+| POST | `automations/generate` | `{prompt, form, reviewFormUrl, generator}` → definition, `generatedBy`, requirements |
+| POST | `automations/refine` | `{definition, instruction, form, generator}` → definition, `changes`, `refinedBy`, `refinementId` |
+| POST | `automations/validate` | `{definition, form}` → `{valid, errors: [{message, stepId}], requirements}` |
+| GET, POST | `automations` | List, or create `{name, form, prompt, definition, generationId, refinementIds}` |
+| GET, PATCH | `automations/{id}` | Detail; update `{name, definition, refinementIds}` (validated; a live automation is redeployed first) |
+| POST | `automations/{id}/test` | Sample submission (multipart or JSON) → test run |
+| POST | `automations/{id}/activate`, `automations/{id}/deactivate` | Deploy and turn on; pause |
+| GET | `runs?automationId=&limit=`, `runs/{submissionId}` | Run list; detail with the engine run, trace and definition |
+
+`changes` lists, per step, whether it was added, removed, moved or changed, with the settings'
+before and after values (`workflow/diff.js`). `generatedBy` and refinement labels come from the
+gateway's own records, not from the client.
+
+The local web server adds `/dev-content/list` and `/dev-content/source/{path}` (same token), a
+subset of the DA admin API used to list forms and bind automations locally.
 
 ### Event contract
 
@@ -312,19 +815,6 @@ retried with back-off; other 4xx fail fast. Redirects aren't followed.
 - request `{task, instructions, submission: {id, form, data, attachments[]}, context}`
 - response `{decision, confidence, summary, fields, nextAction: continue|needs_human|request_more_info|reject, audit}`
 
-## Configuration
-
-`.env` (from `.env.example`; `npm start` or `npm run init` generates secrets and adds new keys to an
-existing file). Main settings: `SECRETS_MASTER_KEY`, `ENGINE_MASTER_KEY` (32-byte base64 keys),
-`ADMIN_DEV_TOKEN`, `ENGINE_TYPE`, `ENGINE_ADMIN_KEY`, `LLM_*` (optional), mock app tokens, ports.
-`GATEWAY_ALLOW_LOCAL_TARGETS=true` allows `http://` and localhost targets for local development;
-without it, every outgoing target must be HTTPS and not a private address (checked by name, not DNS).
-Services listen on `127.0.0.1` unless `BIND_HOST` is set.
-
-`config/automations.json` holds the pre-configured automation, with `env:` references only; the
-gateway refuses literal secrets in it. Its `workflow` names the definition file the local engine
-runs, so the app can show it as a (read-only) diagram.
-
 ## Connecting Workfront Fusion
 
 The adapter (`gateway/engines/fusion.js`) is a stub because the sandbox isn't provisioned. From the
@@ -358,18 +848,6 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
    (`{stepId, status, branch, input, output, durationMs}`), for example by naming each Fusion module
    after its step id and mapping the execution log details. Until then, runs show the automation's
    definition without the step states.
-
-## Using a real LLM provider
-
-1. Pick a provider approved for this data (e.g. an Adobe-approved Azure OpenAI deployment).
-2. Set on the gateway and the engine (`.env`): `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`; for
-   Azure also `LLM_API_KEY_HEADER=api-key` and `LLM_QUERY=api-version=…`. `LLM_VISION=true` sends
-   PNG, JPEG, WebP and GIF photos (not the SVG samples) to the model.
-3. Restart. The app header, the generator and every assessment step then show the model; the
-   template stays as the fallback.
-
-Still to do with a real provider: prompt tuning and evaluation against sample prompts, and checking
-the generated workflows a model produces for other forms (the template only covers claim triage).
 
 ## Production mapping
 
