@@ -2730,6 +2730,11 @@ button.fa-node-selected:hover {
     }
 }
 
+.fa-main textarea[aria-invalid="true"] {
+    border-color: var(--fa-negative);
+    box-shadow: 0 0 0 1px var(--fa-negative);
+}
+
 @media (width <= 800px) {
     .fa-columns {
         grid-template-columns: 1fr;

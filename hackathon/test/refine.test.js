@@ -6,7 +6,8 @@ import { validateDefinition } from '../workflow/definition.js';
 import { describeDiff, diffDefinitions } from '../workflow/diff.js';
 
 const claims = () => JSON.parse(readFileSync(new URL('../workflows/claims-triage.json', import.meta.url), 'utf8'));
-const CONNECTIONS = [{ id: 'slack', type: 'slack' }, { id: 'mail', type: 'email' }, { id: 'sf', type: 'salesforce' }];
+// the REST presets, under other ids
+const CONNECTIONS = [{ id: 'slack', type: 'rest', preset: 'slack' }, { id: 'mail', type: 'rest', preset: 'email' }, { id: 'sf', type: 'rest', preset: 'salesforce' }];
 
 test('the diff reports changed settings, moves, additions and removals by step', () => {
   const before = claims();
@@ -15,7 +16,7 @@ test('the diff reports changed settings, moves, additions and removals by step',
   route.when.all[0].value = 1500;
   [after.steps[1], after.steps[2]] = [after.steps[2], after.steps[1]];
   route.then.push({
-    id: 'thanks', type: 'notify', connection: 'email', to: '{{ input.email }}', text: 'Thanks',
+    id: 'thanks', type: 'call_action', connection: 'email', action: 'send_email', input: { to: '{{ input.email }}', subject: 'Thanks' },
   });
   after.steps = after.steps.filter((s) => s.id !== 'case');
   const { steps, general } = diffDefinitions(before, after);
@@ -51,7 +52,15 @@ test('the rule-based refiner changes the threshold and the review channel, keepi
   const route = result.definition.steps.find((s) => s.id === 'route');
   assert.equal(route.when.all[0].value, 1500);
   assert.match(route.when.all[0].reason, /is \$1,500 or more$/);
-  assert.equal(route.else[0].notify.connection, 'mail');
+  const { notify } = route.else[0];
+  assert.deepEqual([notify.connection, notify.action, notify.input.to], ['mail', 'send_email', 'adjusters@acme-insurance.example']);
+  assert.match(notify.input.subject, /^\*?Claim #\{\{ run\.number \}\} needs review/);
+  assert.match(notify.input.text, /needs review.*\n\nReview claim: \{\{ link\.url \}\}$/s, 'the same request, with the link');
+  const back = refineWithRules(result.definition, 'Send review requests in Slack.', { connections: CONNECTIONS });
+  const slack = back.definition.steps.find((s) => s.id === 'route').else[0].notify;
+  assert.deepEqual([slack.connection, slack.action, slack.input.channel], ['slack', 'post_message', '#claims-review']);
+  assert.match(slack.input.text, /\n<\{\{ link\.url \}\}\|Review claim>$/);
+  assert.equal(slack.input.text.match(/link\.url/g).length, 1, 'the link is added once');
   assert.equal(result.definition.steps[0].publicMessage, 'Edited by hand');
   assert.deepEqual(result.sentences.map((s) => s.matched), [['Amount threshold: $1,500'], ['Review requests via email']]);
   assert.deepEqual(result.notes, []);
@@ -67,7 +76,7 @@ test('the rule-based refiner removes and adds the Salesforce case and customer e
   assert.deepEqual(validateDefinition(noCase.definition), []);
   const withCase = refineWithRules(noCase.definition, 'Also create a Salesforce case.', { connections: CONNECTIONS });
   const added = withCase.definition.steps.at(-1);
-  assert.deepEqual([added.id, added.type, added.connection], ['case', 'create_record', 'sf']);
+  assert.deepEqual([added.id, added.type, added.connection, added.action, added.input.object], ['case', 'call_action', 'sf', 'create_record', 'Case']);
   assert.deepEqual(validateDefinition(withCase.definition), []);
 });
 

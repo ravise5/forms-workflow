@@ -42,9 +42,19 @@ function fakeDeps({ llm = createScriptedLlm(), assess } = {}) {
         calls.links.push(body);
         return { url: `${body.formUrl}?resume=tok`, expiresAt: 'later' };
       },
-      connectionAction: async (id, action, payload) => {
-        (action === 'create_record' ? calls.records : calls.notifications).push({ id, action, ...payload });
-        return { ok: true, id: 'rec_1' };
+      // REST actions (the Slack, Email and Salesforce presets): messages and records
+      callAction: async (id, action, input, { stepId } = {}) => {
+        (action.startsWith('create_') ? calls.records : calls.notifications).push({
+          id, action, stepId, ...input,
+        });
+        return {
+          ok: true,
+          status: 200,
+          output: { id: 'rec_1', httpStatus: 200 },
+          request: { method: 'POST', url: `https://${id}.test/${action}`, headers: {} },
+          response: { status: 200, body: { id: 'rec_1' } },
+          durationMs: 1,
+        };
       },
       listTools: async (connection) => {
         assert.equal(connection, 'acme-fraud-check');
@@ -176,7 +186,7 @@ test('only the review an agent handed the run to gets its reason', async () => {
         name: id,
         form: 'https://site.test/review',
         prefill: { why: "{{ escalation.reason | default: 'routine' }}" },
-        notify: { connection: 'slack', to: 'x', text: 'Review' },
+        notify: { connection: 'slack', action: 'post_message', input: { text: 'Review <{{ link.url }}|Open>' } },
         on: { approve: [] },
       })),
     ],
@@ -203,7 +213,10 @@ test('call_action steps call a REST action deterministically, and follow onError
   const { deps, calls } = fakeDeps();
   calls.actions = [];
   const answers = { 'P-10442': { status: 200, body: POLICIES['P-10442'] }, 'P-0': { status: 503 } };
+  const presets = deps.callAction;
   deps.callAction = async (connection, action, input, { stepId }) => {
+    // emails, review requests and the case: the presets' fake
+    if (action !== 'get_policy') return presets(connection, action, input, { stepId });
     calls.actions.push({
       connection, action, input, stepId,
     });
@@ -367,4 +380,35 @@ test('a run whose LLM call fails still reaches the reviewer, with the fallback o
   assert.equal(damage.source.label, 'LLM failed (HTTP 503) → Rule-based estimator (no AI)');
   assert.equal(calls.links[0].prefill.assessmentSource, 'LLM failed (HTTP 503) → Rule-based estimator (no AI)');
   assert.equal(calls.links[0].prefill.assessmentEstimate, 3400);
+});
+
+test('runs that started with the old app connection steps send through the REST presets', async () => {
+  const legacy = {
+    schema: 'forms-workflow/v1',
+    name: 'Old',
+    inputs: { email: { field: 'email' } },
+    steps: [
+      {
+        id: 'mail', type: 'notify', connection: 'email', to: '{{ input.email }}', subject: 'Received', text: 'Thanks',
+      },
+      {
+        id: 'case', type: 'create_record', connection: 'salesforce', object: 'Case', fields: { Subject: 'Claim {{ run.number }}' },
+      },
+      {
+        id: 'review', type: 'human_review', form: 'https://site.test/review', notify: { connection: 'slack', text: 'Please review' }, on: { approve: [] },
+      },
+    ],
+  };
+  const { deps, calls } = fakeDeps();
+  const run = { id: 'run_old', number: 7, steps: [] };
+  await startRun({
+    definition: legacy, event: event({ email: 'maya@example.com' }), run, deps,
+  });
+  assert.equal(run.status, 'waiting');
+  assert.deepEqual(calls.notifications.map((n) => [n.id, n.action, n.to || null, n.text]), [
+    ['email', 'send_email', 'maya@example.com', 'Thanks'],
+    ['slack', 'post_message', null, 'Please review\n<https://site.test/review?resume=tok|Open>'],
+  ]);
+  assert.deepEqual([calls.records[0].action, calls.records[0].object, calls.records[0].fields], ['create_record', 'Case', { Subject: 'Claim 7' }]);
+  assert.deepEqual(run.steps.map((s) => [s.stepId, s.type]), [['mail', 'call_action'], ['case', 'call_action'], ['review', 'human_review']]);
 });

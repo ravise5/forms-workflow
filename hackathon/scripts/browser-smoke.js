@@ -64,13 +64,17 @@ async function actOne(browser, env, errors) {
 
   await raj.click('a[href="#connections"]');
   await raj.waitForSelector('[data-connection="acme-fraud-check"][data-type="mcp"]');
-  const cards = await Promise.all(['slack', 'email', 'salesforce'].map((id) => raj.textContent(`[data-connection="${id}"]`)));
-  cards.forEach((text) => assert.match(text, /Connected.*Acme admin/s));
+  // Slack, Email and Salesforce are REST presets, with their actions
+  const cards = await Promise.all(['slack', 'email', 'salesforce'].map((id) => raj.textContent(`[data-connection="${id}"][data-type="rest"]`)));
+  cards.forEach((text) => assert.match(text, /REST.*Preset.*Connected.*Acme admin/s));
+  assert.match(cards[0], /POST.*\/chat\.postMessage.*post_message/s);
+  assert.match(cards[2], /create_case.*create_record/s);
+  assert.equal(await raj.$$eval('h2', (l) => l.filter((x) => x.textContent === 'App connections').length), 0, 'no App connections any more');
   assert.match(await raj.textContent('[data-connection="acme-fraud-check"]'), /Connected.*check_claim_fraud.*get_claim_history/s);
   assert.match(await raj.textContent('[data-panel="llm"]'), new RegExp(`Configured.*${SCRIPTED_MODEL}`, 's'));
   await assertNoSecrets(raj, env);
   await capture(raj, '1a-connections');
-  log('Act 1: MCP servers and app connections are connected by Acme admin and shown masked');
+  log('Act 1: MCP servers and the Slack, Email and Salesforce REST presets are connected by Acme admin and shown masked');
 
   await raj.click('[data-connection="acme-fraud-check"] >> text=Test a tool');
   await raj.selectOption('[data-panel="mcp-test"] select', 'check_claim_fraud');
@@ -261,7 +265,7 @@ async function actTwoAndThree(browser, env, errors) {
   log('Act 2: Maya submitted the claim; her tracker shows "In review"');
 
   const { slack } = await (await fetch(`${env.MOCKS_URL}/api/messages`)).json();
-  const message = slack.find((m) => Date.parse(m.at) >= submittedAt && !m.text.startsWith('[TEST]'));
+  const message = slack.find((m) => Date.parse(m.at) >= submittedAt && !m.test);
   assert.match(message.text, /needs review\*: \$3,400, low risk/);
   const inbox = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   await inbox.goto(env.MOCKS_URL);

@@ -164,7 +164,9 @@ export function readAction(body, { auth } = {}) {
   const headers = readHeaders(body.headers, `${at}: headers`, auth);
   let requestBody = body.body;
   if (requestBody === '' || requestBody === null) requestBody = undefined;
-  if (typeof requestBody === 'string') {
+  // a whole "{{param}}" is the body itself (e.g. an object parameter); other text is JSON
+  if (typeof requestBody === 'string' && WHOLE_PLACEHOLDER.test(requestBody.trim())) requestBody = requestBody.trim();
+  else if (typeof requestBody === 'string') {
     try {
       requestBody = JSON.parse(requestBody);
     } catch (e) {
@@ -194,15 +196,19 @@ export function readAction(body, { auth } = {}) {
     seen.add(paramName);
     const type = p.type || 'string';
     if (!PARAM_TYPES.includes(type)) throw bad(`${at}: parameter "${paramName}" type must be one of ${PARAM_TYPES.join(', ')}`);
-    // never keep an example of a credential-like parameter (it's shown to agents)
+    // never keep an example or default of a credential-like parameter (they're shown to agents)
     const example = p.example === undefined || p.example === null || p.example === '' || SECRETISH.test(paramName) ? undefined : p.example;
     if (example !== undefined && JSON.stringify(example).length > 1000) throw bad(`${at}: the example of "${paramName}" is too long`);
+    // used when a step gives no value, e.g. the Slack channel of a migrated connector
+    const fallback = p.default === undefined || p.default === null || p.default === '' || SECRETISH.test(paramName) ? undefined : p.default;
+    if (fallback !== undefined && JSON.stringify(fallback).length > 1000) throw bad(`${at}: the default of "${paramName}" is too long`);
     return {
       name: paramName,
       type,
       required: p.required !== false,
       description: text(p.description, 300),
       ...(example !== undefined && { example }),
+      ...(fallback !== undefined && { default: fallback }),
     };
   });
   const used = placeholders([path, query, headers, requestBody ?? null]);
@@ -252,9 +258,12 @@ export function actionTool(action) {
     inputSchema: {
       type: 'object',
       properties: Object.fromEntries(action.params.map((p) => [p.name, {
-        type: p.type, ...(p.description && { description: p.description }), ...(p.example !== undefined && { examples: [p.example] }),
+        type: p.type,
+        ...(p.description && { description: p.description }),
+        ...(p.example !== undefined && { examples: [p.example] }),
+        ...(p.default !== undefined && { default: p.default }),
       }])),
-      required: action.params.filter((p) => p.required).map((p) => p.name),
+      required: action.params.filter((p) => p.required && p.default === undefined).map((p) => p.name),
     },
   };
 }
@@ -266,8 +275,11 @@ export function readInput(action, input = {}) {
   const values = {};
   const problems = [];
   const given = isPlainObject(input) ? input : {};
-  action.params.forEach(({ name, type, required }) => {
+  action.params.forEach(({
+    name, type, required, default: fallback,
+  }) => {
     let value = Object.hasOwn(given, name) ? given[name] : undefined;
+    if ((value === undefined || value === null || value === '') && fallback !== undefined) value = fallback;
     if (value === undefined || value === null || value === '') {
       if (required) problems.push(`${name} is required`);
       return;

@@ -108,7 +108,7 @@ Experience Workspace, it uses the SDK's IMS token and lists forms through the DA
 |---|---|
 | **Automations** (`#automations`) | List: form, status, generator, run counts and success rate. Detail: the workflow as a read-only diagram (click a step for its settings), field mapping, requirements, recent runs; **Edit workflow**, **Pause** / **Activate**, **Continue setup** for drafts. The pre-configured automation is read-only. |
 | **New automation** (`#new`) | The wizard below. |
-| **Connections** (`#connections`) | Shared by all automations and connected once by an admin. **MCP servers**: add one by URL (Streamable HTTP) with no auth, a Bearer token or custom headers; its tools are discovered (`tools/list`) and shown as chips; **Test a tool** with sample arguments (called through the gateway); **Refresh tools**, **Replace credential**, **Remove** (refused while an automation uses it). "Ready to connect" offers the local mock MCP servers (HubSpot, Slack, Email, Salesforce). **Custom REST connectors**: base URL, auth and actions defined by hand or imported from cURL, with a test panel that shows the masked request ([below](#custom-rest-connectors-and-call_action-steps)); **Import from cURL** creates a connector and its first action from one pasted command ([below](#import-from-curl)); "Ready to connect" offers the mock Acme Policy Admin API with its sample cURL commands. The "Add an app connection" card also lists **Add MCP connection**, **Add custom REST connector** and **Import from cURL** for any other service. **App connections**: the fixed Slack, Email and Salesforce connectors used by `notify`, `create_record` and review requests. "Platform" shows the LLM provider and the workflow engine. "Stored secrets" lists everything the gateway holds, masked, with its owner. |
+| **Connections** (`#connections`) | Shared by all automations and connected once by an admin. **MCP servers**: add one by URL (Streamable HTTP) with no auth, a Bearer token or custom headers; its tools are discovered (`tools/list`) and shown as chips; **Test a tool** with sample arguments (called through the gateway); **Refresh tools**, **Replace credential**, **Remove** (refused while an automation uses it). "Ready to connect" offers the local mock MCP servers (HubSpot, Slack, Email, Salesforce). **Custom REST connectors**: base URL, auth and actions defined by hand or imported from cURL, with a test panel that shows the masked request ([below](#custom-rest-connectors-and-call_action-steps)); **Import from cURL** creates a connector and its first action from one pasted command ([below](#import-from-curl)); "Ready to connect" offers the Slack, Email and Salesforce [REST presets](#rest-presets-slack-email-and-salesforce) (when not connected) and the mock Acme Policy Admin API with its sample cURL commands. There are only two kinds of connection: MCP servers and REST APIs. "Platform" shows the LLM provider and the workflow engine. "Stored secrets" lists everything the gateway holds, masked, with its owner. |
 | **Runs** (`#runs`) | Every submission, filterable by automation. Detail: the run on the workflow diagram ([below](#workflow-diagram-editor-refine-and-validation)), status history, delivery, step log, gateway calls, the related review submission, submitted data and outputs. Updates live. |
 
 The **New automation** wizard:
@@ -129,7 +129,8 @@ The **New automation** wizard:
    connections added since.
 5. **Test**: runs the workflow once in the engine with sample data and the sample photos. Agent
    steps really run on the LLM and call MCP tools (the calls carry a test flag and the mock apps
-   mark them [TEST]); app connections mark messages and records [TEST]. The diagram shows the run
+   mark them [TEST]); REST calls carry `X-Adobe-Forms-Test: true`, and the mocks mark those [TEST]
+   too. The diagram shows the run
    live.
 6. **Activate**: deploys the workflow to the engine (a webhook signing secret and an engine key
    are created in the secret store), turns it on and binds the form by setting
@@ -147,7 +148,8 @@ Text to workflow (`POST /admin/automations/generate`) returns a definition, the 
   connection get a generic agent step. A service without a connection gets the note "X isn't
   connected: add it as an MCP connection, then generate again."
 - **LLM** (when configured): the model gets the schema, the MCP connections with their tool lists,
-  the app connections, the form's fields and an example; its output is validated and its
+  the REST connectors with their actions, the REST presets that aren't connected yet (usable by
+  id), the form's fields and an example; its output is validated and its
   connection and tool references checked. Invalid output is rejected; in automatic mode the
   template is used instead and the UI says why.
 - Both report `services`: the third-party services the description names (a fixed list of SaaS
@@ -206,16 +208,16 @@ LLM tool-use loop over the tools of MCP servers that an admin connected once.
   failure, invalid result, no result), the step follows `onError`: by default it hands the run to
   the review with "Acme Fraud Check couldn't run: no LLM is configured". There's no rule-based
   stand-in for agent steps. The wizard and Check say "requires an LLM" when none is configured.
-- **Review requests over MCP**: a `human_review` step can notify through an MCP tool
-  (`notify: {connection, tool, arguments}`, with `{{ link.url }}`). It's a direct tool call, not an
+- **Review requests without an LLM**: a `human_review` step sends the review link with a REST action
+  (`notify: {connection, action, input}`, e.g. the Slack preset's `post_message`) or an MCP tool
+  (`notify: {connection, tool, arguments}`), with `{{ link.url }}`. It's a direct call, not an
   agent step, so review requests still go out when the LLM is down.
 - **MCP connections**: register a URL (Streamable HTTP; JSON or SSE-framed responses), auth (none,
   Bearer, or custom headers) and the credential (stored encrypted, write-only). Tools are
   discovered and stored; **Test a tool** calls one through the gateway. Each call opens an MCP
   session and ends it afterwards. Pointing a connection at another server (a new URL origin) or
   changing its auth drops the stored credential and the discovered tools, so a credential is
-  never sent to a server it wasn't given for. The legacy Slack, Email and
-  Salesforce app connections still work alongside, for `notify` and `create_record` steps.
+  never sent to a server it wasn't given for.
 
 **In the app**
 
@@ -365,6 +367,88 @@ curl -s http://localhost:8792/policy-admin/v1/policies/P-88231 \
   -H "x-api-key: $(grep '^MOCK_POLICY_ADMIN_KEY=' .env | cut -d= -f2-)"
 # {"policyNumber":"P-88231","holder":"Maya Lopez","status":"active","deductible":500,…}
 ```
+
+### REST presets: Slack, Email and Salesforce
+
+There are two kinds of connection: **MCP servers** and **REST APIs**. Slack, Email and Salesforce
+used to be fixed "app connections" with their own step types (`notify`, `create_record`); they're
+REST presets now: custom REST connectors with the base URL, sign-in and actions filled in.
+
+**What it does**
+
+| Preset | Base URL (demo / real) | Sign-in | Actions (no AI) |
+|---|---|---|---|
+| `slack` | `http://localhost:8792/slack/api` / `https://slack.com/api` | Bearer bot token | `post_message` → `POST /chat.postMessage {channel, text}`; `<url\|label>` in the text is a link |
+| `email` | `http://localhost:8792/email/v1` / an HTTP email API | Bearer API key | `send_email` → `POST /send {from, to, subject, text}` (from `claims@acme-insurance.example`) |
+| `salesforce` | `http://localhost:8792/salesforce/services/data/v60.0` / `https://<instance>.my.salesforce.com/services/data/v60.0` | Bearer access token | `create_case` → `POST /sobjects/Case/ {Subject, Description, Origin, Status}`; `create_record` → `POST /sobjects/{{object}}/` with the `fields` object as the body |
+
+- Workflows use them like any REST connector: emails, Slack messages and Salesforce records are
+  `call_action` steps, and a `human_review` step sends its review request with
+  `notify: {connection, action, input}` (for example `post_message` with
+  `"text": "…\n<{{ link.url }}|Review claim>"`). They can also be agent tools.
+- The generators use them: the rule-based template and refiner emit `call_action` steps on the
+  presets ("Send review requests by email instead of Slack" swaps `post_message` for `send_email`
+  and keeps the message); the LLM is told the presets' ids and actions, and may use them **before
+  they're connected**: they show up as unmet connections, not as an invalid workflow. So a
+  description generated with nothing connected is a valid draft with placeholders and connections
+  to add (it used to fail validation and fall back to the rules).
+- In the app: the presets are under **Connections → Custom REST connectors** with a *Preset*
+  badge and their actions. When one isn't connected, "Ready to connect" offers it: **Use** fills
+  in the form (paste the token), and the test panel opens on its first action. The step menu (+ on
+  an arrow) has **Send an email**, **Post to Slack** and **Create a Salesforce case**, which add a
+  `call_action` on the preset. A review step's panel picks the connector, the action and the
+  message fields.
+- Slack: the incoming webhook is replaced by the Web API, because a webhook URL is itself the
+  secret and a REST connector keeps credentials out of its URL. The mock serves `chat.postMessage`
+  with the same token (`MOCK_SLACK_WEBHOOK_TOKEN`).
+
+#### Migrating from app connections
+
+Nothing to do for the demo: restart `npm start`.
+
+- **Connections**: when the gateway starts, each stored `slack`, `email` or `salesforce` app
+  connection becomes the matching REST preset with the same id and name.
+  - Email keeps its endpoint (the old API URL is split into base URL and the action's path), its
+    sender and its key; Salesforce keeps its instance, API version and token. Both become Bearer
+    tokens.
+  - Slack keeps its channel as the default of `post_message`'s `channel`, so old steps without a
+    channel still send. The local Slack mock's webhook URL becomes its bot token; a real Slack
+    webhook URL can't, so that connector is left without a credential ("Slack incoming webhooks
+    became the Slack Web API: add a bot token").
+  - An old URL a REST connector refuses (for example with a user name in it) gets the preset's
+    default base URL and no credential, with a note. A record that can't be migrated at all is
+    left as it was and logged; the gateway still starts. The old secret is deleted only after the
+    new connector is stored. The gateway log lists what was migrated.
+  - Creating a connection with `type: "slack"` (or email, salesforce) is refused with a pointer to
+    `{"type": "rest", "preset": …}`.
+- **Workflows**: definitions are migrated when they're loaded or received (saved automations,
+  the pre-configured workflow, the app's validate, refine and save calls, LLM output, run details)
+  by `workflow/migrate.js`: a `notify` on an Email connector → `call_action send_email`, on a
+  Slack connector → `post_message` (a `link` becomes `<link|label>`); `create_record` →
+  `call_action create_record {object, fields}`; the old review `notify: {to, subject, text,
+  linkText}` → `{action, input}` with `{{ link.url }}` in the text. The gateway decides Email or
+  Slack by the preset each connection is, whatever its id. Step ids stay the same.
+- **Runs already in the engine**: the engine runs the definitions it was given, so steps of runs
+  under way, and of automations activated before the upgrade, are migrated as they run. The
+  engine doesn't know the connections: it picks Email when the connection id or the recipient
+  says so (an email address, `input.email`) and Slack otherwise. Activate (or save and activate)
+  an automation again to deploy the gateway's migrated definition.
+- A definition that still has `notify` or `create_record` (for example one sent straight to the
+  engine) fails validation with "…steps were replaced by call_action with the Email preset's
+  send_email…".
+
+**Code**: `gateway/presets.js`, `workflow/migrate.js`, `gateway/connections.js`
+(`migrateLegacy`, `preset`), `gateway/generator/messages.js`, `workflow/definition.js`,
+`engine/interpreter.js`, `mocks/apps.js`, `scripts/seed.js`, `workflows/claims-triage.json`; app:
+`views/connections.js`, `views/rest-connector.js`, `views/step-editor.js`,
+`views/workflow-edit.js`. Tests: `test/workflow.test.js`, `test/interpreter.test.js`,
+`test/admin.test.js`, `test/refine.test.js`, smoke tests.
+
+**Real or mocked**: the presets and migration are real; the demo points them at the local mocks.
+The real Slack, email and Salesforce endpoints weren't called.
+
+**Try it**: Act 1 step 1 ([Demo walkthrough](#demo-walkthrough)), or remove the Email connector in
+Connections and add it back from "Ready to connect".
 
 ### Import from cURL
 
@@ -619,7 +703,7 @@ panel shows; to see it anyway, throttle the network in the browser's dev tools (
 
 - Credentials go in through the admin API and never come back out: connection credentials (MCP
   Bearer tokens and custom header values, REST connector API keys, tokens, Basic user name and
-  password, OAuth client ID and secret, app connection keys), and each automation's webhook
+  password, OAuth client ID and secret), and each automation's webhook
   signing secret, engine key and engine webhook URL. Responses carry secret ids and masked values
   only.
 - Encrypted at rest with AES-256-GCM under `SECRETS_MASTER_KEY`, each bound to its record id.
@@ -655,8 +739,10 @@ grep -c "$(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)" .data/store.json   
 - A generic interpreter runs `forms-workflow/v1` definitions: `update_status`, `ai_assess`,
   `lookup`, `agent` (LLM tool-use loop over MCP, [above](#agent-steps-and-mcp-connections)),
   `call_action` (one REST action, no LLM, [above](#custom-rest-connectors-and-call_action-steps)),
-  `decision`, `human_review` (waits for the review form, continues on `submission.resumed`),
-  `notify`, `create_record`. See [Workflow definitions](#workflow-definitions).
+  `decision`, `human_review` (waits for the review form, continues on `submission.resumed`). Old
+  `notify` and `create_record` steps of runs that started before the
+  [REST presets](#rest-presets-slack-email-and-salesforce) are migrated as they run. See
+  [Workflow definitions](#workflow-definitions).
 - The local engine has a management API (`/api/workflows/{id}`: create or update, activate,
   deactivate, test; `/api/runs`), one signed webhook per workflow (`/webhooks/{id}`) plus
   `/webhook` for the pre-configured automation. It verifies signatures, keeps run history and up to 20 definition versions per workflow, and lists
@@ -697,9 +783,9 @@ Calls made by the wizard's **Test** carry a test flag (`_meta`), and the mocks m
 | Slack, Email, Salesforce MCP | http://localhost:8792/slack/mcp, `/email/mcp`, `/salesforce/mcp` (`MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN`) | `post_message`, `list_channels`; `send_email`; `create_case`, `create_record`. Offered under **Connections → Ready to connect**. |
 | Acme Policy Admin | http://localhost:8792/policy-admin/v1 (`x-api-key: MOCK_POLICY_ADMIN_KEY`) | The insurer's core policy system: a REST API with **no MCP server**, for the custom REST connector moment. `GET /policies/{policyNumber}` (the policy table's rows plus `coverage` and `currency`; 404 when unknown), `POST /claims/{claimId}/notes {text, author?, policyNumber?}` → 201. Every call is listed in the inbox's "Acme Policy Admin" column (method, path, status, TEST). Offered under **Connections → Custom REST connectors → Ready to connect** with its sample cURL commands. |
 | Mailtrap-style email API | http://localhost:8792/api/send/{inboxId} (`Authorization: Bearer MOCK_EMAIL_API_KEY`) | Same request shape as Mailtrap's sandbox send: `{from: {email, name?}, to: [{email}], subject, text}` → `{success: true, message_ids}`; 401 without the key, 400 without from, to or subject. The email appears in the inbox's Email column (from "Mailtrap-style API"). For the "any API from one cURL command" moment. |
-| Slack, email, Salesforce APIs | `mocks/`, http://localhost:8792 | A Slack incoming webhook (`/slack/services/…`), an HTTP email API (`/email/v1/send`) and Salesforce REST sObject create (`/salesforce/services/data/v60.0/sobjects/Case/`), used by the app connections. |
+| Slack, email, Salesforce APIs | `mocks/`, http://localhost:8792 | The Slack Web API's `chat.postMessage` (`/slack/api/chat.postMessage`, Bearer `MOCK_SLACK_WEBHOOK_TOKEN`; a `<url\|label>` link in the text is shown as a button), an HTTP email API (`/email/v1/send`) and Salesforce REST sObject create (`/salesforce/services/data/v60.0/sobjects/{object}/`), used by the [REST presets](#rest-presets-slack-email-and-salesforce). Requests with `X-Adobe-Forms-Test: true` are marked [TEST]. |
 | Inbox | http://localhost:8792/ | Ana's view of everything the mocks received: Slack messages with review links, emails, Salesforce cases, HubSpot contacts and Acme Policy Admin calls, with the tool that made each and [TEST] marks (`/api/messages` as JSON). Kept in memory, so it's cleared when the services restart. |
-| Demo connections | `scripts/seed.js` | On every start, creates the Slack, Email and Salesforce app connections and the **Acme Fraud Check** MCP connection ("connected by Acme admin") through the admin API, so their credentials go through the secret store, and discovers the MCP tools. Existing connections are left alone. HubSpot and Acme Policy Admin aren't seeded: you add them in Act 1. |
+| Demo connections | `scripts/seed.js` | On every start, creates the Slack, Email and Salesforce REST presets (pointing at the mocks) and the **Acme Fraud Check** MCP connection ("connected by Acme admin") through the admin API, so their credentials go through the secret store, and discovers the MCP tools. Existing connections are left alone. HubSpot and Acme Policy Admin aren't seeded: you add them in Act 1. |
 | Policy table | `demo/data/policies.json` | Lookup table: `P-88231` (Maya, active, $500 deductible), `P-10442` (active, $250), `P-66666` (active; on the fraud check's watchlist), `P-30017` (lapsed). |
 | Damage estimator | `engine/steps.js` | Used by `ai_assess` when no LLM is configured or the call fails: prices keywords in the description (bumper $2,200, tail light $1,200, windshield $450, mirror $350, door $900; otherwise $800). Photos aren't analyzed. Labeled "Rule-based estimator (no AI)". |
 | Scripted test LLM | `scripts/scripted-llm.js` | **Tests only**, never used by `npm start`. A deterministic stand-in labeled `scripted-test-llm`: in agent steps it calls every allowed tool once with arguments taken from the input by name, then submits a result copied from a tool result that has a decision. Generation requests get HTTP 400. `npm run smoke` and `npm run smoke:browser` run it as an OpenAI-compatible server. |
@@ -752,6 +838,34 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Slack, Email and Salesforce as REST presets (checkpoint, 2026-12-09)
+
+- Two kinds of connection remain: MCP servers and REST APIs. Slack (Web API `chat.postMessage`,
+  Bearer bot token), Email (`send_email`) and Salesforce (`create_case`, `create_record`) are REST
+  presets ([details](#rest-presets-slack-email-and-salesforce)); the app connection types and
+  their code are gone.
+- `notify` and `create_record` are retired: emails, messages and records are `call_action` steps,
+  and review requests use `notify: {connection, action, input}` (or an MCP tool). Old
+  definitions, stored app connections and waiting runs are migrated automatically
+  ([migration](#migrating-from-app-connections)).
+- The template, the rule-based refiner and the LLM prompt use the presets; the pre-configured
+  workflow, the seed and the mocks too (`/slack/api/chat.postMessage` replaces the incoming
+  webhook; test calls are marked by the `X-Adobe-Forms-Test` header).
+- Fixed: generating with the LLM when nothing is connected failed validation ("unknown
+  connection") and fell back to the rules. The presets may now be referenced before they're
+  connected, so the result is a valid draft with placeholders; verified live with Claude on
+  Bedrock (40 s, AI, placeholders for Acme Fraud Check and HubSpot, unmet connections Slack,
+  Email and Salesforce).
+- App: the App connections section is gone; presets are listed with a *Preset* badge and in
+  "Ready to connect"; the step menu has Send an email, Post to Slack and Create a Salesforce case;
+  the review step's panel edits the REST action and message; list and object inputs (such as the
+  Salesforce `fields`) are edited as JSON.
+- REST action parameters can have a `default`.
+- Review fixes before the checkpoint: migrated Slack steps keep a channel (the old connection's,
+  as a default); a connection that can't be migrated no longer stops the gateway; Email keeps its
+  exact endpoint; Email or Slack is decided by the connection's preset, not its id; object inputs
+  no longer show as "[object Object]" in the editor.
 
 ### Progress for Generate, Refine and Test (checkpoint, 2026-12-09)
 
@@ -976,7 +1090,7 @@ starting anything. Variables set in the shell take precedence over `.env`.
 | Pre-configured automation | `AUTO_CLAIMS_FNOL_WEBHOOK_URL`, `AUTO_CLAIMS_FNOL_WEBHOOK_SECRET`, `AUTO_CLAIMS_FNOL_ENGINE_KEY`, `REVIEW_FORM_URL` | Referenced as `env:NAME` by `config/automations.json` |
 | LLM (optional; off until set) | `LLM_API`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_API_KEY_HEADER`, `LLM_QUERY`, `LLM_VISION`, `LLM_TIMEOUT_MS`, `LLM_MAX_TOKENS`, `LLM_ANTHROPIC_VERSION` | See [Enabling a real LLM](#enabling-a-real-llm) |
 | Acme Fraud Check MCP server | `ACME_FRAUD_PORT`, `ACME_FRAUD_MCP_URL`, `ACME_FRAUD_API_KEY` | Stored as the seeded MCP connection's Bearer token |
-| Mock apps | `MOCKS_PORT`, `MOCKS_URL`, `MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN`, `MOCK_HUBSPOT_TOKEN`, `MOCK_POLICY_ADMIN_KEY` | Stored as the seeded connections' credentials; `MOCK_HUBSPOT_TOKEN` and `MOCK_POLICY_ADMIN_KEY` are what you paste when adding HubSpot and Acme Policy Admin in Act 1 (added to an older `.env` on the next start) |
+| Mock apps | `MOCKS_PORT`, `MOCKS_URL`, `MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN`, `MOCK_HUBSPOT_TOKEN`, `MOCK_POLICY_ADMIN_KEY` | Stored as the seeded connections' credentials (the Slack one is the mock's bot token for `chat.postMessage`, despite its name); `MOCK_HUBSPOT_TOKEN` and `MOCK_POLICY_ADMIN_KEY` are what you paste when adding HubSpot and Acme Policy Admin in Act 1 (added to an older `.env` on the next start) |
 | Web | `DEMO_WEB_PORT`, `BIND_HOST` | Demo pages and the app; services listen on `127.0.0.1` unless `BIND_HOST` is set |
 
 `GATEWAY_ALLOW_LOCAL_TARGETS=true` allows `http://` and localhost targets for local development;
@@ -1061,8 +1175,9 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
 1. **Connections**: under **MCP servers**, *Acme Fraud Check* (the customer's own MCP server) shows
    *Connected* by "Acme admin" with its tools as chips: `check_claim_fraud`, `get_claim_history`,
    `get_policy`. **Test a tool** → `check_claim_fraud` → **Call tool**: `low_risk`, confidence 0.91,
-   "called through the gateway; the credential stayed there". Below, the Slack, Email and
-   Salesforce app connections, credentials masked, and the LLM card. Agent steps need an LLM
+   "called through the gateway; the credential stayed there". Under **Custom REST connectors**, the
+   Slack, Email and Salesforce **presets** (REST, *Preset*, their actions listed, credentials
+   masked), and the LLM card. Agent steps need an LLM
    ([Enabling a real LLM](#enabling-a-real-llm)); without one they hand every claim to the adjuster.
 2. **Automations → New automation → Report a car claim → Use the demo description**, and add two
    sentences at the end: *Add the customer to HubSpot. Add a note to the claim in Acme Policy
@@ -1439,7 +1554,7 @@ flowchart LR
 
 Secrets stay in the gateway. The engine gets only the per-automation webhook secret and engine key
 it needs to verify events and call back. Agent steps run in the engine (LLM tool-use loop); they
-list and call MCP tools, and other steps reach the app connections, through the gateway's broker
+list and call MCP tools, and other steps run REST actions, through the gateway's broker
 routes, which inject the stored credentials and allow only what the automation's definition uses. The browser never receives a stored secret: the API
 returns masked values and secret ids only.
 
@@ -1453,13 +1568,12 @@ App-created automations and the pre-configured one are `forms-workflow/v1` JSON 
 | `update_status` | Sets the submission's status and public message (and outputs) |
 | `ai_assess` | Runs a task with the LLM provider; without one, or when the call fails, the task's rule-based logic (labeled) |
 | `lookup` | Reads a row from a data table (mock `policies`) |
-| `call_action` | Runs one action of a custom REST connector with `input` values, no LLM; output: the mapped response fields plus `httpStatus`. `onError`: `fail` (default), `continue` or `human_review`. Text inputs for `array`/`object` parameters are read as JSON |
+| `call_action` | Runs one action of a REST connector (a custom one, or the Slack, Email and Salesforce presets) with `input` values, no LLM; output: the mapped response fields plus `httpStatus`. `onError`: `fail` (default), `continue` or `human_review`. Text inputs for `array`/`object` parameters are read as JSON |
 | placeholders | An `agent` or `call_action` step with `needsConnection: {service, purpose}` and no connection: a service the description names that isn't connected yet. Valid in a draft; blocks test and activation until bound (`automations/bind`) |
 | `agent` | LLM tool-use loop over the tools of the MCP connections in `tools` (filter: all, selected, all except); returns the agent task contract result plus `output.fields`. `needs_human` / `request_more_info`, or a failure with `onError: human_review` (default), hands the run to the review step (`escalateTo`, or the first `human_review` after it), skipping the steps in between |
 | `decision` | `when` condition → `then` / `else` steps; records the reasons a condition failed |
-| `human_review` | Creates a prefilled resume link, notifies a reviewer (app connection, or a direct MCP tool call with `notify: {connection, tool, arguments}`), waits; continues with `on[<decision>]`, then the steps after it |
-| `notify` | Sends a message through a connection (Slack, email) |
-| `create_record` | Creates a record through a connection (Salesforce) |
+| `human_review` | Creates a prefilled resume link, sends it to a reviewer (a REST action, `notify: {connection, action, input}`, or an MCP tool, `notify: {connection, tool, arguments}`; `{{ link.url }}` is the link), waits; continues with `on[<decision>]`, then the steps after it |
+| `notify`, `create_record` | Retired: migrated to `call_action` on the Email, Slack or Salesforce preset when a definition is loaded, and as a run executes them ([migration](#migrating-from-app-connections)) |
 
 Values use a small expression language (`lib/expressions.js`): `{{ steps.damage.output.estimate | usd }}`,
 `{{ review.data.approvedAmount | default: steps.damage.output.estimate }}`,
@@ -1498,7 +1612,7 @@ All routes are under `/adobe/forms/af`, mirroring the FSS layout.
 | POST | `/resume-links` | Engine | `{submissionId, formUrl, prefill, expiresIn?}` → `{token, url, expiresAt}` |
 | GET | `/connections/{id}/tools?submissionId=…` | Engine | The MCP server's tools, or the REST connector's actions as tools, that the automation may use |
 | POST | `/connections/{id}/tools/{tool}` | Engine | `{submissionId, stepId, arguments}` → `{isError, result, durationMs}`; 403 `connection_not_allowed` / `tool_not_allowed` outside the definition |
-| POST | `/connections/{id}/actions/{action}` | Engine | App connection: `{submissionId, …}`, `notify` or `create_record`. REST connector: `{submissionId, stepId, input}` → `{ok, status, output, error, request (masked), response, durationMs, attempts}`; 403 for actions the definition doesn't use |
+| POST | `/connections/{id}/actions/{action}` | Engine | A REST connector's action (call_action steps, review requests): `{submissionId, stepId, input}` → `{ok, status, output, error, request (masked), response, durationMs, attempts}`; 403 for actions the definition doesn't use |
 | * | `/admin/…` | App | Config API, see [Admin API](#admin-api) |
 
 Engine calls use `Authorization: Bearer <engine key>` of the automation that owns the submission.
@@ -1514,8 +1628,8 @@ masked values only.
 |---|---|---|
 | GET | `session` | Who's signed in; engine, LLM and generator status |
 | GET | `connections`, `secrets` | Connections with masked credentials; stored secrets, masked |
-| POST | `connections` | App connection `{id, type, name, config, credential?}`, or MCP server `{type: "mcp", name, id?, description?, url, auth: {type: none\|bearer\|headers, headers?}, credential?}` (a token, or an object of header values) |
-| POST | `connections` (REST) | `{type: "rest", name, id?, description?, baseUrl, auth: {type: none\|api_key\|bearer\|basic\|oauth2, in?, name?, tokenUrl?, scope?, clientAuth?}, defaultHeaders?, timeoutMs?, actions?, credential?, curl?: {command, storeCredential}}`; the credential is a key or token, `{username, password}` or `{clientId, clientSecret}`. With `curl.storeCredential: true` (the user's consent), the credential is read from the command for the chosen auth. Actions take `bodyEncoding: json\|form` and parameters an optional `example` |
+| POST | `connections` | MCP server `{type: "mcp", name, id?, description?, url, auth: {type: none\|bearer\|headers, headers?}, credential?}` (a token, or an object of header values) |
+| POST | `connections` (REST) | `{type: "rest", name, id?, description?, baseUrl, auth: {type: none\|api_key\|bearer\|basic\|oauth2, in?, name?, tokenUrl?, scope?, clientAuth?}, defaultHeaders?, timeoutMs?, actions?, credential?, curl?: {command, storeCredential}, preset?: slack\|email\|salesforce}`; a preset fills in what isn't given (base URL, auth, actions, id, name); the credential is a key or token, `{username, password}` or `{clientId, clientSecret}`. With `curl.storeCredential: true` (the user's consent), the credential is read from the command for the chosen auth. Actions take `bodyEncoding: json\|form` and parameters an optional `example` and `default` (used when a step gives no value; agents may leave such a parameter out) |
 | PATCH, DELETE | `connections/{id}` | Update an MCP server or REST connector (moving it to another host, or changing its auth, drops the credential); remove a connection (409 while an automation uses it) |
 | POST | `connections/{id}/actions` | REST: add an action |
 | PUT, DELETE | `connections/{id}/actions/{name}` | REST: replace (or rename) an action; delete it |
@@ -1637,7 +1751,7 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
 - No captcha, rate limiting or per-tenant caps; CORS allows any origin by default.
 - Only the `full` payload mode; no attachment URL re-issue endpoint, no DLQ replay.
 - Resume tokens are random, stored hashed, not tied to the user.
-- The SSRF check is name-based for engine webhooks and app connections. For REST connectors (base
+- The SSRF check is name-based for engine webhooks. For REST connectors (base
   URL and OAuth token URL) and MCP servers, the gateway also checks what the host name resolves to
   (on Node), but the address can change between the check and the request.
 - Admin auth is a single dev token locally; IMS validation (`gateway/auth.js`) is unverified, needs
@@ -1651,6 +1765,8 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
   "Run/Use/Check with/Add … to <Name>" and "in/with/from <Two Or More Words>").
 - Binding a placeholder is keyword-based (tool and action names against the step's sentence);
   check the step it opens.
+- Slack's Web API reports some errors with HTTP 200 and `"ok": false`; REST connectors judge
+  success by status code only, so such a failure counts as sent (the mock answers 401 or 400).
 - REST connectors: JSON or flat form-encoded bodies (no multipart or nested form fields), no
   pagination, no OAuth authorization-code flow (client credentials only), responses up to 1 MB.
   cURL import reads common options only (`-X`, `-H`, `-d` and its variants, `--json`, `-u`,

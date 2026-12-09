@@ -2,10 +2,11 @@
  * Mock third-party apps for the demo. Each checks the credential the gateway's connection sends,
  * so stored connection secrets matter, and the inbox page shows what each received. Not connected
  * to real accounts; no AI.
- * App APIs (used by the Slack, Email and Salesforce connection types):
- *   POST /slack/services/T0MOCK/B0MOCK/{token}          Slack incoming webhook (Block Kit payload)
- *   POST /email/v1/send                                  HTTP email API (Bearer key)
- *   POST /salesforce/services/data/v{ver}/sobjects/{o}/  Salesforce REST create (Bearer token)
+ * App APIs (used by the Slack, Email and Salesforce REST presets, gateway/presets.js):
+ *   POST /slack/api/chat.postMessage                     Slack Web API (Bearer MOCK_SLACK_WEBHOOK_TOKEN);
+ *                                                        <url|label> in the text becomes a button
+ *   POST /email/v1/send                                  HTTP email API (Bearer MOCK_EMAIL_API_KEY)
+ *   POST /salesforce/services/data/v{ver}/sobjects/{o}/  Salesforce REST create (Bearer MOCK_SALESFORCE_TOKEN)
  * MCP servers (Streamable HTTP, Bearer token; used by MCP connections and agent steps):
  *   POST /slack/mcp        post_message, list_channels           (MOCK_SLACK_WEBHOOK_TOKEN)
  *   POST /email/mcp        send_email                            (MOCK_EMAIL_API_KEY)
@@ -249,24 +250,28 @@ export function createMockApps({ env, log = () => {}, policies = [] }) {
     }
   }
 
-  // App APIs, for the Slack, Email and Salesforce connection types
-  async function slackWebhook(request, token) {
-    if (!matches(token, env.MOCK_SLACK_WEBHOOK_TOKEN)) return new Response('no_service', { status: 404 });
+  // App APIs, for the Slack, Email and Salesforce REST presets
+  const testCall = (request, value) => request.headers.get('x-adobe-forms-test') === 'true' || testText(value);
+
+  async function slackPostMessage(request) {
+    // Slack answers HTTP 200 with ok: false; the mock uses status codes, so connectors can tell
+    if (!matches(bearer(request), env.MOCK_SLACK_WEBHOOK_TOKEN)) return json(401, { ok: false, error: 'invalid_auth' });
     const payload = await body(request);
-    if (!payload?.text && !payload?.blocks) return new Response('no_text', { status: 400 });
-    const button = (payload.blocks || []).flatMap((b) => b.elements || []).find((e) => e.type === 'button');
+    if (!payload?.text) return json(400, { ok: false, error: 'no_text' });
+    // Slack mrkdwn links: <https://…|label>; the first one is shown as a button
+    const linkMatch = /<(https?:\/\/[^|>\s]+)\|([^>]+)>/.exec(payload.text);
     const message = {
-      tool: 'incoming webhook',
-      channel: '#claims-review',
-      text: payload.text,
-      link: button?.url || null,
-      linkText: button?.text?.text || null,
-      test: testText(payload.text),
+      tool: 'chat.postMessage',
+      channel: text(payload.channel || '#claims-review', 80),
+      text: text(linkMatch ? payload.text.replace(linkMatch[0], '').trimEnd() : payload.text),
+      link: linkMatch?.[1] || null,
+      linkText: linkMatch?.[2] || null,
+      test: testCall(request, payload.text),
       at: at(),
     };
     inbox.slack.unshift(message);
     log(`slack ${message.channel}: ${String(message.text).split('\n')[0]}`);
-    return new Response('ok', { headers: { 'content-type': 'text/plain' } });
+    return json(200, { ok: true, channel: message.channel, ts: `${Date.now() / 1000}` });
   }
 
   async function emailApi(request) {
@@ -274,7 +279,7 @@ export function createMockApps({ env, log = () => {}, policies = [] }) {
     const payload = await body(request);
     if (!payload?.to || !payload?.subject) return json(400, { error: 'to and subject are required' });
     const message = {
-      tool: 'email API', id: `msg_${inbox.email.length + 1}`, from: payload.from, to: payload.to, subject: payload.subject, text: payload.text, test: testText(payload.subject), at: at(),
+      tool: 'email API', id: `msg_${inbox.email.length + 1}`, from: payload.from, to: payload.to, subject: payload.subject, text: payload.text, test: testCall(request, payload.subject), at: at(),
     };
     inbox.email.unshift(message);
     log(`email to ${message.to}: ${message.subject}`);
@@ -287,7 +292,7 @@ export function createMockApps({ env, log = () => {}, policies = [] }) {
     }
     const fields = await body(request);
     if (!fields || typeof fields !== 'object') return json(400, [{ errorCode: 'JSON_PARSER_ERROR', message: 'Invalid JSON' }]);
-    const entry = record(object, fields, testText(fields.Subject));
+    const entry = record(object, fields, testCall(request, fields.Subject));
     entry.tool = 'REST API';
     return json(201, { id: entry.id, success: true, errors: [] });
   }
@@ -369,7 +374,7 @@ export function createMockApps({ env, log = () => {}, policies = [] }) {
       return new Response(renderPage(inbox), { headers: { 'content-type': 'text/html; charset=utf-8' } });
     }
     if (parts.length === 2 && parts[1] === 'mcp' && Object.hasOwn(endpoints, parts[0])) return endpoints[parts[0]](request);
-    if (request.method === 'POST' && parts[0] === 'slack' && parts[1] === 'services' && parts.length === 5) return slackWebhook(request, parts[4]);
+    if (request.method === 'POST' && url.pathname === '/slack/api/chat.postMessage') return slackPostMessage(request);
     if (request.method === 'POST' && url.pathname === '/email/v1/send') return emailApi(request);
     if (request.method === 'POST' && parts[0] === 'salesforce' && parts[1] === 'services' && parts[2] === 'data' && parts[4] === 'sobjects' && parts[5]) {
       return salesforceRest(request, parts[5]);

@@ -39,11 +39,13 @@ import {
   validateDefinitionDetailed,
 } from '../workflow/definition.js';
 import { diffDefinitions } from '../workflow/diff.js';
+import { migrated } from '../workflow/migrate.js';
 import { normalizeFormPath } from './config.js';
 import { bindPlaceholder } from './generator/bind.js';
 import { detectServices } from './generator/services.js';
 import { describeTypes } from './connections.js';
 import { describeEngines } from './engines/index.js';
+import { restPresets } from './presets.js';
 import {
   HttpError, iso, isPlainObject, json, randomId, randomToken, readJson, requireString, sha256,
 } from './http.js';
@@ -130,6 +132,9 @@ export function createAdminApi({
 
   const llmInfo = llm ? { configured: true, model: llm.model, api: llm.api } : { configured: false };
 
+  // definitions written for the old app connections, in today's form (workflow/migrate.js)
+  const currentForm = (definition) => migrated(definition, { presetOf: (id) => connections.presetOf(id) });
+
   async function availability() {
     return { connections: await connections.list(), llm: llmInfo };
   }
@@ -141,6 +146,7 @@ export function createAdminApi({
     name: c.name,
     description: c.description || '',
     connected: c.connected,
+    ...(c.preset && { preset: c.preset }),
     tools: (c.tools || []).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
     ...(c.type === 'rest' && {
       actions: (c.actions || []).map((a) => ({
@@ -332,7 +338,6 @@ export function createAdminApi({
     detail: [
       countOf(list.filter((c) => c.type === 'mcp').length, 'MCP server'),
       countOf(list.filter((c) => c.type === 'rest').length, 'REST connector'),
-      countOf(list.filter((c) => !['mcp', 'rest'].includes(c.type)).length, 'app connection'),
     ].join(', '),
   });
 
@@ -378,6 +383,7 @@ export function createAdminApi({
 
   async function validate(request) {
     const body = await readJson(request);
+    body.definition = currentForm(body.definition);
     const form = readFormOptional(body.form);
     const errors = validateDefinitionDetailed(body.definition);
     const available = await availability();
@@ -390,6 +396,7 @@ export function createAdminApi({
 
   async function refine(request, onPhase = () => {}, parsed = undefined) {
     const body = parsed || await readJson(request);
+    body.definition = currentForm(body.definition);
     const form = readFormOptional(body.form);
     onPhase({ id: 'current', label: 'Checking the current workflow' });
     const errors = validateDefinition(body.definition);
@@ -431,6 +438,7 @@ export function createAdminApi({
   /** Connects a placeholder step to a connection added since the workflow was generated (no AI). */
   async function bind(request) {
     const body = await readJson(request);
+    body.definition = currentForm(body.definition);
     const form = readFormOptional(body.form);
     const errors = validateDefinition(body.definition);
     if (errors.length) throw new HttpError(400, 'invalid_definition', `Fix the workflow first: ${errors.slice(0, 3).join('; ')}`, { errors });
@@ -460,7 +468,8 @@ export function createAdminApi({
     }));
   }
 
-  async function readDefinition(definition) {
+  async function readDefinition(input) {
+    const definition = currentForm(input);
     const errors = validateDefinition(definition);
     if (errors.length) throw new HttpError(400, 'invalid_definition', `The workflow is invalid: ${errors.slice(0, 3).join('; ')}`, { errors });
     return definition;
@@ -636,7 +645,7 @@ export function createAdminApi({
     return json(200, {
       ...summarizeRun(submission, names),
       // the definition the engine ran (local engine), else the automation's current one
-      definition: ranDefinition || automation?.definition || null,
+      definition: currentForm(ranDefinition || automation?.definition || null),
       data: rest.data,
       outputs: rest.outputs,
       history: rest.history,
@@ -672,7 +681,8 @@ export function createAdminApi({
         assess: { ruleTasks: RULE_ASSESS_TASKS },
         connectionTypes: describeTypes(),
         // local demo only: mock MCP servers that can be added in one click (the token is still pasted)
-        suggestions: { connections: [...mockRestSuggestions(env), ...mockMcpSuggestions(env)] },
+        // REST presets (Slack, Email, Salesforce), the mock REST API, then the mock MCP servers
+        suggestions: { connections: [...restPresets(env), ...mockRestSuggestions(env), ...mockMcpSuggestions(env)] },
       });
     }
 

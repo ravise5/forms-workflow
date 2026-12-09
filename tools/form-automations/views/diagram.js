@@ -34,8 +34,6 @@ export const TYPE_INFO = {
   call_action: { label: 'REST action', icon: 'api' },
   decision: { label: 'Decision', icon: 'decision' },
   human_review: { label: 'Human review', icon: 'person' },
-  notify: { label: 'Notify', icon: 'send' },
-  create_record: { label: 'Create record', icon: 'record' },
 };
 
 const ICONS = {
@@ -207,8 +205,6 @@ export function summarize(step, { connections = [] } = {}) {
     }
     case 'decision': return describeCondition(step.when) || 'No condition';
     case 'human_review': return `${step.assignee || 'Reviewer'} via ${connectionName(step.notify?.connection)}`;
-    case 'notify': return `${connectionName(step.connection)} → ${readable(step.to) || '?'}`;
-    case 'create_record': return `${step.object || '?'} in ${connectionName(step.connection)}`;
     default: return step.type;
   }
 }

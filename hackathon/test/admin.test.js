@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { server as acme } from '../agents/acme-fraud-check/mcp.js';
 import { createGateway } from '../gateway/handler.js';
 import MemoryStore from '../gateway/store.js';
+import { createSecretStore } from '../gateway/secrets.js';
 import { DEMO_FORM, DEMO_PROMPT } from '../gateway/generator/demo.js';
 import { generateKey } from '../lib/crypto-box.js';
 import { LlmError } from '../lib/llm.js';
@@ -98,15 +99,16 @@ async function setup() {
   };
 }
 
+/** Slack, Email and Salesforce: the REST presets, on test hosts. */
 async function connect(call) {
   await call('POST', 'connections', {
-    id: 'slack', type: 'slack', name: 'Slack', config: {}, credential: 'https://hooks.test/services/T/B/secret-slack-token',
+    type: 'rest', preset: 'slack', name: 'Slack', baseUrl: 'https://hooks.test/api', credential: 'secret-slack-token',
   });
   await call('POST', 'connections', {
-    id: 'email', type: 'email', name: 'Email', config: { apiUrl: 'https://mail.test/send', from: 'a@b.test' }, credential: 'mail-key-0123456789',
+    type: 'rest', preset: 'email', name: 'Email', baseUrl: 'https://mail.test/v1', credential: 'mail-key-0123456789',
   });
   await call('POST', 'connections', {
-    id: 'salesforce', type: 'salesforce', name: 'Salesforce', config: { instanceUrl: 'https://sf.test' }, credential: 'sf-token-0123456789',
+    type: 'rest', preset: 'salesforce', name: 'Salesforce', baseUrl: 'https://sf.test/services/data/v60.0', credential: 'sf-token-0123456789',
   });
 }
 
@@ -136,7 +138,8 @@ test('connection credentials are write-only and encrypted', async () => {
   const slack = body.connections.find((c) => c.id === 'slack');
   assert.equal(slack.connected, true);
   assert.equal(slack.connectedBy, 'Acme admin');
-  assert.equal(slack.credential.masked, 'https://hooks.test/••••oken');
+  assert.deepEqual([slack.type, slack.preset, slack.credential.masked], ['rest', 'slack', '••••••••oken']);
+  assert.deepEqual(slack.actions.map((a) => a.name), ['post_message']);
   const everything = JSON.stringify([body, (await call('GET', 'secrets')).body, store.toJSON()]);
   ['secret-slack-token', 'mail-key-0123456789', 'sf-token-0123456789'].forEach((value) => assert.ok(!everything.includes(value)));
 });
@@ -247,7 +250,7 @@ test('generates, saves, tests and activates an automation', async () => {
     body: JSON.stringify({ submissionId: testRun.submissionId }),
   }));
   const brokerText = await broker.text();
-  assert.equal(broker.status, 400, brokerText);
+  assert.equal(broker.status, 403, brokerText);
   assert.ok(!brokerText.includes('secret-slack-token'));
 
   const { body: active } = await call('POST', `automations/${draft.id}/activate`);
@@ -256,10 +259,10 @@ test('generates, saves, tests and activates an automation', async () => {
 
   // an invalid change to a live automation is refused and not saved
   const unready = structuredClone(active.definition);
-  unready.steps.find((s) => s.type === 'create_record').connection = 'teams';
+  unready.steps.find((s) => s.id === 'case').connection = 'teams';
   assert.equal((await call('PATCH', `automations/${draft.id}`, { definition: unready })).status, 409);
   const { body: unchanged } = await call('GET', `automations/${draft.id}`);
-  assert.equal(unchanged.definition.steps.find((s) => s.type === 'create_record').connection, 'salesforce');
+  assert.deepEqual(['type', 'connection', 'action'].map((k) => unchanged.definition.steps.find((s) => s.id === 'case')[k]), ['call_action', 'salesforce', 'create_record']);
   assert.equal(unchanged.version, active.version);
   const { body: runs } = await call('GET', `runs?automationId=${draft.id}`);
   assert.deepEqual(runs.runs.map((r) => r.test), [true]);
@@ -330,7 +333,9 @@ test('engines reach MCP tools only through the gateway, scoped to what the workf
   });
   assert.deepEqual([status, called.isError, called.result.decision], [200, false, 'low_risk']);
   assert.equal((await broker('POST', 'acme-fraud-check/tools/get_policy', { submissionId: testRun.submissionId, arguments: {} })).status, 403);
-  assert.equal((await broker('GET', `slack/tools?submissionId=${testRun.submissionId}`)).status, 403);
+  // the review request's Slack action is the only one of that connector the workflow may use
+  assert.deepEqual((await broker('GET', `slack/tools?submissionId=${testRun.submissionId}`)).body.tools.map((t) => t.name), ['post_message']);
+  assert.equal((await broker('GET', `hubspot/tools?submissionId=${testRun.submissionId}`)).status, 403);
   assert.equal((await broker('POST', 'acme-fraud-check/tools/check_claim_fraud', { submissionId: testRun.submissionId }, 'wrong-key')).status, 401);
   const { body: run } = await call('GET', `runs/${testRun.submissionId}`);
   assert.deepEqual(run.audit.filter((a) => a.type === 'tool').map((a) => [a.connectionName, a.tool, a.stepId, a.ok]), [['Acme Fraud Check', 'check_claim_fraud', 'acme_fraud_check', true]]);
@@ -420,6 +425,7 @@ test('engines run REST actions only through the gateway, scoped to the workflow\
     .map((x) => [x.id, x.name, x.connection, x.action]);
   assert.deepEqual(callSteps, [
     ['policy', 'Policy lookup in Acme Policy Admin', 'acme-policy-admin', 'get_policy'],
+    ['case', 'Create Salesforce case', 'salesforce', 'create_record'],
     ['acme_policy_admin_create_note', 'Create note in Acme Policy Admin', 'acme-policy-admin', 'create_note'],
   ]);
   assert.equal(generated.services.find((x) => x.name === 'Acme Policy Admin').rest, true);
@@ -647,7 +653,7 @@ test('generate and refine stream the phases that happen as NDJSON; closing the r
   const rules = await lines(rulesResponse);
   assert.deepEqual(phases(rules), ['form', 'connections', 'rules', 'checks']);
   assert.deepEqual(rules[0].phase, { id: 'form', label: 'Reading your form\'s fields', detail: '6 fields in Report a car claim' });
-  assert.equal(rules[1].phase.detail, '0 MCP servers, 0 REST connectors, 3 app connections');
+  assert.equal(rules[1].phase.detail, '0 MCP servers, 3 REST connectors');
   assert.equal(rules[2].phase.label, 'Reading your description with keyword rules (no AI)');
   const { definition } = rules.at(-1).result;
   assert.equal(rules.at(-1).result.generatedBy.type, 'template');
@@ -692,4 +698,149 @@ test('generate and refine stream the phases that happen as NDJSON; closing the r
   assert.equal(aborted, true);
   assert.deepEqual(cancelled.at(-1).error, { status: 499, error: 'cancelled', message: 'Cancelled' });
   assert.ok(!phases(cancelled).includes('fallback'));
+});
+
+test('old Slack, Email and Salesforce app connections become REST presets when the gateway starts', async () => {
+  const store = new MemoryStore();
+  const secrets = await createSecretStore({ store, masterKey: ENV.SECRETS_MASTER_KEY });
+  const legacy = async (record, kind, value) => {
+    const secret = await secrets.create({
+      name: `${record.name}: old`, kind, owner: { type: 'connection', id: record.id }, value,
+    });
+    await store.put(`connection:${record.id}`, {
+      ...record, mock: true, credentialId: secret.id, connectedBy: 'Acme admin', connectedAt: '2026-12-01T00:00:00.000Z', createdAt: '2026-12-01T00:00:00.000Z',
+    });
+    return secret.id;
+  };
+  const old = [
+    await legacy({
+      id: 'email', type: 'email', name: 'Email', config: { apiUrl: 'https://mail.test/v1/send', from: 'claims@x.test' },
+    }, 'api-key', 'mail-key-0123456789'),
+    await legacy({
+      id: 'salesforce', type: 'salesforce', name: 'SF', config: { instanceUrl: 'https://sf.test', apiVersion: '59.0' },
+    }, 'token', 'sf-token-0123456789'),
+    // the local mock's webhook URL carries the mock token; a real Slack webhook can't become a bot token
+    await legacy({
+      id: 'slack', type: 'slack', name: 'Slack', config: { channel: '#claims-review' },
+    }, 'webhook-url', 'https://mocks.test/slack/services/T0MOCK/B0MOCK/slack-mock-token-1'),
+    await legacy({
+      id: 'slack-real', type: 'slack', name: 'Slack (real)', config: {},
+    }, 'webhook-url', 'https://hooks.slack.com/services/T1/B1/real-webhook-secret'),
+    // any id, and an endpoint that isn't …/send; and a URL a REST connector refuses
+    await legacy({
+      id: 'mailer', type: 'email', name: 'Mailer', config: { apiUrl: 'https://api.mailer.test/email', from: 'a@x.test' },
+    }, 'api-key', 'mailer-key-0123456789'),
+    await legacy({
+      id: 'sf-old', type: 'salesforce', name: 'SF old', config: { instanceUrl: 'https://user:pw@sf.test' },
+    }, 'token', 'sf-old-token-0123456789'),
+  ];
+  await store.put('automation:auto_old', {
+    id: 'auto_old',
+    name: 'Old automation',
+    status: 'draft',
+    definition: {
+      schema: 'forms-workflow/v1',
+      name: 'Old',
+      inputs: {},
+      steps: [{
+        id: 'review', type: 'human_review', form: 'https://site.test/review', notify: { connection: 'mailer', to: 'Adjusters', text: 'Review' }, on: {},
+      }, {
+        id: 'ping', type: 'notify', connection: 'slack', to: '@adjusters', text: 'Done',
+      }],
+    },
+  });
+  const logs = [];
+  const gateway = await createGateway({
+    config: CONFIG, store, env: ENV, fetchImpl: fakeFetch([]), engine: fakeEngine(), llm: null, log: (m) => logs.push(m),
+  });
+  const call = async (method, path, body) => {
+    const response = await gateway.handle(new Request(`https://gw.test/adobe/forms/af/admin/${path}`, {
+      method, headers: { authorization: 'Bearer dev-token', 'content-type': 'application/json' }, body: body && JSON.stringify(body),
+    }));
+    return { status: response.status, body: await response.json() };
+  };
+  const { body } = await call('GET', 'connections');
+  const byId = Object.fromEntries(body.connections.map((c) => [c.id, c]));
+  assert.deepEqual(
+    ['email', 'salesforce', 'slack', 'slack-real'].map((id) => [id, byId[id].type, byId[id].preset, byId[id].baseUrl, byId[id].connected]),
+    [
+      ['email', 'rest', 'email', 'https://mail.test/v1', true],
+      ['salesforce', 'rest', 'salesforce', 'https://sf.test/services/data/v59.0', true],
+      ['slack', 'rest', 'slack', 'https://mocks.test/slack/api', true],
+      ['slack-real', 'rest', 'slack', 'https://slack.com/api', false],
+    ],
+  );
+  assert.deepEqual(byId.email.actions[0].body.from, 'claims@x.test', 'the sender is kept');
+  assert.equal(byId.slack.credential.masked, '••••••••en-1');
+  assert.deepEqual([byId.mailer.baseUrl, byId.mailer.actions[0].path, byId.mailer.connected], ['https://api.mailer.test', '/email', true], 'the same endpoint');
+  assert.deepEqual([byId['sf-old'].baseUrl.includes('user:pw'), byId['sf-old'].connected], [false, false], 'a URL the connector refuses isn\'t kept, nor its credential');
+  assert.ok(logs.some((m) => /migrated connection sf-old to a REST preset: The old URL can't be a base URL/.test(m)));
+  // the old connection's channel is the default of post_message, so old Slack steps still send
+  assert.equal(byId.slack.actions[0].params.find((p) => p.name === 'channel').default, '#claims-review');
+  // old steps use the action of the preset each connection is, whatever its id or recipient
+  const { body: oldAutomation } = await call('GET', 'automations/auto_old');
+  assert.deepEqual(oldAutomation.definition.steps[0].notify, { connection: 'mailer', action: 'send_email', input: { to: 'Adjusters', text: 'Review\n\nOpen: {{ link.url }}' } });
+  assert.deepEqual([oldAutomation.definition.steps[1].action, oldAutomation.definition.steps[1].input], ['post_message', { text: 'Done' }]);
+  assert.ok(logs.some((m) => /migrated connection slack-real to a REST preset: Slack incoming webhooks became the Slack Web API/.test(m)));
+  // the old secrets are gone; the credentials live on as Bearer tokens
+  assert.ok((await Promise.all(old.map((id) => secrets.get(id)))).every((x) => !x));
+  const { body: all } = await call('GET', 'secrets');
+  assert.ok(!JSON.stringify([all, store.toJSON()]).includes('real-webhook-secret'));
+  // the old types can't be created any more
+  const refused = await call('POST', 'connections', {
+    id: 'teams', type: 'slack', name: 'Teams', config: {}, credential: 'x',
+  });
+  assert.deepEqual([refused.status, refused.body.message], [400, '"slack" connections are REST presets now: POST {"type": "rest", "preset": "slack", "credential": …}']);
+});
+
+test('with nothing connected, an LLM workflow that uses the presets and placeholders is a valid draft', async () => {
+  const gateway = await createGateway({
+    config: CONFIG,
+    store: new MemoryStore(),
+    env: ENV,
+    fetchImpl: fakeFetch([]),
+    engine: fakeEngine(),
+    llm: {
+      model: 'model-x',
+      host: 'llm.test',
+      api: 'anthropic-messages',
+      completeJson: async ({ system }) => {
+        assert.match(system, /Presets not connected yet: \[\{"id":"slack"/, 'the prompt lists the presets');
+        return {
+          definition: {
+            schema: 'forms-workflow/v1',
+            name: 'Claims',
+            inputs: { email: { field: 'email', label: 'Email' } },
+            steps: [
+              {
+                id: 'fraud', type: 'agent', name: 'Acme Fraud Check', instructions: 'Check it.', tools: [], needsConnection: { service: 'Acme Fraud Check' },
+              },
+              {
+                id: 'review',
+                type: 'human_review',
+                name: 'Review',
+                form: 'https://site.test/review',
+                notify: { connection: 'slack', action: 'post_message', input: { channel: '#claims', text: 'Review <{{ link.url }}|Open>' } },
+                on: {
+                  approve: [{
+                    id: 'mail', type: 'call_action', name: 'Email', connection: 'email', action: 'send_email', input: { to: '{{ input.email }}', subject: 'Approved' },
+                  }],
+                },
+              },
+            ],
+          },
+          notes: [],
+        };
+      },
+    },
+  });
+  const response = await gateway.handle(new Request('https://gw.test/adobe/forms/af/admin/automations/generate', {
+    method: 'POST',
+    headers: { authorization: 'Bearer dev-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' }),
+  }));
+  const generated = await response.json();
+  assert.equal(generated.generatedBy.type, 'llm', generated.generatedBy.fallbackReason);
+  const unmet = generated.requirements.filter((r) => !r.ok && r.blocking !== false).map((r) => `${r.kind}:${r.name}`);
+  assert.deepEqual(unmet.sort(), ['connection:email', 'connection:slack', 'placeholder:Acme Fraud Check'].sort());
 });

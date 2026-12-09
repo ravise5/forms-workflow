@@ -36,6 +36,12 @@ async function setup() {
       }
       if (url.includes('/connections/acme-fraud-check/tools?')) return Response.json({ tools: acme.tools });
       if (url.endsWith('/resume-links')) return Response.json({ url: 'https://site.test/review?resume=t' });
+      // REST actions (emails, the review request, the case): the gateway's answer
+      if (/\/connections\/[\w-]+\/actions\/\w+$/.test(url)) {
+        return Response.json({
+          ok: true, status: 200, output: { httpStatus: 200 }, request: { method: 'POST', url: 'https://api.test/x', headers: {} }, response: { status: 200 }, durationMs: 1,
+        });
+      }
       return Response.json({ ok: true });
     },
   });

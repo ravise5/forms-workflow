@@ -4,10 +4,10 @@
  * against fakes in tests:
  *   updateSubmission(submissionId, patch)
  *   createResumeLink({submissionId, formUrl, prefill})
- *   connectionAction(connectionId, action, payload)        app connections (notify, create_record)
  *   listTools(connectionId) / callTool(connectionId, tool, args, {stepId})   MCP servers and REST actions as tools
  *   callAction(connectionId, action, input, {stepId}) → {ok, status, output, error, request, response, durationMs}
- *                                                         call_action steps (REST connectors)
+ *                                                         call_action steps and review notifications
+ *                                                         (REST connectors, including the presets)
  *   runAgent({step, instructions, input, attachments, listTools, callTool, onProgress})
  *                                                         agent steps (engine/agent.js)
  *   assess({task, instructions, input, attachments, mode}) → {output, source}
@@ -20,9 +20,13 @@
  * An agent step whose result says needs_human or request_more_info, or that fails with onError
  * human_review, hands the run to a person: the run skips to its escalation target (a human_review
  * step, see escalationTarget()) and carries on after it. `escalation` tells the review why.
+ *
+ * Steps in the old app connection form (notify, create_record) of runs that started before the
+ * REST presets are migrated as they run (workflow/migrate.js).
  */
 import { evaluateCondition, render } from '../lib/expressions.js';
 import { own } from '../lib/own.js';
+import { migrateStep } from '../workflow/migrate.js';
 import {
   ACTION_DEFAULTS, AGENT_DEFAULTS, continuationAfter, ESCALATING_ACTIONS, escalationTarget, isPlaceholder,
   walkSteps,
@@ -281,18 +285,21 @@ const EXECUTORS = {
     const link = await deps.createResumeLink({ submissionId, formUrl: render(step.form, vars), prefill });
     await deps.updateSubmission(submissionId, clean({ status: 'IN_REVIEW', publicMessage: render(step.publicMessage, vars) }));
     let notified;
+    // review requests are sent without an LLM (a REST action or an MCP tool): they must work when
+    // agent steps can't
+    const withLink = { ...vars, link: { url: link.url, expiresAt: link.expiresAt } };
     if (step.notify.tool) {
-      // an MCP tool call (no LLM): review requests must work when agent steps can't
-      const args = render(step.notify.arguments || {}, { ...vars, link: { url: link.url, expiresAt: link.expiresAt } });
+      const args = render(step.notify.arguments || {}, withLink);
       const call = await deps.callTool(step.notify.connection, step.notify.tool, args, { stepId: step.id });
       if (call.isError) throw new Error(`${step.notify.tool} failed: ${short(typeof call.result === 'string' ? call.result : JSON.stringify(call.result), 200)}`);
       notified = { connection: step.notify.connection, tool: step.notify.tool, arguments: maskLinks(args) };
     } else {
-      const notify = render(step.notify, vars);
-      await deps.connectionAction(notify.connection, 'notify', clean({
-        submissionId, to: notify.to, subject: notify.subject, text: notify.text, link: link.url, linkText: notify.linkText,
-      }));
-      notified = { ...notify, link: maskLink(link.url) };
+      const input = render(step.notify.input || {}, withLink);
+      const result = await deps.callAction(step.notify.connection, step.notify.action, input, { stepId: step.id });
+      if (!result.ok) throw new Error(`${step.notify.action} failed: ${short(result.error || `HTTP ${result.status}`, 200)}`);
+      notified = {
+        connection: step.notify.connection, action: step.notify.action, input: maskLinks(input), status: result.status,
+      };
     }
     ctx.vars.steps[step.id] = { output: { link: link.url, expiresAt: link.expiresAt } };
     return {
@@ -308,41 +315,10 @@ const EXECUTORS = {
       output: { link: maskLink(link.url), expiresAt: link.expiresAt },
     };
   },
-
-  async notify(step, ctx) {
-    const { vars, deps } = ctx;
-    const message = render({
-      to: step.to, subject: step.subject, text: step.text, link: step.link, linkText: step.linkText,
-    }, vars);
-    const result = await deps.connectionAction(step.connection, 'notify', clean({
-      submissionId: vars.submission.submissionId, ...message,
-    }));
-    vars.steps[step.id] = { output: result || {} };
-    return {
-      detail: `${step.connection}: ${short(message.subject || message.text, 100)}`,
-      input: { connection: step.connection, ...clean(message) },
-      output: result || {},
-    };
-  },
-
-  async create_record(step, ctx) {
-    const { vars, deps } = ctx;
-    const fields = clean(render(step.fields, vars));
-    const result = await deps.connectionAction(step.connection, 'create_record', {
-      submissionId: vars.submission.submissionId,
-      object: step.object,
-      fields,
-    });
-    vars.steps[step.id] = { output: result };
-    return {
-      detail: `${step.connection}: ${step.object} ${result?.id || ''}`.trim(),
-      input: { connection: step.connection, object: step.object, fields },
-      output: result,
-    };
-  },
 };
 
-async function executeStep(step, ctx) {
+async function executeStep(original, ctx) {
+  const step = migrateStep(original);
   const started = Date.now();
   const entry = {
     stepId: step.id, type: step.type, name: step.name || step.id, status: 'running', at: new Date(started).toISOString(),

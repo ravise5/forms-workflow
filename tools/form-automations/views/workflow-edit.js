@@ -13,9 +13,18 @@ export const STEP_TYPE_OPTIONS = [
   ['call_action', 'REST action', 'Call one action of a custom REST connector (no AI)'],
   ['decision', 'Decision', 'Branch on a condition'],
   ['human_review', 'Human review', 'Send a prefilled review form and wait'],
-  ['notify', 'Notify', 'Slack message or email'],
-  ['create_record', 'Create record', 'Create a record, e.g. a Salesforce case'],
+  // call_action steps on the REST presets
+  ['send_email', 'Send an email', 'Email preset: send_email (REST, no AI)'],
+  ['post_message', 'Post to Slack', 'Slack preset: post_message (REST, no AI)'],
+  ['create_case', 'Create a Salesforce case', 'Salesforce preset: create_case (REST, no AI)'],
 ];
+
+// insert-menu shortcuts: a call_action on a preset's action
+const PRESET_STEPS = {
+  send_email: { preset: 'email', name: 'Email the customer' },
+  post_message: { preset: 'slack', name: 'Post to Slack' },
+  create_case: { preset: 'salesforce', name: 'Create Salesforce case' },
+};
 
 function branchList(step, key, create) {
   if (key === 'then' || key === 'else' || key === 'otherwise') {
@@ -155,7 +164,6 @@ export function availablePaths(definition, before, connections = []) {
     agent: ['decision', 'confidence', 'nextAction', 'summary'],
     decision: ['result'],
     human_review: [],
-    create_record: ['id'],
   };
   const steps = allSteps(definition);
   const stop = before ? steps.findIndex((s) => s.id === before) : -1;
@@ -181,8 +189,23 @@ export function availablePaths(definition, before, connections = []) {
 export function createStep(type, definition, {
   connections = [], reviewFormUrl = '', before,
 } = {}) {
-  const connection = (kind) => connections.find((c) => c.type === kind)?.id || kind;
+  // a connector made from a preset, else the preset's id (connected later)
+  const preset = (id) => (connections.find((c) => c.preset === id)
+    || connections.find((c) => c.id === id))?.id || id;
   const inputs = definition?.inputs || {};
+  if (Object.hasOwn(PRESET_STEPS, type)) {
+    const { preset: id, name } = PRESET_STEPS[type];
+    const input = {
+      send_email: {
+        to: inputs.email ? '{{ input.email }}' : '', subject: 'Update on your submission #{{ run.number }}', text: 'Hi, there is an update on your submission.',
+      },
+      post_message: { channel: '#claims-review', text: 'Submission #{{ run.number }}: there is an update.' },
+      create_case: { subject: 'Submission #{{ run.number }}', origin: 'Web form', status: 'New' },
+    }[type];
+    return {
+      id: uniqueId(definition, type), type: 'call_action', name, connection: preset(id), action: type, input, onError: 'fail',
+    };
+  }
   const base = { id: uniqueId(definition, type === 'human_review' ? 'review' : type), type };
   switch (type) {
     case 'update_status':
@@ -255,33 +278,15 @@ export function createStep(type, definition, {
         form: reviewFormUrl,
         prefill: {},
         publicMessage: 'Someone is reviewing your submission. We will update you here.',
+        // the review link is {{ link.url }}; Slack shows <url|label> as a link
         notify: {
-          connection: connection('slack'),
-          to: 'Reviewers',
-          subject: 'Submission #{{ run.number }} needs review',
-          text: 'Please review submission #{{ run.number }}.',
-          linkText: 'Review',
+          connection: preset('slack'),
+          action: 'post_message',
+          input: { channel: '#claims-review', text: 'Please review submission #{{ run.number }}.\n<{{ link.url }}|Review>' },
         },
         decisionField: 'decision',
         ackMessage: 'Decision recorded.',
         on: { approve: [], reject: [] },
-      };
-    case 'notify':
-      return {
-        ...base,
-        name: 'Notify',
-        connection: connection('email'),
-        to: inputs.email ? '{{ input.email }}' : '',
-        subject: 'Update on your submission #{{ run.number }}',
-        text: 'Hi, there is an update on your submission.',
-      };
-    case 'create_record':
-      return {
-        ...base,
-        name: 'Create record',
-        connection: connection('salesforce'),
-        object: 'Case',
-        fields: { Subject: 'Submission #{{ run.number }}', Origin: 'Web form' },
       };
     default:
       throw new Error(`Unknown step type "${type}"`);

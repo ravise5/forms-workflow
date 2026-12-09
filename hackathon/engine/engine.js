@@ -131,7 +131,6 @@ export async function createEngine({
       call,
       updateSubmission: (id, patch) => call('PATCH', `/submissions/${encodeURIComponent(id)}`, patch),
       createResumeLink: (body) => call('POST', '/resume-links', body),
-      connectionAction: (id, action, payload) => call('POST', `/connections/${encodeURIComponent(id)}/actions/${encodeURIComponent(action)}`, payload),
       assess: steps.assess,
       lookup: steps.lookup,
       runAgent: steps.runAgent,

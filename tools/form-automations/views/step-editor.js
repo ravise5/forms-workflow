@@ -45,6 +45,42 @@ function textControl(ctx, step, path, {
   return control;
 }
 
+/**
+ * A JSON editor for a list or object value (e.g. Salesforce record fields). Text that isn't valid
+ * JSON is marked and not saved; a whole "{{ expression }}" is saved as text.
+ */
+function jsonControl(ctx, step, path, { rows = 6 } = {}) {
+  const value = getPath(step, path);
+  const control = h('textarea', {
+    rows, spellcheck: 'false', class: 'fa-code', 'aria-label': path,
+  });
+  control.value = typeof value === 'string' ? value : JSON.stringify(value ?? {}, null, 2);
+  control.dataset.path = path;
+  control.addEventListener('input', () => {
+    const text = control.value.trim();
+    if (/^\{\{[\s\S]*\}\}$/.test(text)) {
+      control.removeAttribute('aria-invalid');
+      edit(ctx, step.id, path, text);
+      return;
+    }
+    try {
+      const parsed = JSON.parse(text);
+      control.removeAttribute('aria-invalid');
+      edit(ctx, step.id, path, parsed);
+    } catch (e) {
+      control.setAttribute('aria-invalid', 'true');
+    }
+  });
+  return control;
+}
+
+/** The control for one input of an action: JSON for lists and objects, text otherwise. */
+function inputControl(ctx, step, path, param, options = {}) {
+  const value = getPath(step, path);
+  if (['array', 'object'].includes(param?.type) || (value && typeof value === 'object')) return jsonControl(ctx, step, path);
+  return textControl(ctx, step, path, options);
+}
+
 function textField(ctx, step, path, label, options = {}) {
   return field(label, textControl(ctx, step, path, options), options.help);
 }
@@ -252,12 +288,12 @@ function callActionFields(ctx, step) {
   const extra = Object.keys(step.input || {}).filter((k) => !params.some((p) => p.name === k));
   const inputRows = params.map((p) => {
     const value = step.input?.[p.name];
-    const missing = p.required && [undefined, null, ''].includes(value);
+    const missing = p.required && p.default === undefined && [undefined, null, ''].includes(value);
     return h(
       'li',
       { class: missing ? 'fa-input-missing' : '', dataset: { param: p.name } },
       h('code', { title: p.description || p.type }, p.name, p.required ? '*' : ''),
-      textControl(ctx, step, `input.${p.name}`, { list: listId, placeholder: missing ? 'Required: pick a value' : p.type }),
+      inputControl(ctx, step, `input.${p.name}`, p, { list: listId, placeholder: missing ? 'Required: pick a value' : p.type }),
     );
   });
   const target = escalationTarget(ctx.definition, step);
@@ -294,6 +330,54 @@ function callActionFields(ctx, step) {
       ['continue', 'Continue (later steps see httpStatus and error)'],
       ['human_review', `Hand to a person${target ? ` (${target.name || target.id})` : ' (needs a review step after it)'}`],
     ], 'Failed: a network error, a timeout, or a status code that isn\'t a success code for the action.'),
+  ];
+}
+
+/** How a review request is sent: an action of a REST connector (e.g. the Slack or Email preset). */
+function notifyActionFields(ctx, step) {
+  const rest = ctx.connections.filter((c) => c.type === 'rest');
+  const notify = step.notify || {};
+  const connection = rest.find((c) => c.id === notify.connection);
+  const actions = connection?.actions || [];
+  const action = actions.find((a) => a.name === notify.action);
+  const inputsFor = (next, current = {}) => Object.fromEntries((next?.params || []).map((p) => [p.name, current[p.name] ?? '']));
+  const connectionSelect = h(
+    'select',
+    { value: notify.connection || '', dataset: { path: 'notify.connection' }, 'aria-label': 'Send the review request via' },
+    connection ? null : h('option', { value: notify.connection || '' }, notify.connection ? `${notify.connection} (not connected)` : 'Choose a connector…'),
+    rest.map((c) => h('option', { value: c.id }, `${c.name}${c.connected ? '' : ' (no credential)'}`)),
+  );
+  connectionSelect.addEventListener('change', () => structural(ctx, step.id, (s) => {
+    const next = rest.find((c) => c.id === connectionSelect.value);
+    const first = next?.actions?.[0];
+    s.notify = { connection: connectionSelect.value, action: first?.name || '', input: inputsFor(first, s.notify?.input) };
+  }));
+  const actionSelect = h(
+    'select',
+    { value: notify.action || '', dataset: { path: 'notify.action' }, 'aria-label': 'Action' },
+    action ? null : h('option', { value: notify.action || '' }, notify.action || 'Choose an action…'),
+    actions.map((a) => h('option', { value: a.name }, `${a.name} (${a.method} ${a.path})`)),
+  );
+  actionSelect.addEventListener('change', () => structural(ctx, step.id, (s) => {
+    const next = actions.find((a) => a.name === actionSelect.value);
+    s.notify = { ...s.notify, action: actionSelect.value, input: inputsFor(next, s.notify?.input) };
+  }));
+  const params = action?.params || (Object.keys(notify.input || {}).map((name) => ({ name })));
+  return [
+    field('Send the review request via', connectionSelect, 'A REST action, without an LLM, so reviews still go out when the LLM is down.'),
+    connection ? field('Action', actionSelect) : null,
+    h(
+      'fieldset',
+      { class: 'fa-fieldset' },
+      h('legend', {}, 'Message'),
+      h('p', { class: 'fa-help' }, '{{ link.url }} is the review link. In Slack, <{{ link.url }}|Review claim> shows it as a link.'),
+      h('ul', { class: 'fa-kv' }, params.map((p) => h(
+        'li',
+        { dataset: { param: p.name } },
+        h('code', { title: p.description || p.type || '' }, p.name, p.required ? '*' : ''),
+        inputControl(ctx, step, `notify.input.${p.name}`, p, { multiline: ['text', 'body', 'description'].includes(p.name), rows: 5 }),
+      ))),
+    ),
   ];
 }
 
@@ -507,26 +591,9 @@ function typeFields(ctx, step) {
           selectField(ctx, step, 'notify.connection', 'Send the review request via (MCP)', connectionOptions(ctx, ['mcp'])),
           textField(ctx, step, 'notify.tool', 'Tool', { help: 'Called directly, without an LLM, so reviews still go out when the LLM is down.' }),
           h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Tool arguments'), h('ul', { class: 'fa-kv' }, Object.keys(step.notify.arguments || {}).map((name) => h('li', {}, h('code', {}, name), textControl(ctx, step, `notify.arguments.${name}`, { multiline: name === 'text' || name === 'body', rows: 4 }))))),
-        ] : [
-          selectField(ctx, step, 'notify.connection', 'Send the review request via', connectionOptions(ctx, ['slack', 'email'])),
-          textField(ctx, step, 'notify.to', 'To'),
-          textField(ctx, step, 'notify.subject', 'Subject'),
-          textField(ctx, step, 'notify.text', 'Message', { multiline: true, rows: 5 }),
-        ]),
+        ] : notifyActionFields(ctx, step)),
         textField(ctx, step, 'publicMessage', 'Status message shown to the customer', { multiline: true, rows: 2 }),
         h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Decisions'), outcomesEditor(ctx, step)),
-      ];
-    case 'notify':
-      return [
-        selectField(ctx, step, 'connection', 'Send via', connectionOptions(ctx, ['slack', 'email'])),
-        textField(ctx, step, 'to', 'To'),
-        textField(ctx, step, 'subject', 'Subject', { optional: true }),
-        textField(ctx, step, 'text', 'Message', { multiline: true, rows: 4 }),
-      ];
-    case 'create_record':
-      return [
-        selectField(ctx, step, 'connection', 'Create in', connectionOptions(ctx, ['salesforce'])),
-        textField(ctx, step, 'object', 'Object'),
       ];
     default:
       return [];

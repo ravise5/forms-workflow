@@ -3,13 +3,16 @@
  * created in the Form Automations app (stored records, secret-store references).
  */
 import { collectReferences } from '../workflow/definition.js';
+import { migrated } from '../workflow/migrate.js';
 import { isEnvRef, parseAutomations, resolveRef } from './config.js';
 
 const SECRET_PREFIX = 'secret:';
 
 export function createAutomations({
-  config, store, secrets, env,
+  config, store, secrets, env, presetOf = () => null,
 }) {
+  // definitions written for the old app connections are read in today's form (workflow/migrate.js)
+  const current = (record) => (record?.definition ? { ...record, definition: migrated(record.definition, { presetOf }) } : record);
   const statics = parseAutomations(config);
   const key = (id) => `automation:${id}`;
 
@@ -45,8 +48,8 @@ export function createAutomations({
     SECRET_PREFIX,
 
     async getRecord(id) {
-      if (statics.has(id)) return statics.get(id);
-      return store.get(key(id));
+      if (statics.has(id)) return current(statics.get(id));
+      return current(await store.get(key(id)));
     },
 
     /**
@@ -77,7 +80,7 @@ export function createAutomations({
 
     async list() {
       const dynamic = await store.list('automation:');
-      return [...statics.values(), ...dynamic];
+      return [...statics.values(), ...dynamic].map(current);
     },
 
     isStatic: (id) => statics.has(id),

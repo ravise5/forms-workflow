@@ -11,6 +11,9 @@
  * policy action when one is connected, instead of the mock policy table.
  */
 import { SCHEMA } from '../../workflow/definition.js';
+import {
+  emailStep, presetConnection, reviewNotify,
+} from './messages.js';
 import { detectServices } from './services.js';
 
 export const TEMPLATE = {
@@ -272,23 +275,26 @@ export function extractSlots(prompt, { connections = [] } = {}) {
 
 const usd = (expr) => `{{ ${expr} | usd }}`;
 
-/** The "Create Salesforce case" step. */
+/** The "Create Salesforce case" step: the Salesforce preset's create_record action (no AI). */
 export function caseStep({ connection, assess, firstAgent }) {
   return {
     id: 'case',
-    type: 'create_record',
+    type: 'call_action',
     name: 'Create Salesforce case',
     connection,
-    object: 'Case',
-    fields: {
-      Subject: 'Auto claim #{{ run.number }}: {{ input.fullName }}',
-      Description: '{{ input.description }}',
-      Origin: 'Web form',
-      Status: 'New',
-      Outcome__c: "{{ review.data.decision | default: 'auto-approved' }}",
-      Policy_Number__c: '{{ input.policyNumber }}',
-      ...(assess ? { Estimate__c: '{{ steps.damage.output.estimate }}' } : {}),
-      ...(firstAgent ? { Fraud_Risk__c: `{{ steps.${firstAgent}.output.decision }}` } : {}),
+    action: 'create_record',
+    input: {
+      object: 'Case',
+      fields: {
+        Subject: 'Auto claim #{{ run.number }}: {{ input.fullName }}',
+        Description: '{{ input.description }}',
+        Origin: 'Web form',
+        Status: 'New',
+        Outcome__c: "{{ review.data.decision | default: 'auto-approved' }}",
+        Policy_Number__c: '{{ input.policyNumber }}',
+        ...(assess ? { Estimate__c: '{{ steps.damage.output.estimate }}' } : {}),
+        ...(firstAgent ? { Fraud_Risk__c: `{{ steps.${firstAgent}.output.decision }}` } : {}),
+      },
     },
   };
 }
@@ -416,8 +422,8 @@ export function buildDefinition(slots, {
   });
 
   const payout = `{{ steps.damage.output.estimate | minus: ${deductible} | atLeast: 0 | usd }}`;
-  const emailStep = (id, subject, text) => ({
-    id, type: 'notify', name: 'Email the customer', connection: connections.email, to: '{{ input.email }}', subject, text,
+  const customerEmail = (id, subject, text) => emailStep({
+    id, connection: connections.email, subject, text,
   });
   const approveAuto = [{
     id: 'approve_auto',
@@ -430,7 +436,7 @@ export function buildDefinition(slots, {
     outputs: { decision: { outcome: 'approved', by: 'auto', approvedAmount: slots.assess ? '{{ steps.damage.output.estimate }}' : null } },
   }];
   if (slots.emailCustomer) {
-    approveAuto.push(emailStep('email_auto', 'Claim #{{ run.number }} approved', slots.assess
+    approveAuto.push(customerEmail('email_auto', 'Claim #{{ run.number }} approved', slots.assess
       ? `Hi {{ input.fullName }}, your claim is approved. We'll pay ${payout} for your repair.`
       : 'Hi {{ input.fullName }}, your claim is approved.'));
   }
@@ -476,13 +482,10 @@ export function buildDefinition(slots, {
       approvedAmount: slots.assess ? '{{ steps.damage.output.estimate }}' : null,
     },
     publicMessage: 'An adjuster is reviewing your claim. We will update you here.',
-    notify: {
-      connection: reviewConnection,
-      to: 'Adjusters',
+    notify: reviewNotify(reviewConnection === connections.review ? 'slack' : 'email', reviewConnection, {
       subject: `Claim #{{ run.number }} needs review: ${slots.assess ? usd('steps.damage.output.estimate') : 'no estimate'}${firstAgent ? `, {{ steps.${firstAgent}.output.decision | replace: '_', ' ' }}` : ''}`,
       text: summaryLines.join('\n'),
-      linkText: 'Review claim',
-    },
+    }),
     decisionField: 'decision',
     ackMessage: 'Decision recorded.',
     on: {
@@ -501,7 +504,7 @@ export function buildDefinition(slots, {
             },
           },
         },
-        ...(slots.emailCustomer ? [emailStep('email_approved', 'Claim #{{ run.number }} approved', `Hi {{ input.fullName }}, your claim is approved. We'll pay ${reviewPayout} for your repair.`)] : []),
+        ...(slots.emailCustomer ? [customerEmail('email_approved', 'Claim #{{ run.number }} approved', `Hi {{ input.fullName }}, your claim is approved. We'll pay ${reviewPayout} for your repair.`)] : []),
       ],
       reject: [
         {
@@ -512,7 +515,7 @@ export function buildDefinition(slots, {
           publicMessage: 'Your claim was not approved. We have emailed you the details.',
           outputs: { decision: { outcome: 'rejected', by: 'adjuster', notes: '{{ review.data.adjusterNotes }}' } },
         },
-        ...(slots.emailCustomer ? [emailStep('email_rejected', 'Claim #{{ run.number }} update', "{{ review.data.adjusterNotes | default: 'Your claim was not approved.' }}")] : []),
+        ...(slots.emailCustomer ? [customerEmail('email_rejected', 'Claim #{{ run.number }} update', "{{ review.data.adjusterNotes | default: 'Your claim was not approved.' }}")] : []),
       ],
       request_more_info: [
         {
@@ -523,7 +526,7 @@ export function buildDefinition(slots, {
           publicMessage: 'We need a bit more information. Please check your email.',
           outputs: { decision: { outcome: 'more_info_requested', by: 'adjuster', notes: '{{ review.data.adjusterNotes }}' } },
         },
-        ...(slots.emailCustomer ? [emailStep('email_more_info', 'Claim #{{ run.number }}: we need more information', '{{ review.data.adjusterNotes }}')] : []),
+        ...(slots.emailCustomer ? [customerEmail('email_more_info', 'Claim #{{ run.number }}: we need more information', '{{ review.data.adjusterNotes }}')] : []),
       ],
     },
   };
@@ -607,14 +610,14 @@ export function generateFromTemplate({
   prompt, form = {}, connections = [], reviewFormUrl,
 }) {
   const { slots, sentences, notes } = extractSlots(prompt, { connections });
-  const byType = (type) => connections.find((c) => c.type === type)?.id || type;
+  const byPreset = (preset) => presetConnection(connections, preset);
   if (slots.review && !reviewFormUrl) notes.push('Set the review form page before activating.');
   const mapping = autoMapFields(form.fields);
   const definition = buildDefinition(slots, {
     name: form.title ? `${form.title}: triage` : 'Claim triage',
     mapping,
     reviewFormUrl: reviewFormUrl || null,
-    connections: { review: byType('slack'), email: byType('email'), records: byType('salesforce') },
+    connections: { review: byPreset('slack'), email: byPreset('email'), records: byPreset('salesforce') },
   });
   const unhandled = sentences.filter((s) => !s.matched.length && !s.unsupported.length).map((s) => s.text);
   unhandled.forEach((text) => notes.push(`Not handled by this template: "${text}"`));

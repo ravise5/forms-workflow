@@ -2,43 +2,27 @@
  * Connections: shared, admin-connected credentials for third parties. Any automation can use them
  * by id. Credentials live in the secret store; workflows and engines never see them.
  * Two kinds:
- *   slack, email, salesforce  app APIs with fixed actions (notify, create_record); engines call
- *                             POST /connections/{id}/actions/{action}
  *   mcp                       an MCP server (Streamable HTTP) whose tools agent steps can use;
  *                             engines list and call its tools through
  *                             GET /connections/{id}/tools and POST /connections/{id}/tools/{tool}
  *   rest                      a custom REST connector (rest.js): base URL, auth and actions an
  *                             admin defines. call_action steps run an action
  *                             (POST /connections/{id}/actions/{action}); agent steps use the
- *                             actions as tools, through the same routes as MCP tools
+ *                             actions as tools, through the same routes as MCP tools. Slack,
+ *                             Email and Salesforce are REST presets (presets.js): `preset` names
+ *                             the one a connector was made from.
+ * The old app connections (types slack, email, salesforce) are migrated to the presets when the
+ * gateway starts (migrateLegacy).
  * The gateway adds the credential to every request.
  */
 import { connectMcp } from '../lib/mcp-client.js';
 import { own } from '../lib/own.js';
 import { HttpError, iso, isPlainObject } from './http.js';
+import { PRESET_IDS, presetFor, presetFromLegacy } from './presets.js';
 import {
   actionTool, createTokenCache, credentialFromCurl, curlOrigin, executeAction, parseCurl, parseCurlConnector, readAction,
   readActions, readRestConfig,
 } from './rest.js';
-
-const sanitize = (text, max = 4000) => String(text ?? '').slice(0, max);
-
-async function post(url, { headers = {}, body, fetchImpl }) {
-  const response = await fetchImpl(url, {
-    method: 'POST',
-    redirect: 'manual',
-    signal: AbortSignal.timeout(15000),
-    headers: { 'content-type': 'application/json', ...headers },
-    body: JSON.stringify(body),
-  });
-  const text = await response.text();
-  if (!response.ok) throw new HttpError(502, 'connection_failed', `The app answered HTTP ${response.status}`);
-  try {
-    return JSON.parse(text);
-  } catch (e) {
-    return { response: text.slice(0, 200) };
-  }
-}
 
 export const AUTH_TYPES = ['none', 'bearer', 'headers'];
 const HEADER_NAME = /^[a-z0-9][a-z0-9-]{0,59}$/i;
@@ -67,91 +51,11 @@ export function boundResult(value) {
   return { truncated: true, text: text.slice(0, MAX_RESULT) };
 }
 
-export const CONNECTION_TYPES = {
-  slack: {
-    label: 'Slack',
-    description: 'Posts messages through a Slack incoming webhook.',
-    credential: { kind: 'webhook-url', label: 'Incoming webhook URL' },
-    config: [{ name: 'channel', label: 'Channel', required: false }],
-    actions: {
-      async notify({ secret, input, fetchImpl }) {
-        const text = sanitize(input.text || input.subject);
-        if (!text) throw new HttpError(400, 'invalid_body', 'text is required');
-        const blocks = [{ type: 'section', text: { type: 'mrkdwn', text } }];
-        if (input.link) {
-          blocks.push({
-            type: 'actions',
-            elements: [{
-              type: 'button', text: { type: 'plain_text', text: sanitize(input.linkText || 'Open', 75) }, url: input.link, style: 'primary',
-            }],
-          });
-        }
-        await post(secret, { body: { text, blocks }, fetchImpl });
-        return { ok: true };
-      },
-    },
-    urls: ({ secret }) => [secret],
-  },
-  email: {
-    label: 'Email',
-    description: 'Sends email through an HTTP email API (Bearer API key).',
-    credential: { kind: 'api-key', label: 'API key' },
-    config: [
-      { name: 'apiUrl', label: 'Send endpoint URL', required: true },
-      { name: 'from', label: 'From address', required: true },
-    ],
-    actions: {
-      async notify({
-        config, secret, input, fetchImpl,
-      }) {
-        if (!input.to || !input.subject) throw new HttpError(400, 'invalid_body', 'to and subject are required');
-        const result = await post(config.apiUrl, {
-          headers: { authorization: `Bearer ${secret}` },
-          body: {
-            from: config.from, to: sanitize(input.to, 320), subject: sanitize(input.subject, 300), text: sanitize(input.text),
-          },
-          fetchImpl,
-        });
-        return { ok: true, id: result.id || null };
-      },
-    },
-    urls: ({ config }) => [config.apiUrl],
-  },
-  salesforce: {
-    label: 'Salesforce',
-    description: 'Creates records with the Salesforce REST API (OAuth access token).',
-    credential: { kind: 'token', label: 'Access token' },
-    config: [
-      { name: 'instanceUrl', label: 'Instance URL', required: true },
-      { name: 'apiVersion', label: 'API version', required: false },
-    ],
-    actions: {
-      async create_record({
-        config, secret, input, fetchImpl,
-      }) {
-        if (!/^[A-Za-z][\w]{0,80}$/.test(input.object || '')) throw new HttpError(400, 'invalid_body', 'object must be an sObject name');
-        if (!isPlainObject(input.fields)) throw new HttpError(400, 'invalid_body', 'fields must be an object');
-        const base = config.instanceUrl.replace(/\/$/, '');
-        const result = await post(`${base}/services/data/v${config.apiVersion || '60.0'}/sobjects/${input.object}/`, {
-          headers: { authorization: `Bearer ${secret}` }, body: input.fields, fetchImpl,
-        });
-        return { ok: Boolean(result.success), id: result.id || null };
-      },
-    },
-    urls: ({ config }) => [config.instanceUrl],
-  },
-};
+// the old app connection types, migrated to REST presets
+const LEGACY_TYPES = ['slack', 'email', 'salesforce'];
 
 export function describeTypes() {
   return [
-    ...Object.entries(CONNECTION_TYPES).map(([type, t]) => ({
-      type,
-      label: t.label,
-      description: t.description,
-      credentialLabel: t.credential.label,
-      config: t.config,
-      actions: Object.keys(t.actions),
-    })),
     {
       type: 'mcp',
       label: 'MCP server',
@@ -212,23 +116,25 @@ function readRestCredential(auth, value) {
  * @param {Function} options.checkUrl - Returns an error message for URLs that must not be called
  */
 export function createConnections({
-  store, secrets, checkUrl, checkHost = async () => null, fetchImpl = (...args) => fetch(...args), now = () => Date.now(),
+  store, secrets, checkUrl, env = {}, checkHost = async () => null, fetchImpl = (...args) => fetch(...args), now = () => Date.now(),
   tokens = createTokenCache({ now }),
 }) {
   const key = (id) => `connection:${id}`;
+  // connection id → the REST preset it was made from, for migrating old workflow steps
+  const presets = new Map();
 
   async function present(record) {
     const credential = record.credentialId ? await secrets.get(record.credentialId) : null;
     const mcp = record.type === 'mcp';
     const rest = record.type === 'rest';
-    let typeLabel = own(CONNECTION_TYPES, record.type)?.label || record.type;
-    let credentialLabel = own(CONNECTION_TYPES, record.type)?.credential.label;
+    let typeLabel = record.type;
+    let credentialLabel = null;
     if (mcp) {
       typeLabel = 'MCP server';
       credentialLabel = { bearer: 'Bearer token', headers: 'Header values' }[record.auth?.type] || null;
     }
     if (rest) {
-      typeLabel = 'Custom REST connector';
+      typeLabel = record.preset ? 'REST API (preset)' : 'Custom REST connector';
       credentialLabel = own(REST_CREDENTIALS, record.auth?.type)?.label || null;
     }
     return {
@@ -281,7 +187,23 @@ export function createConnections({
    *   storeCredential: true, the credential is taken from the command (the user agreed to store
    *   it); it's never put in the action, returned or logged.
    */
-  async function createRest(body, user) {
+  async function createRest(input, user) {
+    let body = input;
+    // a preset fills what isn't given: base URL, auth, actions, name
+    if (body.preset !== undefined) {
+      const preset = PRESET_IDS.includes(body.preset) && presetFor(body.preset, env);
+      if (!preset) throw new HttpError(400, 'invalid_preset', `preset must be one of ${PRESET_IDS.join(', ')}`);
+      body = {
+        ...body,
+        id: body.id ?? preset.id,
+        name: body.name ?? preset.name,
+        description: body.description ?? preset.description,
+        baseUrl: body.baseUrl ?? preset.baseUrl,
+        auth: body.auth ?? preset.auth,
+        actions: body.actions ?? preset.actions,
+        mock: body.mock ?? preset.mock,
+      };
+    }
     if (body.curl !== undefined) {
       if (!isPlainObject(body.curl) || typeof body.curl.command !== 'string') throw new HttpError(400, 'invalid_body', 'curl must be {command, storeCredential}');
       if (body.curl.storeCredential === true && !body.credential) {
@@ -310,6 +232,7 @@ export function createConnections({
       description: String(body.description || '').slice(0, 500),
       ...config,
       actions: readActions(body.actions, { auth: config.auth }),
+      ...(body.preset && { preset: body.preset }),
       mock: Boolean(body.mock),
       credentialId: null,
       lastTest: null,
@@ -321,6 +244,7 @@ export function createConnections({
     if (record.auth.type === 'none' || body.credential) Object.assign(record, { connectedBy: user?.name || null, connectedAt: at });
     if (record.auth.type !== 'none' && body.credential) record.credentialId = (await storeRestCredential(record, body.credential, user)).id;
     await store.put(key(id), record);
+    if (record.preset) presets.set(id, record.preset);
     return present(record);
   }
 
@@ -495,16 +419,6 @@ export function createConnections({
     return present(record);
   }
 
-  function readConfig(type, config = {}) {
-    if (!isPlainObject(config)) throw new HttpError(400, 'invalid_body', 'config must be an object');
-    return Object.fromEntries(CONNECTION_TYPES[type].config.map(({ name, label, required }) => {
-      const value = config[name];
-      if (required && (typeof value !== 'string' || !value.trim())) throw new HttpError(400, 'invalid_body', `${label} is required`);
-      if (value !== undefined && typeof value !== 'string') throw new HttpError(400, 'invalid_body', `${label} must be text`);
-      return [name, value?.trim()];
-    }).filter(([, v]) => v !== undefined));
-  }
-
   const api = {
     async list() {
       const records = await store.list('connection:');
@@ -519,49 +433,94 @@ export function createConnections({
     async create(body, user) {
       if (body?.type === 'mcp') return createMcp(body, user);
       if (body?.type === 'rest') return createRest(body, user);
-      const {
-        id, type, name, config, mock = false, credential,
-      } = body || {};
-      if (!own(CONNECTION_TYPES, type)) throw new HttpError(400, 'invalid_type', `Unknown connection type "${type}"`);
-      if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{1,40}$/.test(id)) throw new HttpError(400, 'invalid_id', 'id must be lowercase letters, digits or -');
-      if (await store.get(key(id))) throw new HttpError(409, 'exists', `Connection "${id}" already exists`);
-      if (typeof name !== 'string' || !name.trim()) throw new HttpError(400, 'invalid_body', 'name is required');
-      const at = iso(now());
-      const record = {
-        id,
-        type,
-        name: name.trim().slice(0, 120),
-        config: readConfig(type, config),
-        mock: Boolean(mock),
-        credentialId: null,
-        connectedBy: null,
-        connectedAt: null,
-        createdAt: at,
-        createdBy: user?.name || null,
-      };
-      await store.put(key(id), record);
-      if (credential) return api.setCredential(id, credential, user);
-      return present(record);
+      if (LEGACY_TYPES.includes(body?.type)) {
+        throw new HttpError(400, 'invalid_type', `"${body.type}" connections are REST presets now: POST {"type": "rest", "preset": "${body.type}", "credential": …}`);
+      }
+      throw new HttpError(400, 'invalid_type', 'type must be "mcp" or "rest"');
     },
 
     async setCredential(id, value, user) {
       const record = await load(id);
-      if (record.type === 'mcp' || record.type === 'rest') {
-        const secret = record.type === 'mcp' ? await storeMcpCredential(record, value, user) : await storeRestCredential(record, value, user);
-        return present(await store.update(key(id), (r) => ({
-          ...r, credentialId: secret.id, connectedBy: user?.name || null, connectedAt: iso(now()),
-        })));
-      }
-      const { credential } = own(CONNECTION_TYPES, record.type);
-      const secret = record.credentialId && await secrets.get(record.credentialId)
-        ? await secrets.rotate(record.credentialId, value, user?.name)
-        : await secrets.create({
-          name: `${record.name}: ${credential.label}`, kind: credential.kind, owner: { type: 'connection', id }, value, user: user?.name,
-        });
-      const updated = await store.update(key(id), (r) => ({
+      if (record.type !== 'mcp' && record.type !== 'rest') throw new HttpError(400, 'invalid_type', `"${record.name}" can't take a credential`);
+      const secret = record.type === 'mcp' ? await storeMcpCredential(record, value, user) : await storeRestCredential(record, value, user);
+      return present(await store.update(key(id), (r) => ({
         ...r, credentialId: secret.id, connectedBy: user?.name || null, connectedAt: iso(now()),
-      }));
-      return present(updated);
+      })));
+    },
+
+    /**
+     * Turns the old app connections (slack, email, salesforce) into REST presets, keeping their id,
+     * name and, where it fits, their credential. Run when the gateway starts. A record that can't
+     * be migrated is left as it is (and logged by the caller); the gateway still starts.
+     * @returns {Promise<Array<{id, note?, error?}>>} What was migrated
+     */
+    async migrateLegacy() {
+      const records = (await store.list('connection:')).filter((r) => LEGACY_TYPES.includes(r.type));
+      const done = [];
+      // one at a time: each writes the store and the secret store
+      // eslint-disable-next-line no-restricted-syntax
+      for (const record of records) {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          const secret = record.credentialId ? await secrets.reveal(record.credentialId) : null;
+          let { settings, credential, note } = presetFromLegacy(record, secret, env);
+          let config;
+          try {
+            config = readRestConfig(settings);
+          } catch (e) {
+            // a URL the REST connector refuses (e.g. with a query): the preset's defaults, no credential
+            settings = presetFor(settings.preset, env);
+            config = readRestConfig(settings);
+            credential = null;
+            note = `The old URL can't be a base URL (${e.message}): check it, then Connect.`;
+          }
+          const next = {
+            id: record.id,
+            type: 'rest',
+            preset: settings.preset,
+            name: record.name,
+            description: settings.description,
+            ...config,
+            actions: readActions(settings.actions, { auth: config.auth }),
+            mock: Boolean(record.mock),
+            credentialId: null,
+            lastTest: null,
+            connectedBy: null,
+            connectedAt: null,
+            createdAt: record.createdAt,
+            createdBy: record.createdBy || null,
+            migratedFrom: record.type,
+          };
+          if (credential) {
+            // eslint-disable-next-line no-await-in-loop
+            next.credentialId = (await storeRestCredential(next, credential, { name: record.connectedBy })).id;
+            Object.assign(next, { connectedBy: record.connectedBy, connectedAt: record.connectedAt });
+          }
+          // eslint-disable-next-line no-await-in-loop
+          await store.put(key(record.id), next);
+          // only now: the old secret (a webhook URL, a key) is gone once the new record is stored
+          // eslint-disable-next-line no-await-in-loop
+          if (record.credentialId) await secrets.delete(record.credentialId);
+          presets.set(record.id, settings.preset);
+          done.push({ id: record.id, ...(note && { note }) });
+        } catch (e) {
+          done.push({ id: record.id, error: e.message });
+        }
+      }
+      return done;
+    },
+
+    /** The preset a connection was made from ('slack', 'email', 'salesforce'), or null. */
+    presetOf(id) {
+      return presets.get(id) ?? null;
+    },
+
+    /** Loads the preset index (call once at startup, after migrateLegacy). */
+    async indexPresets() {
+      presets.clear();
+      (await store.list('connection:')).forEach((r) => {
+        if (r.preset) presets.set(r.id, r.preset);
+      });
     },
 
     async removeCredential(id) {
@@ -616,6 +575,7 @@ export function createConnections({
       const record = await load(id);
       if (record.credentialId) await secrets.delete(record.credentialId);
       await store.delete(key(id));
+      presets.delete(id);
       return { deleted: true };
     },
 
@@ -776,35 +736,6 @@ export function createConnections({
       return { ...outcome, connection: await api.get(id) };
     },
 
-    /**
-     * Runs an action with the stored credential.
-     * @param {string} id
-     * @param {string} action - e.g. notify, create_record
-     * @param {Object} input
-     * @param {Object} [options] - {test: prefix messages with [TEST]}
-     */
-    async perform(id, action, input, { test = false } = {}) {
-      const record = await load(id);
-      if (record.type === 'mcp') throw new HttpError(400, 'unsupported_action', `"${record.name}" is an MCP server: use an agent step to call its tools`);
-      if (record.type === 'rest') throw new HttpError(400, 'unsupported_action', `"${record.name}" is a custom REST connector: use a call_action step`);
-      const type = own(CONNECTION_TYPES, record.type);
-      const run = own(type.actions, action);
-      if (!run) throw new HttpError(400, 'unsupported_action', `${type.label} connections don't support "${action}"`);
-      const secret = await secrets.reveal(record.credentialId);
-      if (!secret) throw new HttpError(409, 'not_connected', `Connection "${record.name}" has no credential`);
-      const blocked = type.urls({ config: record.config, secret }).map(checkUrl).find(Boolean);
-      if (blocked) throw new HttpError(400, 'blocked_target', `Connection target refused: ${blocked}`);
-      const prefixed = { ...input };
-      if (test) {
-        ['subject', 'text'].forEach((field) => {
-          if (prefixed[field]) prefixed[field] = `[TEST] ${prefixed[field]}`;
-        });
-        if (prefixed.fields?.Subject) prefixed.fields = { ...prefixed.fields, Subject: `[TEST] ${prefixed.fields.Subject}` };
-      }
-      return run({
-        config: record.config, secret, input: prefixed, fetchImpl,
-      });
-    },
   };
   return api;
 }

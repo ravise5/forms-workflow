@@ -1,38 +1,30 @@
 /*
  * Seeds the demo connections ("connected by Acme admin") through the admin API, so their
  * credentials go through the same write-only, encrypted path as anything entered in the app:
- * Slack, Email and Salesforce (app connections) and Acme Fraud Check (an MCP server, whose tools
- * are discovered). Idempotent: existing connections are left alone. HubSpot isn't seeded; adding
- * it in the app is part of the demo.
+ * Slack, Email and Salesforce (REST presets pointing at the local mocks) and Acme Fraud Check (an
+ * MCP server, whose tools are discovered). Idempotent: existing connections are left alone (old
+ * app connections were already migrated to the presets by the gateway). HubSpot and Acme Policy
+ * Admin aren't seeded; adding them in the app is part of the demo.
  */
 import { pathToFileURL } from 'node:url';
 import { createLogger, loadEnv, requireEnv } from '../lib/node.js';
 
 export function demoConnections(env) {
   const mocks = (env.MOCKS_URL || `http://localhost:${env.MOCKS_PORT || 8792}`).replace(/\/$/, '');
+  // REST presets (gateway/presets.js fills in the base URL, auth and actions from MOCKS_URL)
   return [
     {
-      id: 'slack',
-      type: 'slack',
-      name: 'Slack: #claims-review (mock workspace)',
-      mock: true,
-      config: { channel: '#claims-review' },
-      credential: `${mocks}/slack/services/T0MOCK/B0MOCK/${env.MOCK_SLACK_WEBHOOK_TOKEN}`,
+      id: 'slack', type: 'rest', preset: 'slack', mock: true, baseUrl: `${mocks}/slack/api`, credential: env.MOCK_SLACK_WEBHOOK_TOKEN,
     },
     {
-      id: 'email',
-      type: 'email',
-      name: 'Email (mock email service)',
-      mock: true,
-      config: { apiUrl: `${mocks}/email/v1/send`, from: 'claims@acme-insurance.example' },
-      credential: env.MOCK_EMAIL_API_KEY,
+      id: 'email', type: 'rest', preset: 'email', mock: true, baseUrl: `${mocks}/email/v1`, credential: env.MOCK_EMAIL_API_KEY,
     },
     {
       id: 'salesforce',
-      type: 'salesforce',
-      name: 'Salesforce (mock org)',
+      type: 'rest',
+      preset: 'salesforce',
       mock: true,
-      config: { instanceUrl: `${mocks}/salesforce`, apiVersion: '60.0' },
+      baseUrl: `${mocks}/salesforce/services/data/v60.0`,
       credential: env.MOCK_SALESFORCE_TOKEN,
     },
     {

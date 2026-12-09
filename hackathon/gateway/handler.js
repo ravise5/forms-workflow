@@ -11,8 +11,8 @@
  *   GET   /submissions/{id}/attachments/{a}  signed   attachment download (expiring URL)
  *   POST  /resume-links                      engine   create a resume link with prefill
  *   GET   /resume/{token}                    browser  prefill for a resume form
- *   POST  /connections/{id}/actions/{action} engine   use an app connection (notify, create_record), or
- *                                                     run a REST connector action {submissionId, stepId, input}
+ *   POST  /connections/{id}/actions/{action} engine   run an action of a REST connector (call_action steps,
+ *                                                     review notifications) {submissionId, stepId, input}
  *   GET   /connections/{id}/tools?submissionId=…  engine  an MCP server's tools, or a REST connector's
  *                                                     actions as tools (those the automation may use)
  *   POST  /connections/{id}/tools/{tool}     engine   call one {submissionId, stepId, arguments}
@@ -199,8 +199,18 @@ export async function createGateway({
   // what a host name resolves to, where the runtime can resolve names (Node: gateway/server.js)
   const checkHost = (hostname) => (settings.allowLocalTargets ? null : checkResolvedHost(hostname, resolveHost));
   const secrets = await createSecretStore({ store, masterKey: env.SECRETS_MASTER_KEY, now });
+  const connections = createConnections({
+    store, secrets, checkUrl, checkHost, fetchImpl, now, env,
+  });
+  // the old Slack, Email and Salesforce app connections become REST presets
+  (await connections.migrateLegacy()).forEach(({ id, note, error }) => {
+    if (error) log(`couldn't migrate connection ${id} to a REST preset; it's left as it was`, { error });
+    else log(`migrated connection ${id} to a REST preset${note ? `: ${note}` : ''}`);
+  });
+  await connections.indexPresets();
+  // old workflow steps are migrated knowing which preset each connection is
   const automations = createAutomations({
-    config, store, secrets, env,
+    config, store, secrets, env, presetOf: (id) => connections.presetOf(id),
   });
   await Promise.all(automations.staticIds().map(async (id) => {
     const { secret } = await automations.resolve(id);
@@ -208,9 +218,6 @@ export async function createGateway({
       throw new Error(`automation "${id}": the webhook secret must use the Standard Webhooks format "whsec_<base64>"`);
     }
   }));
-  const connections = createConnections({
-    store, secrets, checkUrl, checkHost, fetchImpl, now,
-  });
   const engineAdapter = engine || createEngineAdapter(env, { fetchImpl });
   const llmProvider = llm === undefined ? createLlm(env, { fetchImpl }) : llm;
 
@@ -719,23 +726,11 @@ export async function createGateway({
   async function connectionAction(request, connectionId, action) {
     const { submissionId, ...input } = await readJson(request);
     const { record, automation } = await authorizeEngine(request, submissionId);
-    if ((await connections.get(connectionId))?.type === 'rest') return restAction(record, automation, connectionId, action, input);
-    if (!automation.connectionIds.includes(connectionId)) {
-      throw new HttpError(403, 'connection_not_allowed', 'This automation may not use that connection');
+    const connection = await connections.get(connectionId);
+    if (connection?.type !== 'rest') {
+      throw new HttpError(400, 'unsupported_action', connection ? `"${connection.name}" has no actions: it's an MCP server` : `Connection "${connectionId}" not found`);
     }
-    let result;
-    try {
-      result = await connections.perform(connectionId, action, input, { test: record.test });
-    } catch (e) {
-      await addAudit(record.id, {
-        type: 'connection', connectionId, action, ok: false, error: e.message,
-      });
-      throw e;
-    }
-    await addAudit(record.id, {
-      type: 'connection', connectionId, action, ok: true, id: result.id ?? null,
-    });
-    return json(200, result);
+    return restAction(record, automation, connectionId, action, input);
   }
 
   const admin = createAdminApi({

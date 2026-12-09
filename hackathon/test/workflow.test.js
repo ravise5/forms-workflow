@@ -276,3 +276,47 @@ test('placeholders are connected in place: MCP tools, or a REST action as a call
   // an LLM's placeholder isn't an unknown connection
   assert.deepEqual(checkGeneratedReferences(definition, { connections: DEMO_CONNECTIONS, form: DEMO_FORM }), []);
 });
+
+test('definitions written for the old app connections are migrated to call_action on the REST presets', async () => {
+  const { migrateDefinition } = await import('../workflow/migrate.js');
+  const legacy = {
+    schema: 'forms-workflow/v1',
+    name: 'Old',
+    inputs: { email: { field: 'email' } },
+    steps: [
+      {
+        id: 'review',
+        type: 'human_review',
+        name: 'Review',
+        form: 'https://site.test/review',
+        notify: {
+          connection: 'slack', to: 'Adjusters', subject: 'Claim', text: '*Claim* needs review', linkText: 'Review claim',
+        },
+        on: {
+          approve: [{
+            id: 'mail', type: 'notify', name: 'Email', connection: 'email', to: '{{ input.email }}', subject: 'Approved', text: 'Hi',
+          }],
+        },
+      },
+      {
+        id: 'case', type: 'create_record', name: 'Case', connection: 'salesforce', object: 'Case', fields: { Subject: 'S' },
+      },
+      {
+        id: 'ping', type: 'notify', connection: 'slack', text: 'Done', link: 'https://x.test', linkText: 'Open',
+      },
+    ],
+  };
+  assert.match(validateDefinition(legacy).join('\n'), /"create_record" steps were replaced by call_action with the Salesforce preset/);
+  const { definition, migrated } = migrateDefinition(legacy);
+  assert.deepEqual(migrated, ['review', 'mail', 'case', 'ping']);
+  assert.deepEqual(validateDefinition(definition), []);
+  const [review, kase, ping] = definition.steps;
+  assert.deepEqual(review.notify, { connection: 'slack', action: 'post_message', input: { text: '*Claim* needs review\n<{{ link.url }}|Review claim>' } });
+  assert.deepEqual(review.on.approve[0], {
+    id: 'mail', name: 'Email', type: 'call_action', connection: 'email', action: 'send_email', input: { to: '{{ input.email }}', subject: 'Approved', text: 'Hi' },
+  });
+  assert.deepEqual([kase.type, kase.action, kase.input], ['call_action', 'create_record', { object: 'Case', fields: { Subject: 'S' } }]);
+  assert.deepEqual(ping.input, { text: 'Done\n<https://x.test|Open>' });
+  assert.equal(legacy.steps[1].type, 'create_record', 'the input is not changed');
+  assert.equal(migrateDefinition(definition).definition, definition, 'a current definition is returned as is');
+});

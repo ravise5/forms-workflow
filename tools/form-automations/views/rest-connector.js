@@ -139,6 +139,8 @@ export function addRestForm(app, { preset = {}, onAdded, onCancel }) {
       defaultHeaders: headers.read(),
       timeoutMs: Math.round(Number(timeout.value || 10) * 1000),
       mock: Boolean(preset.mock || /^http:\/\/localhost/.test(baseUrl.value)),
+      // a REST preset (Slack, Email, Salesforce): the gateway adds its actions
+      ...(preset.preset && { preset: preset.preset }),
       ...(auth.type !== 'none' && { credential: value }),
     });
     sync();
@@ -148,7 +150,7 @@ export function addRestForm(app, { preset = {}, onAdded, onCancel }) {
   return h(
     'article',
     { class: 'fa-card fa-card-wide', dataset: { panel: 'add-rest' } },
-    h('h3', {}, 'Add a custom REST connector'),
+    h('h3', {}, preset.preset ? `Connect ${preset.name}` : 'Add a custom REST connector'),
     h('p', { class: 'fa-muted' }, 'For any REST API, including ones with no MCP server. You define the actions; nothing is generated. The gateway makes every request, adds the credential, and only calls this base URL.'),
     h(
       'div',
@@ -306,7 +308,8 @@ export function actionEditor(app, connection, {
       const required = h('input', { type: 'checkbox', checked: p.required !== false, 'aria-label': 'Required' });
       const row = h(
         'li',
-        { class: 'fa-param-row', dataset: { param: p.name || '' } },
+        // a default (e.g. a migrated Slack connector's channel) isn't edited here, but kept
+        { class: 'fa-param-row', dataset: { param: p.name || '', default: p.default === undefined ? '' : JSON.stringify(p.default) } },
         h('input', { value: p.name || '', placeholder: 'name', 'aria-label': 'Parameter name' }),
         h('select', { value: p.type || 'string', 'aria-label': 'Type' }, PARAM_TYPES.map((t) => h('option', { value: t }, t))),
         h('label', { class: 'fa-check' }, required, ' required'),
@@ -330,6 +333,7 @@ export function actionEditor(app, connection, {
         required: row.querySelector('input[type="checkbox"]').checked,
         description: paramDescription.value,
         ...(value !== undefined && { example: value }),
+        ...(row.dataset.default && { default: JSON.parse(row.dataset.default) }),
       };
     }).filter((p) => p.name);
     const detect = button('Find {{parameters}}', () => {
@@ -694,6 +698,7 @@ export function restCard(app, connection, rerender, { openEditor = false, openTe
           'div',
           { class: 'fa-badges' },
           badge('REST', 'info', 'Custom REST connector'),
+          connection.preset ? badge('Preset', 'neutral', `Made from the ${connection.preset} preset`) : null,
           connection.connected ? badge('Connected', 'positive') : badge('Not connected', 'negative'),
           connection.mock ? badge('Mock', 'neutral', 'A local mock API, not a real account') : null,
         ),

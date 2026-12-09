@@ -136,7 +136,7 @@ async function agentRun(admin, submissionId, stepId) {
 
 async function latestReviewLink(env, after = 0) {
   const { slack } = await (await fetch(`${env.MOCKS_URL}/api/messages`)).json();
-  const message = slack.find((m) => Date.parse(m.at) >= after && !m.text.startsWith('[TEST]'));
+  const message = slack.find((m) => Date.parse(m.at) >= after && !m.test);
   assert.ok(message, 'no Slack review message');
   return message;
 }
@@ -245,8 +245,8 @@ async function appFlow(env, api, log) {
 
   const { connections } = await admin('GET', 'connections');
   assert.deepEqual(
-    connections.map((c) => [c.id, c.type, c.connected]).sort(),
-    [['acme-fraud-check', 'mcp', true], ['email', 'email', true], ['salesforce', 'salesforce', true], ['slack', 'slack', true]],
+    connections.map((c) => [c.id, c.type, c.preset || null, c.connected]).sort(),
+    [['acme-fraud-check', 'mcp', null, true], ['email', 'rest', 'email', true], ['salesforce', 'rest', 'salesforce', true], ['slack', 'rest', 'slack', true]],
   );
   const acme = connections.find((c) => c.id === 'acme-fraud-check');
   assert.deepEqual(acme.tools.map((t) => t.name).sort(), ['check_claim_fraud', 'get_claim_history', 'get_policy']);
@@ -294,7 +294,7 @@ async function appFlow(env, api, log) {
   log(`placeholder "Add the customer to HubSpot" connected in place: ${bound.summary}`);
 
   // the core system has no MCP server: add it as a custom REST connector, actions from its cURL docs
-  const suggestion = session.suggestions.connections.find((x) => x.type === 'rest');
+  const suggestion = session.suggestions.connections.find((x) => x.id === 'acme-policy-admin');
   const policyAdmin = await admin('POST', 'connections', {
     type: 'rest', name: suggestion.name, baseUrl: suggestion.baseUrl, auth: suggestion.auth, credential: env.MOCK_POLICY_ADMIN_KEY,
   });

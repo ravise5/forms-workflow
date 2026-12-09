@@ -1,4 +1,6 @@
 // Demo inputs shared by the static claims workflow, the app's suggestions and the tests.
+import { presetFor } from '../presets.js';
+
 export const DEMO_PROMPT = 'When a claim comes in, use AI to assess the damage photos and check the policy. '
   + 'Run Acme Fraud Check. If the estimate is under $2,000 and low risk, auto-approve. '
   + 'Otherwise ask an adjuster in Slack to approve. Create a Salesforce case and email the customer a PDF.';
@@ -18,16 +20,20 @@ export const DEMO_FORM = {
 
 // The demo's connections (seeded by scripts/seed.js), as generators see them. The pre-configured
 // automation's workflow (workflows/claims-triage.json) is generated with these.
+// Slack, Email and Salesforce are REST presets.
+const preset = (id) => {
+  const {
+    preset: name, type, name: label, description, actions,
+  } = presetFor(id, { MOCKS_URL: 'http://localhost:8792' });
+  return {
+    id, type, preset: name, name: label, description, connected: true, tools: [], actions,
+  };
+};
+
 export const DEMO_CONNECTIONS = [
-  {
-    id: 'slack', type: 'slack', name: 'Slack: #claims-review (mock workspace)', connected: true, tools: [],
-  },
-  {
-    id: 'email', type: 'email', name: 'Email (mock email service)', connected: true, tools: [],
-  },
-  {
-    id: 'salesforce', type: 'salesforce', name: 'Salesforce (mock org)', connected: true, tools: [],
-  },
+  preset('slack'),
+  preset('email'),
+  preset('salesforce'),
   {
     id: 'acme-fraud-check',
     type: 'mcp',

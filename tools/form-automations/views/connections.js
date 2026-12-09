@@ -1,6 +1,6 @@
-// Connections: MCP servers (tools for agent steps), custom REST connectors (actions for
-// call_action steps and agent tools), app connections (Slack, Email, Salesforce actions), the LLM
-// provider, the workflow engine and stored secrets.
+// Connections: MCP servers (tools for agent steps) and REST connectors (actions for call_action
+// steps, review requests and agent tools), including the Slack, Email and Salesforce presets; the
+// LLM provider, the workflow engine and stored secrets.
 import {
   badge, busy, button, definitionList, details, empty, field, formatDate, h, jsonBlock, setContent,
 } from '../dom.js';
@@ -250,13 +250,14 @@ function suggestionsCard(app, suggestions, connections, onUse, { rest = false, o
     { class: 'fa-card', dataset: { panel: rest ? 'rest-suggestions' : 'mcp-suggestions' } },
     h('h3', {}, 'Ready to connect'),
     h('p', { class: 'fa-muted' }, rest
-      ? 'A local mock REST API for the demo (no MCP server). Paste the key from hackathon/.env, then import its actions from the cURL commands below.'
+      ? 'REST presets (base URL, sign-in and actions filled in) and a local mock REST API with no MCP server. Paste the key from hackathon/.env.'
       : 'Local mock MCP servers for the demo. Paste the token from hackathon/.env.'),
     h('ul', { class: 'fa-plain-list' }, open.map((s) => h(
       'li',
       { dataset: { suggestion: s.id } },
       h('strong', {}, s.name),
       ' ',
+      s.preset ? [badge('Preset', 'info', `${(s.actions || []).map((a) => a.name).join(', ')}: no AI`), ' '] : null,
       h('span', { class: 'fa-muted' }, s.description),
       ' ',
       button('Use', () => onUse(s)),
@@ -264,123 +265,6 @@ function suggestionsCard(app, suggestions, connections, onUse, { rest = false, o
       s.curl?.length ? details('API docs: sample cURL commands', s.curl.map((c) => h('pre', { class: 'fa-json fa-curl', dataset: { curl: '' } }, c))) : null,
     ))),
   );
-}
-
-function credentialForm(app, connection, onDone) {
-  const input = h('input', {
-    type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: connection.credentialLabel, required: true,
-  });
-  const save = button('Save credential', null, { kind: 'primary' });
-  save.addEventListener('click', busy(save, async () => {
-    if (!input.value.trim()) throw new Error('Enter the credential');
-    await app.api.put(`connections/${connection.id}/credential`, { value: input.value });
-    input.value = '';
-    app.toast(`${connection.name}: credential stored. It can't be viewed again.`);
-    onDone();
-  }, app));
-  return h(
-    'div',
-    { class: 'fa-inline-form' },
-    field(connection.credentialLabel, input, 'Write-only: stored encrypted on the gateway and only shown masked.'),
-    h('div', { class: 'fa-actions' }, save, button('Cancel', onDone)),
-  );
-}
-
-function connectionCard(app, connection, rerender) {
-  const card = h('article', { class: 'fa-card', dataset: { connection: connection.id } });
-  const render = (editing = false) => {
-    const disconnect = button('Disconnect', null, { kind: 'quiet' });
-    disconnect.addEventListener('click', busy(disconnect, async () => {
-      await app.api.del(`connections/${connection.id}/credential`);
-      app.toast(`${connection.name} disconnected; its credential was deleted.`);
-      rerender();
-    }, app));
-    setContent(
-      card,
-      h(
-        'header',
-        { class: 'fa-card-head' },
-        h('h3', {}, connection.name),
-        h(
-          'div',
-          { class: 'fa-badges' },
-          connection.connected ? badge('Connected', 'positive') : badge('Not connected', 'negative'),
-          connection.mock ? badge('Mock', 'neutral', 'A local mock app, not a real account') : null,
-        ),
-      ),
-      h('p', { class: 'fa-muted' }, connection.typeLabel),
-      definitionList([
-        ['Connected by', connection.connectedBy],
-        ['Connected', connection.connectedAt && formatDate(connection.connectedAt)],
-        [connection.credentialLabel, connection.credential ? h('code', { class: 'fa-masked' }, connection.credential.masked) : 'none'],
-        ...Object.entries(connection.config || {}).map(([k, v]) => [k, v]),
-      ]),
-      editing ? credentialForm(app, connection, rerender) : h(
-        'div',
-        { class: 'fa-actions' },
-        button(connection.connected ? 'Replace credential' : 'Connect', () => render(true)),
-        connection.connected ? disconnect : null,
-      ),
-    );
-  };
-  render();
-  return card;
-}
-
-function addConnection(app, rerender, pick) {
-  const types = app.session.connectionTypes.filter((t) => t.type !== 'mcp');
-  const panel = h('article', { class: 'fa-card fa-card-new' });
-  const show = () => {
-    const type = h('select', {}, types.map((t) => h('option', { value: t.type }, t.label)));
-    const configFields = h('div', {});
-    const id = h('input', { placeholder: 'e.g. slack-support', pattern: '[a-z][a-z0-9-]+' });
-    const name = h('input', { placeholder: 'e.g. Slack: #support' });
-    const credential = h('input', { type: 'password', autocomplete: 'off' });
-    const credentialField = h('div', {});
-    const renderConfig = () => {
-      const t = types.find((x) => x.type === type.value);
-      configFields.replaceChildren(...t.config.map((c) => field(`${c.label}${c.required ? '' : ' (optional)'}`, h('input', { name: c.name }))));
-      credentialField.replaceChildren(field(t.credentialLabel, credential, 'Write-only: stored encrypted on the gateway.'));
-    };
-    type.addEventListener('change', renderConfig);
-    renderConfig();
-    const create = button('Add connection', null, { kind: 'primary' });
-    create.addEventListener('click', busy(create, async () => {
-      const config = Object.fromEntries([...configFields.querySelectorAll('input')].filter((i) => i.value).map((i) => [i.name, i.value]));
-      await app.api.post('connections', {
-        id: id.value,
-        type: type.value,
-        name: name.value,
-        config,
-        ...(credential.value && { credential: credential.value }),
-      });
-      app.toast('Connection added.');
-      rerender();
-    }, app));
-    panel.replaceChildren(
-      h('h3', {}, 'Add a connection'),
-      field('Type', type),
-      field('Id', id, 'Used by workflows to refer to this connection.'),
-      field('Name', name),
-      configFields,
-      credentialField,
-      h('div', { class: 'fa-actions' }, create, button('Cancel', rerender)),
-    );
-  };
-  panel.append(
-    h('h3', {}, 'Add an app connection'),
-    h('p', { class: 'fa-muted' }, 'Slack, email or Salesforce, for notify, create record and review-request steps.'),
-    button('Add connection', show),
-    h('p', { class: 'fa-muted' }, 'Any other service:'),
-    h(
-      'div',
-      { class: 'fa-actions', dataset: { panel: 'connect-picker' } },
-      button('Add MCP connection', () => pick.mcp()),
-      button('Add custom REST connector', () => pick.rest()),
-      button('Import from cURL', () => pick.curl()),
-    ),
-  );
-  return panel;
 }
 
 function llmCard(llm) {
@@ -449,7 +333,6 @@ export default async function renderConnections(app, root) {
   const suggestions = app.session.suggestions?.connections || [];
   const mcp = connections.filter((c) => c.type === 'mcp');
   const rest = connections.filter((c) => c.type === 'rest');
-  const apps = connections.filter((c) => !['mcp', 'rest'].includes(c.type));
   const slot = h('div', {});
   const restSlot = h('div', {});
   const back = params.get('from') === 'new';
@@ -457,11 +340,11 @@ export default async function renderConnections(app, root) {
   const showRestForm = (preset = {}) => {
     setContent(restSlot, addRestForm(app, {
       preset,
-      // a connector needs actions before a workflow can use it: open the cURL import
+      // a preset comes with actions: test one; otherwise add actions, starting with the cURL import
       onAdded: (connection) => setContent(
         restSlot,
         backNotice(),
-        restCard(app, connection, rerender, { openEditor: 'import' }),
+        restCard(app, connection, rerender, connection.actions?.length ? { openTest: connection.actions[0].name } : { openEditor: 'import' }),
       ),
       onCancel: () => restSlot.replaceChildren(),
     }));
@@ -531,13 +414,6 @@ export default async function renderConnections(app, root) {
       restSlot,
       h('div', { class: 'fa-grid fa-grid-wide' }, rest.map((c) => restCard(app, c, rerender)), suggestionsCard(app, suggestions.filter((sg) => sg.type === 'rest'), connections, showRestForm, { rest: true, onCurl: showCurlForm })),
       rest.length ? null : empty('No custom REST connectors yet.'),
-    ),
-    h(
-      'section',
-      {},
-      h('h2', {}, 'App connections'),
-      h('p', { class: 'fa-lead' }, 'Fixed actions for notify, create record and review-request steps. Credentials are write-only: the gateway stores them encrypted and the app only ever sees masked values.'),
-      h('div', { class: 'fa-grid' }, apps.map((c) => connectionCard(app, c, rerender)), addConnection(app, rerender, { mcp: () => showForm(), rest: () => showRestForm(), curl: () => showCurlForm() })),
     ),
     h('section', {}, h('h2', {}, 'Platform'), h('div', { class: 'fa-grid' }, llmCard(app.session.llm), engineCard(app.session.engines))),
     h(

@@ -251,7 +251,7 @@ function servicesCard(app, state, connections, regenerate, { connectFor, bindBut
     const inUse = usable.some((c) => used.has(c.id));
     const legacy = !usable.length && service.connected;
     if (inUse || legacy) {
-      return h('li', { class: 'ok', dataset: { service: service.name } }, '✓ ', h('strong', {}, service.name), legacy ? ' connected (app connection)' : ` used through ${usable.filter((c) => used.has(c.id)).map((c) => c.name).join(', ')}`);
+      return h('li', { class: 'ok', dataset: { service: service.name } }, '✓ ', h('strong', {}, service.name), legacy ? ' connected' : ` used through ${usable.filter((c) => used.has(c.id)).map((c) => c.name).join(', ')}`);
     }
     const waiting = placeholderSteps(state.definition)
       .filter((s) => squash(s.needsConnection.service) === squash(service.name));

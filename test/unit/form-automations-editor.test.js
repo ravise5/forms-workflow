@@ -40,11 +40,13 @@ describe('Form Automations workflow editing', () => {
     it('should insert into a branch, creating it when it is missing', () => {
       const definition = claims();
       delete locate(definition, 'route').step.else;
-      const step = createStep('notify', definition, { connections: [{ id: 'mail', type: 'email' }] });
+      // "Send an email": a call_action on the Email preset's connector
+      const step = createStep('send_email', definition, { connections: [{ id: 'mail', type: 'rest', preset: 'email' }] });
       const next = insertStep(definition, { owner: 'route', key: 'else' }, 0, step);
-      assert.deepEqual(ids(locate(next, 'route').step.else), ['notify']);
-      assert.equal(step.connection, 'mail');
-      assert.equal(step.to, '{{ input.email }}');
+      assert.deepEqual(ids(locate(next, 'route').step.else), ['send_email']);
+      assert.deepEqual([step.type, step.connection, step.action], ['call_action', 'mail', 'send_email']);
+      assert.equal(step.input.to, '{{ input.email }}');
+      assert.equal(createStep('create_case', definition).connection, 'salesforce', 'the preset id until one is connected');
     });
 
     it('should give new steps unique ids and working defaults', () => {

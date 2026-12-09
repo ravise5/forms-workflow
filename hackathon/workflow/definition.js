@@ -9,8 +9,8 @@
  *   "steps": [ { "id": "start", "type": "update_status", "status": "PROCESSING" }, ... ]
  * }
  *
- * Step types: update_status, ai_assess, lookup, agent, call_action, decision, human_review,
- * notify, create_record. `decision` has `then`/`else` step lists (and optional display `labels`:
+ * Step types: update_status, ai_assess, lookup, agent, call_action, decision, human_review.
+ * `decision` has `then`/`else` step lists (and optional display `labels`:
  * {then, else}); `human_review` pauses the run until the review form is submitted and continues
  * with `on[<decision>]` (or `otherwise`), then with the steps after it. Values may use the
  * expression language in lib/expressions.js.
@@ -27,7 +27,14 @@
  * `call_action` runs one action of a custom REST connector, deterministically (no LLM):
  *   {connection, action, input?: {<param>: expression}, onError?: fail|continue|human_review,
  *    escalateTo?}
- * Its output is the action's mapped response fields plus httpStatus.
+ * Its output is the action's mapped response fields plus httpStatus. Emails, Slack messages and
+ * Salesforce records are call_action steps on the REST presets (gateway/presets.js).
+ *
+ * `human_review` sends the review link with a REST action or an MCP tool (no LLM):
+ *   notify: {connection, action, input: {<param>: expression}}       e.g. send_email, post_message
+ *   notify: {connection, tool, arguments: {<name>: expression}}       an MCP tool
+ * `{{ link.url }}` is the review link. The old notify and create_record steps, and the old
+ * {to, subject, text, linkText} notify, are migrated by workflow/migrate.js.
  *
  * Placeholders: when a description names a service that isn't connected, generators still add
  * its step (an `agent` with no tools, or a `call_action` with no connection) marked
@@ -66,8 +73,12 @@ export const STEP_TYPES = {
   call_action: { label: 'Call a REST action', required: ['connection', 'action'] },
   decision: { label: 'Decision', required: ['when'] },
   human_review: { label: 'Human review', required: ['form', 'notify'] },
-  notify: { label: 'Notify', required: ['connection'] },
-  create_record: { label: 'Create record', required: ['connection', 'object', 'fields'] },
+};
+
+// replaced by call_action on the REST presets; workflow/migrate.js converts them
+const RETIRED_TYPES = {
+  notify: 'call_action with the Email preset\'s send_email or the Slack preset\'s post_message',
+  create_record: 'call_action with the Salesforce preset\'s create_record or create_case',
 };
 
 /** Child step lists of a step, with a label for each. */
@@ -128,7 +139,6 @@ export function collectReferences(definition) {
         tools.push({ stepId: step.id, connection: t.connection, filter: { mode: t.mode || 'all', names: t.names || [] } });
       });
     }
-    if (['notify', 'create_record'].includes(step.type) && step.connection) connections.add(step.connection);
     if (step.type === 'call_action' && typeof step.connection === 'string' && step.connection) {
       connections.add(step.connection);
       if (typeof step.action === 'string' && step.action) {
@@ -140,6 +150,11 @@ export function collectReferences(definition) {
     if (step.type === 'human_review' && step.notify?.connection) {
       connections.add(step.notify.connection);
       if (step.notify.tool) tools.push({ stepId: step.id, connection: step.notify.connection, tool: step.notify.tool });
+      if (step.notify.action) {
+        tools.push({
+          stepId: step.id, connection: step.notify.connection, tool: step.notify.action, kind: 'action', input: step.notify.input || {},
+        });
+      }
     }
   });
   return {
@@ -260,6 +275,9 @@ function checkAgentStep(step, where) {
 function checkStep(step, where, known) {
   const errors = [];
   const type = own(STEP_TYPES, step?.type);
+  if (own(RETIRED_TYPES, step?.type)) {
+    return [`${where}: "${step.type}" steps were replaced by ${RETIRED_TYPES[step.type]} (old definitions are migrated when they're loaded)`];
+  }
   if (!type) return [`${where}: unknown step type "${step?.type}"`];
   if (step.needsConnection !== undefined) {
     if (!['agent', 'call_action'].includes(step.type)) errors.push(`${where} (${step.id}): only agent and call_action steps can wait for a connection`);
@@ -306,20 +324,24 @@ function checkStep(step, where, known) {
       if (!Array.isArray(thenSteps)) errors.push(`${where}: "then" must be a list of steps`);
       if (elseSteps !== undefined && !Array.isArray(elseSteps)) errors.push(`${where}: "else" must be a list of steps`);
       break;
-    case 'human_review':
-      if (!step.notify?.connection) errors.push(`${where}: notify.connection is required`);
-      if (step.notify?.tool !== undefined && (typeof step.notify.tool !== 'string' || !step.notify.tool)) errors.push(`${where}: notify.tool must be an MCP tool name`);
-      if (step.notify?.arguments !== undefined && (typeof step.notify.arguments !== 'object' || Array.isArray(step.notify.arguments) || !step.notify.arguments)) {
-        errors.push(`${where}: notify.arguments must be an object`);
+    case 'human_review': {
+      const notify = step.notify && typeof step.notify === 'object' ? step.notify : {};
+      const isObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+      if (!notify.connection) errors.push(`${where}: notify.connection is required`);
+      if (notify.tool !== undefined && notify.action !== undefined) errors.push(`${where}: notify has either a tool (MCP) or an action (REST), not both`);
+      else if (notify.tool === undefined && notify.action === undefined) {
+        errors.push(`${where}: notify needs an action of a REST connector (e.g. send_email or post_message, with "input") or an MCP tool (with "arguments")`);
       }
+      if (notify.tool !== undefined && (typeof notify.tool !== 'string' || !notify.tool)) errors.push(`${where}: notify.tool must be an MCP tool name`);
+      if (notify.action !== undefined && (typeof notify.action !== 'string' || !notify.action)) errors.push(`${where}: notify.action must be an action name`);
+      if (notify.arguments !== undefined && !isObject(notify.arguments)) errors.push(`${where}: notify.arguments must be an object`);
+      if (notify.input !== undefined && !isObject(notify.input)) errors.push(`${where}: notify.input must be an object`);
       if (on !== undefined && (typeof on !== 'object' || Object.values(on).some((l) => !Array.isArray(l)))) {
         errors.push(`${where}: "on" must map decisions to lists of steps`);
       }
       if (otherwise !== undefined && !Array.isArray(otherwise)) errors.push(`${where}: "otherwise" must be a list of steps`);
       break;
-    case 'create_record':
-      if (typeof step.fields !== 'object' || Array.isArray(step.fields)) errors.push(`${where}: "fields" must be an object`);
-      break;
+    }
     default:
       break;
   }
@@ -467,7 +489,7 @@ export function checkRequirements(definition, { connections = [], formFields, ll
     }
     if (kind === 'action') {
       const action = (connection.actions || []).find((a) => a.name === tool);
-      const unmapped = (action?.params || []).filter((p) => p.required && [undefined, null, ''].includes(input?.[p.name])).map((p) => p.name);
+      const unmapped = (action?.params || []).filter((p) => p.required && p.default === undefined && [undefined, null, ''].includes(input?.[p.name])).map((p) => p.name);
       let message = `Used by ${stepId}`;
       if (!action) message = `"${connection.name}" has no action "${tool}"`;
       else if (unmapped.length) message = `Map the inputs of ${tool}: ${unmapped.join(', ')}`;

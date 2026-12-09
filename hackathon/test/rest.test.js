@@ -335,3 +335,18 @@ test('form-encoded actions send application/x-www-form-urlencoded', async () => 
   });
   assert.deepEqual(actionTool(withExample).inputSchema.properties.to, { type: 'string', examples: ['to@example.com'] });
 });
+
+test('a parameter default is used when a step gives no value, and agents may leave it out', () => {
+  const action = readAction({
+    name: 'post_message',
+    method: 'POST',
+    path: '/chat.postMessage',
+    body: { channel: '{{channel}}', text: '{{text}}' },
+    params: [{ name: 'channel', required: true, default: '#claims-review' }, { name: 'text', required: true }, { name: 'token', required: false, default: 'nope' }],
+  });
+  const config = readRestConfig({ baseUrl: 'https://slack.test/api', auth: { type: 'bearer' } });
+  assert.deepEqual(buildRequest(config, action, { text: 'Hi' }).sentBody, { channel: '#claims-review', text: 'Hi' });
+  assert.deepEqual(buildRequest(config, action, { text: 'Hi', channel: '#other' }).sentBody, { channel: '#other', text: 'Hi' });
+  assert.deepEqual(actionTool(action).inputSchema.required, ['text']);
+  assert.equal(action.params[2].default, undefined, 'no defaults for credential-like parameters');
+});

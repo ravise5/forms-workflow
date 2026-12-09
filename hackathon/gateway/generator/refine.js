@@ -6,6 +6,9 @@
  */
 import { walkSteps } from '../../workflow/definition.js';
 import { caseStep, crmStep, splitSentences } from './claim-triage.js';
+import {
+  presetConnection, presetOf, reviewMessage, reviewNotify,
+} from './messages.js';
 
 export const REFINER = {
   id: 'claim-triage-refiner',
@@ -82,8 +85,9 @@ const RULES = [
       const type = match[1].replace('-', '') === 'email' ? 'email' : 'slack';
       const reviews = allSteps(definition).filter((s) => s.type === 'human_review' && s.notify);
       if (!reviews.length) return { note: 'There is no human review step to change.' };
-      const connection = connections.find((c) => c.type === type)?.id || type;
-      reviews.forEach((s) => { s.notify.connection = connection; });
+      const connection = presetConnection(connections, type);
+      // the same request (subject, text, link) with the other preset's action
+      reviews.forEach((s) => { s.notify = reviewNotify(type, connection, reviewMessage(s.notify)); });
       return { matched: `Review requests via ${type === 'email' ? 'email' : 'Slack'}` };
     },
   },
@@ -91,8 +95,7 @@ const RULES = [
     // "don't create a Salesforce case"
     test: (lower) => /\bsalesforce\b/.test(lower) && NEGATIVE.test(lower),
     apply(definition, match, { connections }) {
-      const ids = new Set([...connections.filter((c) => c.type === 'salesforce').map((c) => c.id), 'salesforce']);
-      const removed = removeSteps(definition, (s) => s.type === 'create_record' && ids.has(s.connection));
+      const removed = removeSteps(definition, (s) => s.type === 'call_action' && presetOf(s.connection, connections) === 'salesforce');
       return removed ? { matched: 'No Salesforce case' } : { note: 'There is no Salesforce step to remove.' };
     },
   },
@@ -100,10 +103,12 @@ const RULES = [
     // "also create a Salesforce case"
     test: (lower) => /\bsalesforce\b/.test(lower) && !NEGATIVE.test(lower) && /\b(add|create|open|log|file|also)\b/.test(lower),
     apply(definition, match, { connections }) {
-      if (allSteps(definition).some((s) => s.type === 'create_record')) return { note: 'The workflow already creates a record.' };
+      if (allSteps(definition).some((s) => s.type === 'call_action' && presetOf(s.connection, connections) === 'salesforce')) {
+        return { note: 'The workflow already creates a Salesforce record.' };
+      }
       const ids = new Set(allSteps(definition).map((s) => s.id));
       const step = caseStep({
-        connection: connections.find((c) => c.type === 'salesforce')?.id || 'salesforce',
+        connection: presetConnection(connections, 'salesforce'),
         assess: ids.has('damage'),
         firstAgent: allSteps(definition).find((s) => s.type === 'agent' && s.onError !== 'continue')?.id,
       });
@@ -147,7 +152,7 @@ const RULES = [
     // "stop emailing the customer"
     test: (lower) => /\b(e-?mails?|e-?mailing|notify|notifying|messages?)\b/.test(lower) && CUSTOMER.test(lower) && NEGATIVE.test(lower),
     apply(definition) {
-      const removed = removeSteps(definition, (s) => s.type === 'notify' && /input\.email\b/.test(String(s.to || '')));
+      const removed = removeSteps(definition, (s) => s.type === 'call_action' && s.action === 'send_email' && /input\.email\b/.test(String(s.input?.to || '')));
       return removed ? { matched: `No customer emails (${removed} step${removed > 1 ? 's' : ''} removed)` } : { note: 'The workflow doesn\'t email the customer.' };
     },
   },
