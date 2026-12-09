@@ -2,7 +2,7 @@
 import assert from 'assert';
 import { readFileSync } from 'fs';
 import {
-  assessLabel, layout, runOverlay, toolSummary,
+  assessLabel, layout, runOverlay, summarize, toolSummary,
 } from '../../tools/form-automations/views/diagram.js';
 import {
   allSteps, availablePaths, canMove, countSteps, createStep, escalationTarget, insertStep, locate,
@@ -68,6 +68,24 @@ describe('Form Automations workflow editing', () => {
       assert.ok(!('agent' in agent) && !('agentName' in agent), 'no registry fields');
       const bare = createStep('agent', definition, { connections: [] });
       assert.deepEqual([bare.id, bare.tools], ['agent', []]);
+    });
+
+    it('should create call_action steps for a REST connector action, inputs from the form', () => {
+      const connections = [{
+        id: 'pa',
+        type: 'rest',
+        name: 'Acme Policy Admin',
+        actions: [{
+          name: 'get_policy', method: 'GET', path: '/policies/{{policyNumber}}', params: [{ name: 'policyNumber', required: true }, { name: 'expand', required: false }], response: { fields: { status: 'status' } },
+        }],
+      }];
+      const step = createStep('call_action', claims(), { connections });
+      assert.deepEqual([step.id, step.connection, step.action, step.onError], ['get_policy', 'pa', 'get_policy', 'fail']);
+      assert.deepEqual(step.input, { policyNumber: '{{ input.policyNumber }}', expand: '' });
+      assert.equal(summarize(step, { connections }), 'GET /policies/{{policyNumber}}');
+      const definition = insertStep(claims(), { owner: null, key: 'steps' }, 1, step);
+      const paths = availablePaths(definition, 'route', connections).map((p) => p.path);
+      assert.ok(paths.includes('steps.get_policy.output.httpStatus') && paths.includes('steps.get_policy.output.status'));
     });
 
     it('should find the review an agent step hands the run to', () => {

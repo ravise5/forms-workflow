@@ -88,7 +88,7 @@ test('the template reports what it did and did not understand', () => {
   assert.ok(notes.some((n) => /or a call fails, it uses a rule-based estimator \(no AI\)/.test(n)));
   // no Acme connection: no agent step, and the sentence says so
   assert.deepEqual(sentences[1].matched, []);
-  assert.deepEqual(sentences[1].unsupported, ["Acme Fraud Check isn't connected: add it as an MCP connection, then generate again."]);
+  assert.deepEqual(sentences[1].unsupported, ["Acme Fraud Check isn't connected: add it as an MCP connection or a custom REST connector, then generate again."]);
   assert.ok(!JSON.stringify(definition).includes('"type":"agent"'));
 });
 
@@ -97,7 +97,7 @@ test('agent steps get the tools of the MCP connections the description names', (
   const before = generateFromTemplate({
     prompt, form: DEMO_FORM, connections: DEMO_CONNECTIONS, reviewFormUrl: 'https://site.test/review',
   });
-  assert.equal(before.sentences.at(-1).unsupported[0], "HubSpot isn't connected: add it as an MCP connection, then generate again.");
+  assert.equal(before.sentences.at(-1).unsupported[0], "HubSpot isn't connected: add it as an MCP connection or a custom REST connector, then generate again.");
   assert.deepEqual(detectServices(prompt, DEMO_CONNECTIONS).map((s) => [s.name, s.connected, s.mcp]), [
     ['Slack', true, false], ['Salesforce', true, false], ['HubSpot', false, false], ['Acme Fraud Check', true, true],
   ]);

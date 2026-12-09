@@ -86,7 +86,9 @@ in `hackathon/README.md`.
 
 `tools/form-automations.html` (+ `tools/form-automations/`) is an Experience Workspace fullscreen app
 (DA App SDK) that creates automations from a plain-language description, registers MCP servers as
-connections (tools discovered and tested through the gateway), stores connection credentials
+connections (tools discovered and tested through the gateway), defines custom REST connectors for
+APIs without MCP (actions by hand or imported from cURL; run by deterministic `call_action` steps
+or used as agent tools, always through the gateway), stores connection credentials
 (write-only, through the gateway's admin API) and shows runs. Activating an
 automation writes only `fd:submit.workflow.automationId` (and `actionName: workflow`) into the form
 definition.

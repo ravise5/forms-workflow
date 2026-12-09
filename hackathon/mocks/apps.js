@@ -11,6 +11,10 @@
  *   POST /email/mcp        send_email                            (MOCK_EMAIL_API_KEY)
  *   POST /salesforce/mcp   create_case, create_record            (MOCK_SALESFORCE_TOKEN)
  *   POST /hubspot/mcp      search_contacts, create_contact       (MOCK_HUBSPOT_TOKEN)
+ * REST API only, no MCP server (for custom REST connectors; x-api-key: MOCK_POLICY_ADMIN_KEY):
+ *   GET  /policy-admin/v1/policies/{policyNumber}        Acme Policy Admin: a policy, or 404
+ *   POST /policy-admin/v1/claims/{claimId}/notes          add a note to a claim {text, author?, policyNumber?}
+ * A request with X-Adobe-Forms-Test: true is a test call (shown as TEST).
  * Inbox:
  *   GET  /api/messages     everything received, as JSON
  *   GET  /                 inbox page
@@ -34,12 +38,17 @@ const bearer = (request) => (request.headers.get('authorization') || '').replace
 const testText = (value) => String(value || '').startsWith('[TEST]');
 const string = (description) => ({ type: 'string', description });
 
-export const MOCK_SERVICES = ['slack', 'email', 'salesforce', 'hubspot'];
+export const MOCK_SERVICES = ['slack', 'email', 'salesforce', 'hubspot', 'policyAdmin'];
 
-export function createMockApps({ env, log = () => {} }) {
+/**
+ * @param {Object} options
+ * @param {Array} [options.policies] - Policy records for the Acme Policy Admin API
+ */
+export function createMockApps({ env, log = () => {}, policies = [] }) {
   const inbox = {
-    slack: [], email: [], salesforce: [], hubspot: [],
+    slack: [], email: [], salesforce: [], hubspot: [], policyAdmin: [],
   };
+  let noteNumber = 0;
   const contacts = [{
     id: 'hs_1001', email: 'sam.lee@example.com', firstname: 'Sam', lastname: 'Lee', createdAt: '2026-01-10T09:00:00Z',
   }];
@@ -282,9 +291,54 @@ export function createMockApps({ env, log = () => {} }) {
     return json(201, { id: entry.id, success: true, errors: [] });
   }
 
+  // Acme Policy Admin: a plain REST API with an API key header (no MCP server)
+  async function policyAdmin(request, url, parts) {
+    const test = request.headers.get('x-adobe-forms-test') === 'true';
+    const logCall = (status, extra) => {
+      inbox.policyAdmin.unshift({
+        tool: `${request.method} ${url.pathname.replace('/policy-admin', '')}`, status, test, at: at(), ...extra,
+      });
+      log(`policy admin ${request.method} ${url.pathname}: ${status}`);
+    };
+    if (!matches(request.headers.get('x-api-key'), env.MOCK_POLICY_ADMIN_KEY)) {
+      logCall(401);
+      return json(401, { error: 'invalid_api_key', message: 'Send the API key in the x-api-key header' });
+    }
+    const [, version, resource, id, sub] = parts;
+    if (version !== 'v1') return json(404, { error: 'not_found' });
+    if (request.method === 'GET' && resource === 'policies' && id && !sub) {
+      const policy = policies.find((p) => p.policyNumber === decodeURIComponent(id));
+      logCall(policy ? 200 : 404, { policyNumber: decodeURIComponent(id) });
+      return policy
+        ? json(200, { ...policy, coverage: policy.deductible >= 1000 ? 'standard' : 'comprehensive', currency: 'USD' })
+        : json(404, { error: 'policy_not_found', message: `No policy ${decodeURIComponent(id)}` });
+    }
+    if (request.method === 'POST' && resource === 'claims' && id && sub === 'notes' && parts.length === 5) {
+      const payload = await body(request);
+      if (!payload?.text) {
+        logCall(422);
+        return json(422, { error: 'invalid_note', message: 'text is required' });
+      }
+      noteNumber += 1;
+      const note = {
+        id: `note_${noteNumber}`, claimId: decodeURIComponent(id), text: text(payload.text, 2000), author: text(payload.author || 'API', 100), createdAt: at(),
+      };
+      logCall(201, {
+        claimId: note.claimId,
+        note: note.text,
+        author: note.author,
+        ...(payload.policyNumber && { policyNumber: text(payload.policyNumber, 40) }),
+      });
+      return json(201, { id: note.id, claimId: note.claimId, createdAt: note.createdAt });
+    }
+    logCall(404);
+    return json(404, { error: 'not_found' });
+  }
+
   async function route(request) {
     const url = new URL(request.url);
     const parts = url.pathname.split('/').filter(Boolean);
+    if (parts[0] === 'policy-admin') return policyAdmin(request, url, parts);
     if (url.pathname === '/health') return json(200, { ok: true });
     if (request.method === 'GET' && url.pathname === '/api/messages') return json(200, inbox);
     if (request.method === 'GET' && url.pathname === '/') {
@@ -328,6 +382,9 @@ function renderPage(inbox) {
   const salesforce = inbox.salesforce.map((r) => `
     <li>${meta(r, `${r.object} ${r.number}`)}<strong>${escapeHtml(r.fields.Subject || r.fields.Name || r.id)}</strong>
       ${fieldList(Object.fromEntries(Object.entries(r.fields).filter(([k]) => k !== 'Subject')))}</li>`).join('');
+  const policyAdmin = inbox.policyAdmin.map((c) => `
+    <li><div class="meta">${testBadge(c)}HTTP ${escapeHtml(c.status)} · ${escapeHtml(c.at.slice(11, 19))}</div><code>${escapeHtml(c.tool)}</code>
+      ${fieldList(Object.fromEntries(Object.entries(c).filter(([k]) => !['tool', 'status', 'test', 'at'].includes(k))))}</li>`).join('');
   const hubspot = inbox.hubspot.map((c) => `
     <li>${meta(c, `Contact ${c.id}`)}<strong>${escapeHtml([c.firstname, c.lastname].filter(Boolean).join(' ') || c.email)}</strong>
       ${fieldList({
@@ -336,26 +393,28 @@ function renderPage(inbox) {
   const empty = '<li class="empty">Nothing yet.</li>';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="3">
-<title>Mock apps: Slack, email, Salesforce, HubSpot</title>
+<title>Mock apps: Slack, email, Salesforce, HubSpot, Acme Policy Admin</title>
 <style>
   body { font-family: system-ui, sans-serif; margin: 1.5rem; color: #222; }
   h1 { font-size: 1.3rem; margin: 0 0 0.25rem; } .note { color: #666; margin: 0 0 1rem; }
-  main { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.25rem; }
+  main { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1.25rem; }
   h2 { font-size: 1.05rem; } h2 small { color: #777; font-weight: normal; font-size: 0.8rem; } ul { list-style: none; padding: 0; }
   ul > li { border: 1px solid #ddd; border-radius: 6px; padding: 0.75rem; margin-bottom: 0.75rem; overflow-wrap: anywhere; }
   .slack-col li { border-left: 4px solid #4a154b; } .email-col li { border-left: 4px solid #1a73e8; }
   .sf-col li { border-left: 4px solid #00a1e0; } .hs-col li { border-left: 4px solid #ff7a59; }
+  .pa-col li { border-left: 4px solid #2d6a4f; }
   .meta { color: #666; font-size: 0.85rem; } code { font-size: 0.8rem; } p { margin: 0.4rem 0; } .empty { color: #777; }
   .test { background: #fff3e0; color: #9a5b00; border-radius: 3px; padding: 0 4px; font-weight: 600; font-size: 0.75rem; }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 0.1rem 0.6rem; font-size: 0.85rem; margin: 0.4rem 0 0; } dt { color: #666; }
   .button { display: inline-block; color: #fff; padding: 0.4rem 0.8rem; border-radius: 4px; text-decoration: none; }
   .button.slack { background: #4a154b; }
 </style></head>
-<body><h1>Mock apps</h1><p class="note">Local mocks of Slack, an email service, Salesforce and HubSpot: app APIs and MCP servers. Each entry shows how it arrived (API or MCP tool). Not connected to real accounts.</p>
+<body><h1>Mock apps</h1><p class="note">Local mocks of Slack, an email service, Salesforce and HubSpot (app APIs and MCP servers), and Acme Policy Admin (a REST API with no MCP server). Each entry shows how it arrived (API call or MCP tool). Not connected to real accounts.</p>
 <main>
   <section class="slack-col"><h2>Slack <small>#claims-review</small></h2><ul id="slack">${slack || empty}</ul></section>
   <section class="email-col"><h2>Email</h2><ul id="email">${email || empty}</ul></section>
   <section class="sf-col"><h2>Salesforce <small>records</small></h2><ul id="salesforce">${salesforce || empty}</ul></section>
   <section class="hs-col"><h2>HubSpot <small>contacts</small></h2><ul id="hubspot">${hubspot || empty}</ul></section>
+  <section class="pa-col"><h2>Acme Policy Admin <small>REST calls</small></h2><ul id="policy-admin">${policyAdmin || empty}</ul></section>
 </main></body></html>`;
 }

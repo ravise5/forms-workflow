@@ -87,7 +87,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     Maya (claim form):           ${web}/hackathon/demo/claim.html
     Ana (Slack, email, Salesforce mocks): ${env.MOCKS_URL}/
     Engine executions:           ${env.ENGINE_PUBLIC_URL}/
-    HubSpot MCP token (paste when adding the HubSpot MCP connection in Act 1): see MOCK_HUBSPOT_TOKEN in hackathon/.env
+    Keys to paste in Act 1: MOCK_HUBSPOT_TOKEN (HubSpot MCP) and MOCK_POLICY_ADMIN_KEY (Acme Policy Admin REST) in hackathon/.env
   Press Ctrl+C to stop.
 
 `);

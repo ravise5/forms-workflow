@@ -6,6 +6,7 @@ import MemoryStore from '../gateway/store.js';
 import { DEMO_FORM, DEMO_PROMPT } from '../gateway/generator/demo.js';
 import { generateKey } from '../lib/crypto-box.js';
 import { LlmError } from '../lib/llm.js';
+import { createMockApps } from '../mocks/apps.js';
 
 const ENV = {
   GATEWAY_SIGNING_SECRET: 'sign',
@@ -16,10 +17,18 @@ const ENV = {
 };
 const CONFIG = { automations: {} };
 const ACME_KEY = 'acme-key-1234567890';
+const POLICY_ADMIN_KEY = 'policy-admin-key-0987654321';
+const mocks = createMockApps({
+  env: { MOCK_POLICY_ADMIN_KEY: POLICY_ADMIN_KEY },
+  policies: [{
+    policyNumber: 'P-88231', holder: 'Maya Lopez', status: 'active', deductible: 500, vehicle: '2022 Honda Civic',
+  }],
+});
 
 function fakeFetch(log) {
   return async (url, init = {}) => {
     log.push({ url, init });
+    if (url.startsWith('https://mocks.test/')) return mocks.handle(new Request(url, init));
     if (url === 'https://acme.test/mcp') {
       if (init.headers.authorization !== `Bearer ${ACME_KEY}`) return new Response('', { status: 401 });
       const reply = await acme.handleRpc(JSON.parse(init.body));
@@ -304,6 +313,96 @@ test('engines reach MCP tools only through the gateway, scoped to what the workf
   assert.equal((await broker('POST', 'acme-fraud-check/tools/check_claim_fraud', { submissionId: testRun.submissionId }, 'wrong-key')).status, 401);
   const { body: run } = await call('GET', `runs/${testRun.submissionId}`);
   assert.deepEqual(run.audit.filter((a) => a.type === 'tool').map((a) => [a.connectionName, a.tool, a.stepId, a.ok]), [['Acme Fraud Check', 'check_claim_fraud', 'acme_fraud_check', true]]);
+});
+
+async function connectPolicyAdmin(call) {
+  const created = await call('POST', 'connections', {
+    type: 'rest', name: 'Acme Policy Admin', baseUrl: 'https://mocks.test/policy-admin/v1', auth: { type: 'api_key', in: 'header', name: 'x-api-key' }, credential: POLICY_ADMIN_KEY,
+  });
+  const { body: draft } = await call('POST', 'connections/acme-policy-admin/import-curl', {
+    command: `curl https://mocks.test/policy-admin/v1/policies/{policyNumber} -H 'x-api-key: ${POLICY_ADMIN_KEY}'`,
+  });
+  await call('POST', 'connections/acme-policy-admin/actions', { ...draft.action, successStatus: [200, 404] });
+  await call('POST', 'connections/acme-policy-admin/actions', {
+    name: 'create_note',
+    method: 'POST',
+    path: '/claims/{{claimId}}/notes',
+    body: '{"text": "{{text}}", "author": "AEM Forms workflow"}',
+    params: [{ name: 'claimId' }, { name: 'text' }],
+  });
+  return { created, draft };
+}
+
+test('a custom REST connector: actions from cURL, a masked test request, the credential never comes back', async () => {
+  const { call, store } = await setup();
+  const { created, draft } = await connectPolicyAdmin(call);
+  assert.deepEqual([created.status, created.body.type, created.body.connected, created.body.credential.masked], [201, 'rest', true, '••••••••4321']);
+  assert.deepEqual([draft.action.name, draft.action.path], ['get_policy', '/policies/{{policyNumber}}']);
+  assert.ok(draft.notes.some((n) => /x-api-key header was left out/.test(n)) && !JSON.stringify(draft).includes(POLICY_ADMIN_KEY));
+  const { body: tested } = await call('POST', 'connections/acme-policy-admin/test', { tool: 'get_policy', arguments: { policyNumber: 'P-88231' } });
+  assert.deepEqual([tested.ok, tested.status, tested.output.status, tested.output.deductible], [true, 200, 'active', 500]);
+  assert.deepEqual(tested.request, {
+    method: 'GET', url: 'https://mocks.test/policy-admin/v1/policies/P-88231', headers: { accept: 'application/json', 'x-api-key': '••••', 'x-adobe-forms-test': 'true' },
+  });
+  assert.deepEqual([tested.connection.lastTest.ok, mocks.inbox.policyAdmin[0].test], [true, true]);
+  const { body: missing } = await call('POST', 'connections/acme-policy-admin/test', { tool: 'get_policy', arguments: { policyNumber: 'P-00000' } });
+  assert.deepEqual([missing.ok, missing.output.httpStatus, missing.output.status], [true, 404, undefined], 'a 404 is an answer here (success codes 200, 404)');
+  assert.equal((await call('POST', 'connections/acme-policy-admin/test', { tool: 'get_policy', arguments: {} })).status, 400);
+  const { body: listed } = await call('GET', 'connections');
+  const connector = listed.connections.find((c) => c.id === 'acme-policy-admin');
+  assert.deepEqual(connector.tools.map((t) => t.name), ['get_policy', 'create_note'], 'actions are also agent tools');
+  assert.deepEqual(connector.tools[1].inputSchema.required, ['claimId', 'text']);
+  const everything = JSON.stringify([listed, (await call('GET', 'secrets')).body, store.toJSON()]);
+  assert.ok(!everything.includes(POLICY_ADMIN_KEY));
+  const { body: moved } = await call('PATCH', 'connections/acme-policy-admin', { baseUrl: 'https://other.test/v1' });
+  assert.deepEqual([moved.connected, moved.credential], [false, null], 'a new host never gets the old key');
+  assert.equal((await call('POST', 'connections', {
+    type: 'rest', name: 'Internal', baseUrl: 'https://10.1.2.3/api',
+  })).status, 400);
+});
+
+test('engines run REST actions only through the gateway, scoped to the workflow\'s steps', async () => {
+  const { call, gateway, engine } = await setup();
+  await connect(call);
+  await connectAcme(call);
+  await connectPolicyAdmin(call);
+  const { body: generated } = await call('POST', 'automations/generate', {
+    prompt: `${DEMO_PROMPT} Add a note to the claim in Acme Policy Admin.`, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review',
+  });
+  const callSteps = generated.definition.steps.filter((x) => x.type === 'call_action')
+    .map((x) => [x.id, x.name, x.connection, x.action]);
+  assert.deepEqual(callSteps, [
+    ['policy', 'Policy lookup in Acme Policy Admin', 'acme-policy-admin', 'get_policy'],
+    ['acme_policy_admin_create_note', 'Create note in Acme Policy Admin', 'acme-policy-admin', 'create_note'],
+  ]);
+  assert.equal(generated.services.find((x) => x.name === 'Acme Policy Admin').rest, true);
+  assert.ok(generated.requirements.filter((r) => r.kind === 'tool').every((r) => r.ok), JSON.stringify(generated.requirements));
+  const noted = structuredClone(generated.definition);
+  noted.steps.find((x) => x.action === 'create_note').input.text = '';
+  const { body: unmapped } = await call('POST', 'automations/validate', { definition: noted, form: DEMO_FORM });
+  assert.deepEqual(unmapped.requirements.filter((r) => !r.ok && r.kind === 'tool').map((r) => r.message), ['Map the inputs of create_note: text']);
+
+  // only the get_policy step: the note action isn't allowed
+  const definition = structuredClone(generated.definition);
+  definition.steps = definition.steps.filter((x) => x.action !== 'create_note');
+  const { body: draft } = await call('POST', 'automations', { name: 'Claims', form: DEMO_FORM, definition });
+  const form = new FormData();
+  form.append('data', JSON.stringify({ policyNumber: 'P-88231' }));
+  const { body: testRun } = await call('POST', `automations/${draft.id}/test`, null, { form });
+  const [, spec] = engine.calls.find(([kind]) => kind === 'create');
+  const broker = async (method, path, body, key = spec.engineKey) => {
+    const response = await gateway.handle(new Request(`https://gw.test/adobe/forms/af/connections/${path}`, {
+      method, headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: body && JSON.stringify(body),
+    }));
+    return { status: response.status, body: await response.json() };
+  };
+  const { status, body: result } = await broker('POST', 'acme-policy-admin/actions/get_policy', { submissionId: testRun.submissionId, stepId: 'policy', input: { policyNumber: 'P-88231' } });
+  assert.deepEqual([status, result.ok, result.output.vehicle, result.request.headers['x-api-key']], [200, true, '2022 Honda Civic', '••••']);
+  assert.equal((await broker('POST', 'acme-policy-admin/actions/create_note', { submissionId: testRun.submissionId, input: { claimId: 'x', text: 'y' } })).status, 403);
+  assert.equal((await broker('POST', 'acme-policy-admin/tools/create_note', { submissionId: testRun.submissionId, arguments: { claimId: 'x', text: 'y' } })).status, 403);
+  assert.equal((await broker('POST', 'acme-policy-admin/actions/get_policy', { submissionId: testRun.submissionId, input: {} }, 'wrong-key')).status, 401);
+  const { body: run } = await call('GET', `runs/${testRun.submissionId}`);
+  assert.deepEqual(run.audit.filter((a) => a.type === 'action').map((a) => [a.connectionName, a.action, a.ok, a.http.status]), [['Acme Policy Admin', 'get_policy', true, 200]]);
 });
 
 test('the LLM generator is used when configured, and falls back honestly', async () => {

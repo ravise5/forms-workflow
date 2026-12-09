@@ -1,8 +1,10 @@
-// Connections: MCP servers (tools for agent steps), app connections (Slack, Email, Salesforce
-// actions), the LLM provider, the workflow engine and stored secrets.
+// Connections: MCP servers (tools for agent steps), custom REST connectors (actions for
+// call_action steps and agent tools), app connections (Slack, Email, Salesforce actions), the LLM
+// provider, the workflow engine and stored secrets.
 import {
-  badge, busy, button, definitionList, empty, field, formatDate, h, jsonBlock, setContent,
+  badge, busy, button, definitionList, details, empty, field, formatDate, h, jsonBlock, setContent,
 } from '../dom.js';
+import { addRestForm, restCard } from './rest-connector.js';
 
 const SAMPLE_VALUES = {
   policyNumber: 'P-88231',
@@ -237,15 +239,19 @@ function addMcpForm(app, { preset = {}, onAdded, onCancel }) {
   );
 }
 
-function suggestionsCard(app, suggestions, connections, onUse) {
-  const added = (s) => connections.some((c) => c.id === s.id || c.url === s.url);
+function suggestionsCard(app, suggestions, connections, onUse, { rest = false } = {}) {
+  const same = (c, s) => c.id === s.id || (c.url && c.url === s.url)
+    || (c.baseUrl && c.baseUrl === s.baseUrl);
+  const added = (s) => connections.some((c) => same(c, s));
   const open = suggestions.filter((s) => !added(s));
   if (!open.length) return null;
   return h(
     'article',
-    { class: 'fa-card', dataset: { panel: 'mcp-suggestions' } },
+    { class: 'fa-card', dataset: { panel: rest ? 'rest-suggestions' : 'mcp-suggestions' } },
     h('h3', {}, 'Ready to connect'),
-    h('p', { class: 'fa-muted' }, 'Local mock MCP servers for the demo. Paste the token from hackathon/.env.'),
+    h('p', { class: 'fa-muted' }, rest
+      ? 'A local mock REST API for the demo (no MCP server). Paste the key from hackathon/.env, then import its actions from the cURL commands below.'
+      : 'Local mock MCP servers for the demo. Paste the token from hackathon/.env.'),
     h('ul', { class: 'fa-plain-list' }, open.map((s) => h(
       'li',
       { dataset: { suggestion: s.id } },
@@ -254,6 +260,7 @@ function suggestionsCard(app, suggestions, connections, onUse) {
       h('span', { class: 'fa-muted' }, s.description),
       ' ',
       button('Use', () => onUse(s)),
+      s.curl?.length ? details('API docs: sample cURL commands', s.curl.map((c) => h('pre', { class: 'fa-json fa-curl', dataset: { curl: '' } }, c))) : null,
     ))),
   );
 }
@@ -428,10 +435,30 @@ export default async function renderConnections(app, root) {
   const [{ connections }, { secrets }] = await Promise.all([app.api.get('connections'), app.api.get('secrets')]);
   const suggestions = app.session.suggestions?.connections || [];
   const mcp = connections.filter((c) => c.type === 'mcp');
-  const apps = connections.filter((c) => c.type !== 'mcp');
+  const rest = connections.filter((c) => c.type === 'rest');
+  const apps = connections.filter((c) => !['mcp', 'rest'].includes(c.type));
   const slot = h('div', {});
+  const restSlot = h('div', {});
   const back = params.get('from') === 'new';
+  const backNotice = () => (back ? h('p', { class: 'fa-notice' }, 'Adding a connection for your new automation. ', h('a', { href: '#new' }, 'Back to the automation')) : null);
+  const showRestForm = (preset = {}) => {
+    setContent(restSlot, addRestForm(app, {
+      preset,
+      // a connector needs actions before a workflow can use it: open its action editor
+      onAdded: (connection) => setContent(
+        restSlot,
+        backNotice(),
+        restCard(app, connection, rerender, { openEditor: true }),
+      ),
+      onCancel: () => restSlot.replaceChildren(),
+    }));
+    restSlot.scrollIntoView?.({ block: 'nearest' });
+  };
   const showForm = (preset = {}) => {
+    if (preset.type === 'rest') {
+      showRestForm(preset);
+      return;
+    }
     setContent(slot, addMcpForm(app, {
       preset,
       onAdded: () => {
@@ -452,8 +479,17 @@ export default async function renderConnections(app, root) {
       h('p', { class: 'fa-lead' }, 'Third-party tools for agent steps. Connected once by an admin; any automation can use them. Engines never see the credentials: every tool call goes through the gateway, limited to the tools the workflow uses.'),
       back ? h('p', { class: 'fa-notice' }, 'Adding a connection for your new automation. ', h('a', { href: '#new' }, 'Back to the automation')) : null,
       slot,
-      h('div', { class: 'fa-grid' }, mcp.map((c) => mcpCard(app, c, rerender)), suggestionsCard(app, suggestions, connections, showForm)),
+      h('div', { class: 'fa-grid' }, mcp.map((c) => mcpCard(app, c, rerender)), suggestionsCard(app, suggestions.filter((sg) => sg.type !== 'rest'), connections, showForm)),
       mcp.length ? null : empty('No MCP servers yet.'),
+    ),
+    h(
+      'section',
+      { dataset: { section: 'rest' } },
+      h('div', { class: 'fa-section-head' }, h('h2', {}, 'Custom REST connectors'), button('Add custom REST connector', () => showRestForm(), { kind: 'primary' })),
+      h('p', { class: 'fa-lead' }, 'For APIs with no MCP server, like a core system. You configure the connector and its actions by hand (or import them from cURL); no AI generates them. call_action steps run one action, the same way every time; agent steps can use the actions as tools.'),
+      restSlot,
+      h('div', { class: 'fa-grid fa-grid-wide' }, rest.map((c) => restCard(app, c, rerender)), suggestionsCard(app, suggestions.filter((sg) => sg.type === 'rest'), connections, showRestForm, { rest: true })),
+      rest.length ? null : empty('No custom REST connectors yet.'),
     ),
     h(
       'section',
@@ -473,7 +509,10 @@ export default async function renderConnections(app, root) {
   );
   const wanted = params.get('add');
   if (wanted !== null) {
-    const preset = suggestions.find((sg) => sg.id === wanted) || { name: params.get('name') || '' };
+    const kind = params.get('kind') === 'rest' ? 'rest' : 'mcp';
+    const match = suggestions.find((sg) => sg.id === wanted && (sg.type || 'mcp') === kind);
+    const preset = match || { name: params.get('name') || '', type: kind };
     showForm(preset);
+    (kind === 'rest' ? restSlot : slot).scrollIntoView?.({ block: 'start' });
   }
 }

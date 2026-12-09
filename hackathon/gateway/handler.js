@@ -11,9 +11,11 @@
  *   GET   /submissions/{id}/attachments/{a}  signed   attachment download (expiring URL)
  *   POST  /resume-links                      engine   create a resume link with prefill
  *   GET   /resume/{token}                    browser  prefill for a resume form
- *   POST  /connections/{id}/actions/{action} engine   use an app connection (notify, create_record)
- *   GET   /connections/{id}/tools?submissionId=…  engine  an MCP connection's tools (those it may use)
- *   POST  /connections/{id}/tools/{tool}     engine   call an MCP tool {submissionId, stepId, arguments}
+ *   POST  /connections/{id}/actions/{action} engine   use an app connection (notify, create_record), or
+ *                                                     run a REST connector action {submissionId, stepId, input}
+ *   GET   /connections/{id}/tools?submissionId=…  engine  an MCP server's tools, or a REST connector's
+ *                                                     actions as tools (those the automation may use)
+ *   POST  /connections/{id}/tools/{tool}     engine   call one {submissionId, stepId, arguments}
  *   *     /admin/...                         admin    config API for the Form Automations app
  * Engine calls use the engine key of the automation that owns the submission.
  */
@@ -655,23 +657,63 @@ export async function createGateway({
     }
     let outcome;
     try {
-      outcome = await connections.callTool(connectionId, tool, args, { test: record.test });
+      outcome = await connections.callTool(connectionId, tool, args, {
+        test: record.test, idempotencyKey: `${record.id}:${stepId || 'agent'}:${tool}:${randomId('call', 8)}`,
+      });
     } catch (e) {
       await addAudit(record.id, {
         type: 'tool', connectionId, tool, stepId: stepId || null, ok: false, error: e.message,
       });
       throw e;
     }
+    const toolError = typeof outcome.result === 'string' ? outcome.result : outcome.result?.error || JSON.stringify(outcome.result);
     await addAudit(record.id, {
-      type: 'tool', connectionId, tool, stepId: stepId || null, ok: !outcome.isError, durationMs: outcome.durationMs, ...(outcome.isError && { error: String(outcome.result).slice(0, 300) }),
+      type: 'tool',
+      connectionId,
+      tool,
+      stepId: stepId || null,
+      ok: !outcome.isError,
+      durationMs: outcome.durationMs,
+      ...(outcome.http && { http: outcome.http }),
+      ...(outcome.isError && { error: String(toolError).slice(0, 300) }),
     });
     log(`tool ${connectionId}/${tool}${outcome.isError ? ' (tool error)' : ''}`, { submissionId: record.id });
     return json(200, outcome);
   }
 
+  /** Runs a REST connector action for a call_action step; failures are returned, not thrown. */
+  async function restAction(record, automation, connectionId, action, { stepId, input }) {
+    if (!allowedTools(automation, connectionId)(action)) {
+      throw new HttpError(403, 'tool_not_allowed', `This automation may not use the action "${action}" of that connection`);
+    }
+    let result;
+    try {
+      // the same key for redeliveries of the same step, so APIs can drop duplicates
+      result = await connections.runAction(connectionId, action, input || {}, { test: record.test, idempotencyKey: `${record.id}:${stepId || action}` });
+    } catch (e) {
+      await addAudit(record.id, {
+        type: 'action', connectionId, action, stepId: stepId || null, ok: false, error: e.message,
+      });
+      throw e;
+    }
+    await addAudit(record.id, {
+      type: 'action',
+      connectionId,
+      action,
+      stepId: stepId || null,
+      ok: result.ok,
+      durationMs: result.durationMs,
+      http: { method: result.request.method, url: result.request.url, status: result.status },
+      ...(result.error && { error: result.error }),
+    });
+    log(`action ${connectionId}/${action}: ${result.status ?? result.error}`, { submissionId: record.id });
+    return json(200, result);
+  }
+
   async function connectionAction(request, connectionId, action) {
     const { submissionId, ...input } = await readJson(request);
     const { record, automation } = await authorizeEngine(request, submissionId);
+    if ((await connections.get(connectionId))?.type === 'rest') return restAction(record, automation, connectionId, action, input);
     if (!automation.connectionIds.includes(connectionId)) {
       throw new HttpError(403, 'connection_not_allowed', 'This automation may not use that connection');
     }

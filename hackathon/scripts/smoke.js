@@ -264,15 +264,16 @@ async function appFlow(env, api, log) {
   // "Add the customer to HubSpot" before HubSpot is connected: the wizard says so
   const { automations: before } = await admin('GET', 'automations');
   const form = claimForm();
-  const prompt = `${DEMO_PROMPT} Add the customer to HubSpot.`;
+  const prompt = `${DEMO_PROMPT} Add the customer to HubSpot. Add a note to the claim in Acme Policy Admin.`;
   const generate = () => admin('POST', 'automations/generate', {
     prompt, form, reviewFormUrl: env.REVIEW_FORM_URL, generator: 'template',
   });
   let generated = await generate();
   assert.equal(generated.generatedBy.type, 'template');
   assert.deepEqual(generated.services.find((x) => x.name === 'HubSpot'), {
-    name: 'HubSpot', connected: false, connectionIds: [], mcp: false,
+    name: 'HubSpot', connected: false, connectionIds: [], mcp: false, rest: false,
   });
+  assert.equal(generated.services.find((x) => x.name === 'Acme Policy Admin').connected, false);
   assert.ok(generated.notes.some((n) => /HubSpot isn't connected/.test(n)), JSON.stringify(generated.notes));
   assert.ok(!JSON.stringify(generated.definition).includes('hubspot'));
 
@@ -282,7 +283,30 @@ async function appFlow(env, api, log) {
   assert.ok(!JSON.stringify(hubspot).includes(env.MOCK_HUBSPOT_TOKEN));
   hubspot = await admin('POST', `connections/${hubspot.id}/discover`);
   assert.deepEqual(hubspot.tools.map((t) => t.name).sort(), ['create_contact', 'search_contacts']);
+
+  // the core system has no MCP server: add it as a custom REST connector, actions from its cURL docs
+  const suggestion = session.suggestions.connections.find((x) => x.type === 'rest');
+  const policyAdmin = await admin('POST', 'connections', {
+    type: 'rest', name: suggestion.name, baseUrl: suggestion.baseUrl, auth: suggestion.auth, credential: env.MOCK_POLICY_ADMIN_KEY,
+  });
+  assert.ok(!JSON.stringify(policyAdmin).includes(env.MOCK_POLICY_ADMIN_KEY));
+  // eslint-disable-next-line no-restricted-syntax
+  for (const command of suggestion.curl) {
+    // eslint-disable-next-line no-await-in-loop
+    const { action } = await admin('POST', `connections/${policyAdmin.id}/import-curl`, { command });
+    // eslint-disable-next-line no-await-in-loop
+    await admin('POST', `connections/${policyAdmin.id}/actions`, action);
+  }
+  const tested = await admin('POST', `connections/${policyAdmin.id}/test`, { tool: 'get_policy', arguments: { policyNumber: 'P-88231' } });
+  assert.deepEqual([tested.ok, tested.status, tested.output.status, tested.request.headers['x-api-key']], [true, 200, 'active', '••••']);
+  assert.deepEqual(tested.connection.actions.map((a) => `${a.method} ${a.path}`), ['GET /policies/{{policyNumber}}', 'POST /claims/{{claimId}}/notes']);
+  log(`Acme Policy Admin added as a custom REST connector (${tested.connection.actions.map((a) => a.name).join(', ')} from cURL); test: HTTP ${tested.status}`);
+
   generated = await generate();
+  const policyStep = generated.definition.steps.find((x) => x.id === 'policy');
+  const noteStep = generated.definition.steps.find((x) => x.type === 'call_action' && x.action === 'create_note');
+  assert.deepEqual([policyStep.type, policyStep.connection, policyStep.action], ['call_action', policyAdmin.id, 'get_policy']);
+  assert.ok(noteStep, 'a call_action step for the note');
   assert.equal(generated.services.find((x) => x.name === 'HubSpot').mcp, true);
   const crm = generated.definition.steps.find((x) => x.type === 'agent' && x.tools?.some((t) => t.connection === hubspot.id));
   assert.ok(crm, 'a HubSpot agent step');
@@ -316,13 +340,16 @@ async function appFlow(env, api, log) {
   assert.equal(fraud.output.decision, 'low_risk');
   assert.equal(fraud.llm.model, SCRIPTED_MODEL);
   assert.ok(testDetail.audit.some((a) => a.type === 'tool' && a.tool === 'check_claim_fraud' && a.ok));
+  const policyRun = testDetail.engineRun.steps.find((x) => x.stepId === 'policy');
+  assert.deepEqual([policyRun.status, policyRun.http.status, policyRun.http.headers['x-api-key'], policyRun.output.vehicle], ['ok', 200, '••••', '2022 Honda Civic']);
   log(`test run ${runId}: the agent called ${fraud.toolCalls.map((c) => c.tool).join(', ')} and reached the review step`);
 
   automation = await admin('POST', `automations/${automation.id}/activate`);
   assert.equal(automation.status, 'active');
   const { secrets } = await admin('GET', 'secrets');
   assert.ok(secrets.some((x) => x.owner.id === automation.id && x.kind === 'webhook-secret'));
-  [env.ACME_FRAUD_API_KEY, env.MOCK_HUBSPOT_TOKEN].forEach((key) => assert.ok(!JSON.stringify(secrets).includes(key)));
+  [env.ACME_FRAUD_API_KEY, env.MOCK_HUBSPOT_TOKEN, env.MOCK_POLICY_ADMIN_KEY]
+    .forEach((key) => assert.ok(!JSON.stringify(secrets).includes(key)));
 
   const content = `http://localhost:${env.DEMO_WEB_PORT}/dev-content/source${CLAIM_FORM}`;
   const headers = { authorization: `Bearer ${env.ADMIN_DEV_TOKEN}` };
@@ -343,6 +370,11 @@ async function appFlow(env, api, log) {
   const inbox = await (await fetch(`${env.MOCKS_URL}/api/messages`)).json();
   assert.ok(inbox.hubspot.some((c) => c.email === 'maya@example.com' && !c.test), 'HubSpot contact');
   log(`after the review, the HubSpot agent called ${crmRun.toolCalls.map((c) => c.tool).join(', ')}`);
+  const { detail: finished } = await agentRun(admin, claim.submissionId, crm.id);
+  const noted = finished.engineRun.steps.find((x) => x.stepId === noteStep.id);
+  assert.deepEqual([noted.status, noted.http.method, noted.http.status], ['ok', 'POST', 201]);
+  assert.ok(inbox.policyAdmin.some((c) => c.tool.startsWith('POST /v1/claims/') && c.status === 201 && !c.test && /approve/.test(c.note)), JSON.stringify(inbox.policyAdmin));
+  log(`and "${noteStep.name}" called ${noted.http.method} ${new URL(noted.http.url).pathname} → ${noted.http.status}`);
   const { automations: after } = await admin('GET', 'automations');
   assert.equal(after.length, before.length + 1);
   assert.equal(after.find((a) => a.id === automation.id).stats.done, 1);

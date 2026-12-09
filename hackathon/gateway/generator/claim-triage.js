@@ -4,7 +4,10 @@
  * it understood, and builds a forms-workflow/v1 definition. It never invents steps it can't run:
  * anything it doesn't understand is reported back as "not handled", and services without a
  * connection are reported as not connected (no step is added for them).
- * Third parties reached through MCP connections get agent steps (an LLM with those tools).
+ * Third parties reached through MCP connections get agent steps (an LLM with those tools). Custom
+ * REST connectors give deterministic call_action steps when a sentence names one of their actions
+ * (e.g. "add a note to the claim in Acme Policy Admin"); the policy check uses a REST connector's
+ * policy action when one is connected, instead of the mock policy table.
  */
 import { SCHEMA } from '../../workflow/definition.js';
 import { detectServices } from './services.js';
@@ -32,11 +35,56 @@ const BUILT_IN = new Set(['slack', 'salesforce']);
 const slug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 40) || 'agent';
 const squash = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
-/** A connected MCP connection named like `name`. */
+/** A connected MCP server (or REST connector) named like `name`; agent steps can use its tools. */
 function mcpNamed(name, connections) {
   const key = squash(name);
-  return connections.find((c) => c.type === 'mcp' && c.connected
-    && [squash(c.name), squash(c.id)].some((n) => n && (n.includes(key) || key.includes(n))));
+  const named = (c) => [squash(c.name), squash(c.id)].some((n) => n && (n.includes(key) || key.includes(n)));
+  return connections.find((c) => c.type === 'mcp' && c.connected && named(c))
+    || connections.find((c) => c.type === 'rest' && c.connected && named(c));
+}
+
+const ACTION_VERBS = new Set(['get', 'create', 'add', 'update', 'delete', 'list', 'post', 'put', 'send', 'find', 'search', 'fetch', 'by', 'to', 'for', 'of']);
+
+/** The one action of a REST connector whose name the sentence mentions ("note" → create_note). */
+export function actionForSentence(connection, sentence) {
+  // the connector's own name ("Acme Policy Admin") says where, not what
+  const lower = String(sentence || '').toLowerCase().split(String(connection.name || '').toLowerCase()).join(' ');
+  const scored = (connection.actions || []).map((action) => ({
+    action,
+    hits: action.name.split('_').filter((w) => w && !ACTION_VERBS.has(w)).filter((w) => new RegExp(`\\b${w}(e?s)?\\b`).test(lower)).length,
+  })).filter((x) => x.hits > 0).sort((a, b) => b.hits - a.hits);
+  if (!scored.length || (scored[1] && scored[1].hits === scored[0].hits)) return null;
+  return scored[0].action;
+}
+
+/** A REST connector's GET action for a policy, if it has one. */
+function policyAction(connection) {
+  return (connection.actions || []).find((a) => a.method === 'GET' && /polic/i.test(`${a.name} ${a.path}`)) || null;
+}
+
+/**
+ * Input for a call_action step: each parameter from the form, the run or earlier steps, by name.
+ * Parameters it can't place are left empty (the wizard asks to map them).
+ */
+export function actionInput(action, { assess = false, after = false } = {}) {
+  const outcome = "{{ review.data.decision | default: 'auto-approved' }}";
+  const sources = [
+    [/^(policy(number|no|id)?)$/, '{{ input.policyNumber }}'],
+    [/^(email|e?mailaddress|customeremail)$/, '{{ input.email }}'],
+    [/^(name|fullname|customer|customername|claimant|claimantname)$/, '{{ input.fullName }}'],
+    [/^(incidentdate|date|lossdate)$/, '{{ input.incidentDate }}'],
+    [/^(description|details|whathappened)$/, '{{ input.description }}'],
+    [/^(claimid|claim|claimnumber|claimreference|reference|submissionid|id)$/, '{{ submission.submissionId }}'],
+    [/^(amount|estimate|claimamount)$/, assess ? '{{ steps.damage.output.estimate }}' : ''],
+    [/^(decision|outcome|result)$/, after ? outcome : ''],
+    [/^(text|note|message|body|comment|summary)$/, `Claim #{{ run.number }} from the web form${after ? `: ${outcome}` : ''}.${
+      assess ? ' Estimate {{ steps.damage.output.estimate | usd }}.' : ''}`],
+    [/^(author|source|createdby)$/, 'AEM Forms workflow'],
+  ];
+  return Object.fromEntries((action.params || []).map((p) => {
+    const found = sources.find(([pattern]) => pattern.test(p.name.toLowerCase().replace(/[^a-z0-9]/g, '')));
+    return [p.name, found ? found[1] : ''];
+  }));
 }
 
 /** Tool names of a connection matching a pattern; all of them (null) when none match. */
@@ -107,7 +155,12 @@ export function splitSentences(prompt) {
  * @returns {{slots: Object, sentences: Array, notes: string[]}}
  */
 export function extractSlots(prompt, { connections = [] } = {}) {
-  const slots = { agents: [], missing: [], extra: [] };
+  const slots = {
+    agents: [], actions: [], missing: [], extra: [],
+  };
+  // the insurer's own policy system, if it's connected as a REST connector
+  const restPolicy = connections.filter((c) => c.type === 'rest' && c.connected)
+    .map((c) => ({ connection: c, action: policyAction(c) })).find((x) => x.action);
   const addAgent = (agent) => {
     if (slots.agents.some((a) => a.connection === agent.connection)) return false;
     slots.agents.push(agent);
@@ -126,12 +179,15 @@ export function extractSlots(prompt, { connections = [] } = {}) {
         matched.push(`${label}: $${slots.threshold.toLocaleString('en-US')}`);
       } else {
         slots[slot] = true;
-        if (label) matched.push(label);
+        if (slot === 'policyLookup' && restPolicy) {
+          slots.policyRest = { connection: restPolicy.connection.id, name: restPolicy.connection.name, action: restPolicy.action };
+          matched.push(`Policy lookup in ${restPolicy.connection.name} (REST: ${restPolicy.action.name})`);
+        } else if (label) matched.push(label);
       }
     });
     const notConnected = (name) => {
       if (!slots.missing.includes(name)) slots.missing.push(name);
-      unsupported.push(`${name} isn't connected: add it as an MCP connection, then generate again.`);
+      unsupported.push(`${name} isn't connected: add it as an MCP connection or a custom REST connector, then generate again.`);
     };
     // "Run Acme Fraud Check": an agent step with that MCP connection's tools
     const named = /\b(?:[Rr]un|[Cc]all|[Uu]se|[Aa]sk|[Cc]heck with)\s+(?:the\s+|our\s+)?((?:[A-Z][\w-]*\s?){1,4})/g;
@@ -175,9 +231,21 @@ export function extractSlots(prompt, { connections = [] } = {}) {
           notConnected(svc.name);
           return;
         }
+        if (connection.type === 'rest') {
+          const action = actionForSentence(connection, text);
+          // "check the policy in Acme Policy Admin" is the policy lookup above
+          if (action && slots.policyRest?.connection === connection.id && action.name === slots.policyRest.action.name) return;
+          if (action && !slots.actions.some((a) => a.connection === connection.id && a.action.name === action.name)) {
+            slots.actions.push({
+              stepId: slug(`${connection.name} ${action.name}`), name: `${action.name.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase())} in ${connection.name}`, connection: connection.id, action,
+            });
+            matched.push(`${connection.name} (REST: ${action.method} ${action.path})`);
+            return;
+          }
+        }
         if (addAgent({
           kind: 'task', stepId: slug(svc.name), name: svc.name, connection: connection.id, names: null, sentence: text,
-        })) matched.push(`Agent: ${svc.name} (MCP, all tools)`);
+        })) matched.push(`Agent: ${svc.name} (${connection.type === 'rest' ? 'REST actions as tools' : 'MCP, all tools'})`);
       });
     UNSUPPORTED.forEach(({ test, message }) => {
       if (test.test(lower)) unsupported.push(message);
@@ -291,7 +359,18 @@ export function buildDefinition(slots, {
       attachments: '{{ input.photos }}',
     });
   }
-  if (slots.policyLookup) {
+  if (slots.policyLookup && slots.policyRest) {
+    // the policy system's REST API; a missing policy (e.g. HTTP 404) means "not found", not a failed run
+    steps.push({
+      id: 'policy',
+      type: 'call_action',
+      name: `Policy lookup in ${slots.policyRest.name}`,
+      connection: slots.policyRest.connection,
+      action: slots.policyRest.action.name,
+      input: actionInput(slots.policyRest.action, { assess: slots.assess }),
+      onError: 'continue',
+    });
+  } else if (slots.policyLookup) {
     steps.push({
       id: 'policy', type: 'lookup', name: 'Policy lookup', table: 'policies', key: '{{ input.policyNumber }}',
     });
@@ -474,6 +553,16 @@ export function buildDefinition(slots, {
     steps.push(...fallback);
   }
   if (slots.salesforce) steps.push(caseStep({ connection: connections.records, assess: slots.assess, firstAgent }));
+  slots.actions.forEach((call) => steps.push({
+    id: call.stepId,
+    type: 'call_action',
+    name: call.name,
+    connection: call.connection,
+    action: call.action.name,
+    input: actionInput(call.action, { assess: slots.assess, after: true }),
+    // after the decision there's no one to hand a failure to: record it and finish the run
+    onError: 'continue',
+  }));
   later.forEach((agent) => steps.push(agent.kind === 'crm' ? crmStep(agent, tools(agent)) : {
     id: agent.stepId,
     type: 'agent',

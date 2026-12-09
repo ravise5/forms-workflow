@@ -8,6 +8,7 @@ import {
 import {
   branchesOf, createDiagram, formatDuration, icon, STATE_LABELS, TYPE_INFO,
 } from './diagram.js';
+import { httpExchange } from './rest-connector.js';
 import { locate } from './workflow-edit.js';
 
 const ENGINE_STATUS = {
@@ -209,11 +210,31 @@ function stepDetail(step, info, run, close, {
     entry?.detail && step.type !== 'agent' ? h('p', { class: 'fa-step-detail-text' }, entry.detail) : null,
     entry?.input?.escalation ? h('p', { class: 'fa-notice fa-escalation' }, icon('escalated', 'fa-inline-icon'), ` Handed over by ${entry.input.escalation.fromName}: ${entry.input.escalation.reason || entry.input.escalation.cause}`) : null,
     step.type === 'agent' ? agentDetail(step, entry, info, { connections, memo, definition: run.definition }) : null,
+    step.type === 'call_action' && entry?.http ? [
+      h('h4', {}, `${connections.find((c) => c.id === step.connection)?.name || step.connection} › ${step.action}`),
+      httpExchange({
+        request: {
+          method: entry.http.method,
+          url: entry.http.url,
+          headers: entry.http.headers,
+          body: entry.http.body,
+        },
+        response: entry.http.response,
+        ok: entry.status === 'ok',
+        status: entry.http.status,
+        durationMs: entry.http.durationMs,
+        attempts: entry.http.attempts,
+        error: entry.error?.message,
+        output: entry.output,
+      }),
+    ] : null,
+    step.type === 'call_action' && entry?.error && !entry.http ? h('p', { class: 'fa-error' }, entry.error.message) : null,
     entry?.input?.checks ? [h('h4', {}, 'Checks'), checksList(entry.input.checks)] : null,
     entry && entry.input === undefined && entry.output === undefined
       ? h('p', { class: 'fa-muted' }, 'Inputs and outputs weren\'t recorded for this run.') : null,
-    entry?.input && !entry.input.checks && step.type !== 'agent' ? ioBlock(memo, `${step.id}:in`, 'Inputs', entry.input, true) : null,
-    step.type === 'agent' ? null : ioBlock(memo, `${step.id}:out`, 'Outputs', entry?.output, true),
+    entry?.input && !entry.input.checks && step.type !== 'agent'
+      ? ioBlock(memo, `${step.id}:in`, 'Inputs', entry.input, step.type !== 'call_action') : null,
+    ['agent', 'call_action'].includes(step.type) ? null : ioBlock(memo, `${step.id}:out`, 'Outputs', entry?.output, true),
     decided ? h('h4', {}, 'Decision received') : null,
     decided ? definitionList([['At', formatDate(decided.at)], ['Decision', decided.detail]]) : null,
     ioBlock(memo, `${step.id}:review`, 'Review form values', decided?.output, false),
@@ -245,6 +266,12 @@ function runSummary(run) {
     engineRun.error ? h('p', { class: 'fa-error' }, engineRun.error) : null,
     h('p', { class: 'fa-muted' }, 'Click a step to see its inputs, outputs and duration.'),
   );
+}
+
+function auditLabel(entry) {
+  if (entry.type === 'tool') return entry.http ? 'REST tool' : 'MCP tool';
+  if (entry.type === 'action') return 'REST action';
+  return entry.type;
 }
 
 function statusAndCalls(run) {
@@ -288,10 +315,18 @@ function statusAndCalls(run) {
       h('ul', { class: 'fa-plain-list fa-audit' }, run.audit.map((a) => h(
         'li',
         { dataset: { audit: a.type } },
-        badge(a.type === 'tool' ? 'MCP tool' : a.type, a.type === 'tool' ? 'info' : 'neutral'),
+        badge(auditLabel(a), ['tool', 'action'].includes(a.type) ? 'info' : 'neutral'),
         ' ',
-        a.type === 'tool'
-          ? [h('strong', {}, a.connectionName || a.connectionId), ' › ', h('code', {}, a.tool), a.stepId ? h('span', { class: 'fa-muted' }, ` for ${a.stepId}`) : null, `: ${a.ok ? 'ok' : a.error}`, a.durationMs !== undefined ? h('span', { class: 'fa-muted' }, ` (${formatDuration(a.durationMs)})`) : null]
+        ['tool', 'action'].includes(a.type)
+          ? [
+            h('strong', {}, a.connectionName || a.connectionId),
+            ' › ',
+            h('code', {}, a.tool || a.action),
+            a.http ? h('span', { class: 'fa-muted' }, ` ${a.http.method} → ${a.http.status ?? 'no response'}`) : null,
+            a.stepId ? h('span', { class: 'fa-muted' }, ` for ${a.stepId}`) : null,
+            `: ${a.ok ? 'ok' : a.error}`,
+            a.durationMs !== undefined ? h('span', { class: 'fa-muted' }, ` (${formatDuration(a.durationMs)})`) : null,
+          ]
           : `${a.connectionName || a.connectionId} ${a.action}: ${a.ok ? 'ok' : a.error}`,
         a.warnings?.length ? [' ', badge(`${a.warnings.length} contract warning(s)`, 'notice', a.warnings.join('; '))] : null,
         ' ',

@@ -10,6 +10,7 @@ export const STEP_TYPE_OPTIONS = [
   ['ai_assess', 'Assessment', 'Estimate or classify (LLM if configured, else rules)'],
   ['lookup', 'Look up data', 'Find a record by key'],
   ['agent', 'Agent', 'An LLM that works with MCP tools'],
+  ['call_action', 'REST action', 'Call one action of a custom REST connector (no AI)'],
   ['decision', 'Decision', 'Branch on a condition'],
   ['human_review', 'Human review', 'Send a prefilled review form and wait'],
   ['notify', 'Notify', 'Slack message or email'],
@@ -131,7 +132,7 @@ export function uniqueId(definition, base) {
  * Paths a condition or template at a position can use: inputs and outputs of earlier steps.
  * @returns {Array<{path, label}>}
  */
-export function availablePaths(definition, before) {
+export function availablePaths(definition, before, connections = []) {
   const paths = Object.entries(definition?.inputs || {}).map(([name, spec]) => ({ path: `input.${name}`, label: spec.label || name }));
   const outputs = {
     ai_assess: ['estimate', 'summary'],
@@ -144,7 +145,12 @@ export function availablePaths(definition, before) {
   const steps = allSteps(definition);
   const stop = before ? steps.findIndex((s) => s.id === before) : -1;
   (stop >= 0 ? steps.slice(0, stop) : steps).forEach((step) => {
-    const fields = step.type === 'agent' ? Object.keys(step.output?.fields || {}).map((f) => `fields.${f}`) : [];
+    let fields = step.type === 'agent' ? Object.keys(step.output?.fields || {}).map((f) => `fields.${f}`) : [];
+    if (step.type === 'call_action') {
+      const connection = (connections || []).find((c) => c.id === step.connection);
+      const action = (connection?.actions || []).find((a) => a.name === step.action);
+      fields = ['httpStatus', ...Object.keys(action?.response?.fields || {})];
+    }
     [...(outputs[step.type] || []), ...fields].forEach((field) => paths.push({ path: `steps.${step.id}.output.${field}`, label: `${step.name || step.id}: ${field}` }));
     if (step.type === 'human_review') paths.push({ path: `review.data.${step.decisionField || 'decision'}`, label: `${step.name || step.id}: decision` });
   });
@@ -199,8 +205,22 @@ export function createStep(type, definition, {
         onError: 'human_review',
       };
     }
+    case 'call_action': {
+      const rest = connections.find((c) => c.type === 'rest' && (c.actions || []).length);
+      const action = rest?.actions[0];
+      const fromForm = (name) => (Object.hasOwn(inputs, name) ? `{{ input.${name} }}` : '');
+      return {
+        ...base,
+        id: uniqueId(definition, action ? action.name : 'call_action'),
+        name: action ? `${action.name.replace(/_/g, ' ')} in ${rest.name}` : 'REST action',
+        connection: rest?.id || '',
+        action: action?.name || '',
+        input: Object.fromEntries((action?.params || []).map((p) => [p.name, fromForm(p.name)])),
+        onError: 'fail',
+      };
+    }
     case 'decision': {
-      const paths = availablePaths(definition, before);
+      const paths = availablePaths(definition, before, connections);
       const numeric = paths.find((p) => /\.(estimate|amount|deductible)$/.test(p.path));
       const path = numeric?.path || paths[0]?.path || 'input.value';
       return {

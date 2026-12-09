@@ -146,6 +146,9 @@ export async function createEngine({
       callTool: (connection, tool, args, { stepId } = {}) => deps.call('POST', `/connections/${encodeURIComponent(connection)}/tools/${encodeURIComponent(tool)}`, {
         submissionId, stepId, arguments: args,
       }),
+      callAction: (connection, action, input, { stepId } = {}) => deps.call('POST', `/connections/${encodeURIComponent(connection)}/actions/${encodeURIComponent(action)}`, {
+        submissionId, stepId, input,
+      }),
     };
   }
 

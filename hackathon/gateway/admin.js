@@ -10,8 +10,12 @@
  *   PATCH|DELETE connections/{id}        PATCH (MCP): {name, description, url, auth, credential}
  *   PUT    connections/{id}/credential   {value}
  *   DELETE connections/{id}/credential
+ *                                        REST: {type: 'rest', name, baseUrl, auth, defaultHeaders?, timeoutMs?, actions?, credential?}
  *   POST   connections/{id}/discover     MCP: list and remember the server's tools
  *   POST   connections/{id}/test         MCP: {tool, arguments} → {isError, result, durationMs}
+ *                                        REST: {tool: <action>, arguments} → the request (masked) and response
+ *   POST   connections/{id}/actions      REST: add an action;  PUT|DELETE connections/{id}/actions/{name}
+ *   POST   connections/{id}/import-curl  REST: {command} → {action, notes} (parsing only, nothing saved)
  *   POST   automations/generate          {prompt, form, reviewFormUrl, generator}
  *   POST   automations/refine            {definition, instruction, form, generator} → new definition + changes
  *   POST   automations/validate          {definition, form} → errors by step, requirements
@@ -68,6 +72,28 @@ function readUrl(value, field) {
   throw new HttpError(400, 'invalid_body', `${field} must be an http(s) URL`);
 }
 
+/** The local mock REST API offered as a custom REST connector ("Ready to connect"). */
+function mockRestSuggestions(env) {
+  const mocks = (env.MOCKS_URL || '').replace(/\/$/, '');
+  if (!mocks) return [];
+  const base = `${mocks}/policy-admin/v1`;
+  return [{
+    id: 'acme-policy-admin',
+    type: 'rest',
+    name: 'Acme Policy Admin',
+    description: 'Acme\'s core policy system. REST only, no MCP server. Local mock API: no AI.',
+    baseUrl: base,
+    auth: { type: 'api_key', in: 'header', name: 'x-api-key' },
+    credentialHint: 'MOCK_POLICY_ADMIN_KEY in hackathon/.env',
+    // from the API's docs: paste into "Import from cURL"
+    curl: [
+      `curl ${base}/policies/{policyNumber} -H 'x-api-key: $MOCK_POLICY_ADMIN_KEY'`,
+      `curl -X POST ${base}/claims/{claimId}/notes -H 'x-api-key: $MOCK_POLICY_ADMIN_KEY' -H 'content-type: application/json' `
+        + '-d \'{"policyNumber": "{policyNumber}", "text": "{text}", "author": "AEM Forms workflow"}\'',
+    ],
+  }];
+}
+
 /** Local mock MCP servers that aren't seeded, offered in the app ("Ready to connect"). */
 function mockMcpSuggestions(env) {
   const mocks = (env.MOCKS_URL || '').replace(/\/$/, '');
@@ -100,7 +126,7 @@ export function createAdminApi({
     return { connections: await connections.list(), llm: llmInfo };
   }
 
-  /** Connections as generators see them: MCP servers with their tools. */
+  /** Connections as generators see them: MCP servers with their tools, REST connectors with their actions. */
   const forGenerator = (list) => list.map((c) => ({
     id: c.id,
     type: c.type,
@@ -108,6 +134,11 @@ export function createAdminApi({
     description: c.description || '',
     connected: c.connected,
     tools: (c.tools || []).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+    ...(c.type === 'rest' && {
+      actions: (c.actions || []).map((a) => ({
+        name: a.name, description: a.description, method: a.method, path: a.path, params: a.params, response: a.response,
+      })),
+    }),
   }));
 
   async function requirementsFor(record, available) {
@@ -549,7 +580,7 @@ export function createAdminApi({
         assess: { ruleTasks: RULE_ASSESS_TASKS },
         connectionTypes: describeTypes(),
         // local demo only: mock MCP servers that can be added in one click (the token is still pasted)
-        suggestions: { connections: mockMcpSuggestions(env) },
+        suggestions: { connections: [...mockRestSuggestions(env), ...mockMcpSuggestions(env)] },
       });
     }
 
@@ -568,6 +599,22 @@ export function createAdminApi({
         return json(200, await connections.remove(id));
       }
       if (is('POST', 3) && action === 'discover') return json(200, await connections.discover(id));
+      if (is('POST', 3) && action === 'import-curl') {
+        const body = await readJson(request);
+        return json(200, await connections.importCurl(id, body.command));
+      }
+      if (is('POST', 3) && action === 'actions') {
+        const body = await readJson(request);
+        const existing = (await connections.get(id))?.actions || [];
+        if (existing.some((a) => a.name === body?.name)) throw new HttpError(409, 'exists', `There's already an action "${body.name}"`);
+        log(`action ${body?.name} added to ${id} by ${user.name}`);
+        return json(201, await connections.saveAction(id, body));
+      }
+      if (is('PUT', 4) && action === 'actions') {
+        log(`action ${parts[3]} of ${id} saved by ${user.name}`);
+        return json(200, await connections.saveAction(id, await readJson(request), { previous: parts[3] }));
+      }
+      if (is('DELETE', 4) && action === 'actions') return json(200, await connections.removeAction(id, parts[3]));
       if (is('POST', 3) && action === 'test') {
         const body = await readJson(request);
         return json(200, await connections.test(id, body.tool, body.arguments));

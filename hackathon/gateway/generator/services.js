@@ -51,8 +51,9 @@ function connectionsFor(name, connections) {
 /**
  * @param {string} text - The description (or a refinement instruction)
  * @param {Array} connections - [{id, name, type, connected}]
- * @returns {Array<{name, connected: boolean, connectionIds: string[], mcp: boolean}>}
+ * @returns {Array<{name, connected: boolean, connectionIds: string[], mcp: boolean, rest: boolean}>}
  *   mcp: one of the connections is an MCP server (agent steps can use its tools)
+ *   rest: one of them is a custom REST connector (call_action steps, or tools for agent steps)
  */
 export function detectServices(text, connections = []) {
   const lower = String(text || '').toLowerCase();
@@ -60,10 +61,14 @@ export function detectServices(text, connections = []) {
   // "Run Acme Fraud Check", "check with Contoso Rating": capitalized names of other services
   const verbs = '[Rr]un|[Cc]all|[Uu]se|[Cc]heck with|[Ss]end (?:it )?to|[Aa]dd (?:it|them|the \\w+) to';
   const named = new RegExp(`\\b(?:${verbs})\\s+(?:the\\s+|our\\s+)?((?:[A-Z][\\w-]*\\s?){1,4})`, 'g');
-  [...String(text || '').matchAll(named)].forEach(([, raw]) => {
+  // "a note in Acme Policy Admin", "the policy from Contoso Core": names of two or more words
+  const where = /\b(?:in|into|with|from)\s+(?:the\s+|our\s+)?([A-Z][\w-]*(?:\s[A-Z][\w-]*){1,3})/g;
+  const add = (raw) => {
     const name = raw.trim();
     if (!NOT_SERVICES.has(name.toLowerCase()) && !names.some((n) => n.toLowerCase() === name.toLowerCase())) names.push(name);
-  });
+  };
+  [...String(text || '').matchAll(named)].forEach(([, raw]) => add(raw));
+  [...String(text || '').matchAll(where)].forEach(([, raw]) => add(raw));
   return names.map((name) => {
     const matches = connectionsFor(name, connections);
     const usable = matches.filter((c) => c.connected);
@@ -72,6 +77,7 @@ export function detectServices(text, connections = []) {
       connected: usable.length > 0,
       connectionIds: matches.map((c) => c.id),
       mcp: usable.some((c) => c.type === 'mcp'),
+      rest: usable.some((c) => c.type === 'rest'),
     };
   });
 }

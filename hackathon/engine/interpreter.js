@@ -5,7 +5,9 @@
  *   updateSubmission(submissionId, patch)
  *   createResumeLink({submissionId, formUrl, prefill})
  *   connectionAction(connectionId, action, payload)        app connections (notify, create_record)
- *   listTools(connectionId) / callTool(connectionId, tool, args, {stepId})   MCP connections
+ *   listTools(connectionId) / callTool(connectionId, tool, args, {stepId})   MCP servers and REST actions as tools
+ *   callAction(connectionId, action, input, {stepId}) → {ok, status, output, error, request, response, durationMs}
+ *                                                         call_action steps (REST connectors)
  *   runAgent({step, instructions, input, attachments, listTools, callTool, onProgress})
  *                                                         agent steps (engine/agent.js)
  *   assess({task, instructions, input, attachments, mode}) → {output, source}
@@ -22,7 +24,7 @@
 import { evaluateCondition, render } from '../lib/expressions.js';
 import { own } from '../lib/own.js';
 import {
-  AGENT_DEFAULTS, continuationAfter, ESCALATING_ACTIONS, escalationTarget, walkSteps,
+  ACTION_DEFAULTS, AGENT_DEFAULTS, continuationAfter, ESCALATING_ACTIONS, escalationTarget, walkSteps,
 } from '../workflow/definition.js';
 
 const clean = (value) => Object.fromEntries(Object.entries(value)
@@ -81,6 +83,49 @@ function agentFailure(step, ctx, error, input) {
   }
   if (onError === 'continue') return { ...trace, detail: `Couldn't run (${reason}); the workflow continued`, continued: true };
   throw Object.assign(new Error(`${step.name || step.id} couldn't run: ${what}`), { trace });
+}
+
+/** What a run trace keeps of an HTTP call (the gateway already masked the credentials). */
+function httpTrace(result) {
+  if (!result?.request) return undefined;
+  return {
+    method: result.request.method,
+    url: maskLink(result.request.url),
+    headers: result.request.headers,
+    ...(result.request.body !== undefined && { body: maskLinks(result.request.body) }),
+    status: result.status ?? null,
+    durationMs: result.durationMs,
+    attempts: result.attempts,
+    ...(result.response && { response: result.response }),
+  };
+}
+
+/** Applies a call_action step's onError after the request failed. */
+function actionFailure(step, ctx, { message, result, input }) {
+  const name = step.name || step.id;
+  const onError = step.onError || ACTION_DEFAULTS.onError;
+  const http = httpTrace(result);
+  const trace = {
+    input,
+    ...(http && { http }),
+    error: { reason: result?.status ? `HTTP ${result.status}` : 'error', message: short(message, 400) },
+  };
+  if (onError === 'continue') {
+    ctx.vars.steps[step.id] = { output: { httpStatus: result?.status ?? null, error: message } };
+    return { ...trace, detail: `${message}; the workflow continued`, continued: true };
+  }
+  const target = onError === 'human_review' ? escalationTarget(ctx.definition, step) : null;
+  if (target) {
+    ctx.vars.steps[step.id] = { output: { httpStatus: result?.status ?? null, error: message } };
+    return {
+      ...trace,
+      detail: `${message}; handed to "${target.name || target.id}"`,
+      escalate: {
+        from: step.id, fromName: name, to: target.id, cause: 'error', reason: `${name} failed: ${message}`,
+      },
+    };
+  }
+  throw Object.assign(new Error(`${name} failed: ${message}`), { trace });
 }
 
 function mapInputs(definition, data = {}) {
@@ -183,6 +228,33 @@ const EXECUTORS = {
       }
     }
     return outcome;
+  },
+
+  async call_action(step, ctx) {
+    const { vars, deps } = ctx;
+    const input = render(step.input || {}, vars);
+    const traceInput = { connection: step.connection, action: step.action, input: maskLinks(input) };
+    let result;
+    try {
+      result = await deps.callAction(step.connection, step.action, input, { stepId: step.id });
+    } catch (e) {
+      return actionFailure(step, ctx, { message: e.message, input: traceInput });
+    }
+    if (!result.ok) return actionFailure(step, ctx, { message: result.error || `HTTP ${result.status}`, result, input: traceInput });
+    vars.steps[step.id] = { output: result.output };
+    const path = (() => {
+      try {
+        return new URL(result.request.url).pathname;
+      } catch (e) {
+        return result.request.url;
+      }
+    })();
+    return {
+      detail: `${result.request.method} ${path} → ${result.status}`,
+      input: traceInput,
+      output: result.output,
+      http: httpTrace(result),
+    };
   },
 
   async decision(step, ctx) {
@@ -299,6 +371,7 @@ async function executeStep(step, ctx) {
     ...(outcome.input !== undefined && { input: outcome.input }),
     ...(outcome.output !== undefined && { output: outcome.output }),
     ...(outcome.toolCalls && { toolCalls: outcome.toolCalls }),
+    ...(outcome.http && { http: outcome.http }),
     ...(outcome.llm && { llm: outcome.llm }),
     ...(outcome.error && { error: outcome.error }),
     ...(outcome.escalate && { escalation: outcome.escalate }),

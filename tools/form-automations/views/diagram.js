@@ -29,6 +29,7 @@ export const TYPE_INFO = {
   ai_assess: { label: 'Assessment', icon: 'assess' },
   lookup: { label: 'Lookup', icon: 'database' },
   agent: { label: 'Agent', icon: 'agent' },
+  call_action: { label: 'REST action', icon: 'api' },
   decision: { label: 'Decision', icon: 'decision' },
   human_review: { label: 'Human review', icon: 'person' },
   notify: { label: 'Notify', icon: 'send' },
@@ -41,6 +42,7 @@ const ICONS = {
   sparkle: 'M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9zM19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z',
   database: 'M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3',
   agent: 'M7 9h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2zM12 5v4M9.5 14h.01M14.5 14h.01M2 13v2M22 13v2',
+  api: 'M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16',
   decision: 'M12 2.5l9.5 9.5-9.5 9.5L2.5 12z',
   person: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21c0-4 3.6-6 8-6s8 2 8 6',
   send: 'M22 2L11 13M22 2l-7 20-4-9-9-4z',
@@ -183,6 +185,12 @@ export function toolSummary(step, connections = []) {
   });
 }
 
+/** The REST action a call_action step runs, from the connections list. */
+export function actionOf(step, connections = []) {
+  const connection = connections.find((c) => c.id === step.connection);
+  return (connection?.actions || []).find((a) => a.name === step.action) || null;
+}
+
 export function summarize(step, { connections = [] } = {}) {
   const connectionName = (id) => connections.find((c) => c.id === id)?.name?.split(' (')[0] || id || '—';
   switch (step.type) {
@@ -190,6 +198,10 @@ export function summarize(step, { connections = [] } = {}) {
     case 'ai_assess': return humanize(step.task || 'assess');
     case 'lookup': return `${step.table || '?'} by ${readable(step.key) || '?'}`;
     case 'agent': return toolSummary(step, connections).map((t) => `${t.name}: ${t.tools}`).join('; ') || 'No tools (LLM only)';
+    case 'call_action': {
+      const action = actionOf(step, connections);
+      return action ? `${action.method} ${action.path}` : `${step.action || '?'} in ${connectionName(step.connection)}`;
+    }
     case 'decision': return describeCondition(step.when) || 'No condition';
     case 'human_review': return `${step.assignee || 'Reviewer'} via ${connectionName(step.notify?.connection)}`;
     case 'notify': return `${connectionName(step.connection)} → ${readable(step.to) || '?'}`;
@@ -510,6 +522,13 @@ function chipFor(step, entry, options) {
     return { text: 'needs an LLM', kind: 'negative', title: 'Agent steps need an LLM; none is configured' };
   }
   if (step.type === 'lookup') return { text: 'mock data', kind: 'neutral' };
+  if (step.type === 'call_action') {
+    const connection = (options.connections || []).find((c) => c.id === step.connection);
+    const status = entry?.http?.status;
+    if (status) return { text: `HTTP ${status}`, kind: entry.status === 'ok' ? 'positive' : 'negative', title: 'Response status' };
+    if (!connection && options.connections) return { text: 'not connected', kind: 'negative', title: `No connection "${step.connection}"` };
+    return { text: 'no AI', kind: 'rules', title: `${connection?.name || step.connection}: runs the same request every time` };
+  }
   return null;
 }
 
@@ -617,6 +636,16 @@ export function createDiagram(options) {
         ? run.entry.detail
         : summarize(step, options);
       let extra = null;
+      if (step.type === 'call_action' && !(run?.entry?.detail && state !== 'pending')) {
+        const action = actionOf(step, options.connections);
+        const connection = (options.connections || []).find((c) => c.id === step.connection);
+        extra = h(
+          'span',
+          { class: 'fa-node-sub fa-node-request', title: connection ? `${connection.name}: ${connection.baseUrl}` : '' },
+          action ? h('span', { class: `fa-method fa-method-${action.method.toLowerCase()}` }, action.method) : null,
+          action ? ` ${action.path}` : `${step.action || '?'} · ${connection?.name || step.connection || 'no connection'}`,
+        );
+      }
       if (step.type === 'agent') {
         const target = escalationTarget(definition, step);
         const onError = step.onError || 'human_review';

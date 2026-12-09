@@ -146,11 +146,32 @@ const squash = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, 
 /** The MCP connections that look like they're for a named service. */
 function connectionsFor(name, connections) {
   const key = squash(name);
-  return connections.filter((c) => c.type === 'mcp' && [squash(c.name), squash(c.id)]
+  return connections.filter((c) => ['mcp', 'rest'].includes(c.type) && [squash(c.name), squash(c.id)]
     .some((n) => n && (n.includes(key) || (key.length > 4 && key.includes(n)))));
 }
 
-/** Services the description names: "HubSpot isn't connected → Add MCP connection". */
+/** "Connect with MCP" and "Add custom REST connector" links, prefilled with the service name. */
+export function connectLinks(name, suggestions = [], { bind } = {}) {
+  const link = (kind, label) => {
+    const suggestion = suggestions.find((sg) => (sg.type || 'mcp') === kind
+      && (squash(sg.name).includes(squash(name)) || squash(sg.id).includes(squash(name))));
+    const query = new URLSearchParams({
+      add: suggestion?.id || '', kind, name, from: 'new', ...(bind && { bind }),
+    });
+    return h('a', {
+      href: `#connections?${query}`, class: 'fa-link', dataset: { addConnection: name, kind },
+    }, label);
+  };
+  return h(
+    'span',
+    { class: 'fa-connect-links' },
+    link('mcp', 'Connect with MCP'),
+    h('span', { class: 'fa-muted' }, ' or '),
+    link('rest', 'Add custom REST connector'),
+  );
+}
+
+/** Services the description names, with links to connect the missing ones. */
 function servicesCard(app, state, connections, regenerate) {
   const services = state.generation?.services || [];
   if (!services.length) return null;
@@ -175,16 +196,13 @@ function servicesCard(app, state, connections, regenerate) {
         regenerate,
       );
     }
-    const suggestion = suggestions.find((sg) => squash(sg.name).includes(squash(service.name))
-      || squash(sg.id).includes(squash(service.name)));
-    const query = new URLSearchParams({ add: suggestion?.id || '', name: service.name, from: 'new' });
     return h(
       'li',
       { class: 'missing', dataset: { service: service.name } },
       '✗ ',
       h('strong', {}, service.name),
       ' isn\'t connected → ',
-      h('a', { href: `#connections?${query}`, class: 'fa-link', dataset: { addConnection: service.name } }, 'Add MCP connection'),
+      connectLinks(service.name, suggestions),
       h('span', { class: 'fa-muted' }, ', then generate again.'),
     );
   });

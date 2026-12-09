@@ -194,6 +194,67 @@ test('only the review an agent handed the run to gets its reason', async () => {
   assert.ok(!run.steps.find((x) => x.stepId === 'second' && x.status === 'waiting').input.escalation);
 });
 
+test('call_action steps call a REST action deterministically, and follow onError when it fails', async () => {
+  const withPolicyAdmin = structuredClone(definition);
+  const index = withPolicyAdmin.steps.findIndex((x) => x.id === 'policy');
+  withPolicyAdmin.steps[index] = {
+    id: 'policy', type: 'call_action', name: 'Policy lookup in Acme Policy Admin', connection: 'acme-policy-admin', action: 'get_policy', input: { policyNumber: '{{ input.policyNumber }}' }, onError: 'continue',
+  };
+  const { deps, calls } = fakeDeps();
+  calls.actions = [];
+  const answers = { 'P-10442': { status: 200, body: POLICIES['P-10442'] }, 'P-0': { status: 503 } };
+  deps.callAction = async (connection, action, input, { stepId }) => {
+    calls.actions.push({
+      connection, action, input, stepId,
+    });
+    const answer = answers[input.policyNumber];
+    const request = {
+      method: 'GET', url: `https://pa.test/v1/policies/${input.policyNumber}`, headers: { 'x-api-key': '••••' },
+    };
+    return answer.status === 200
+      ? {
+        ok: true, status: 200, output: { httpStatus: 200, ...answer.body }, request, response: { status: 200 }, durationMs: 4, attempts: 1,
+      }
+      : {
+        ok: false, status: answer.status, output: null, error: `HTTP ${answer.status}`, request, response: { status: answer.status }, durationMs: 4, attempts: 3,
+      };
+  };
+  const run = { id: 'run_9', number: 1, steps: [] };
+  await startRun({
+    definition: withPolicyAdmin, event: event({ ...MAYA, policyNumber: 'P-10442', description: 'windshield chip' }), run, deps,
+  });
+  assert.equal(run.status, 'succeeded', 'the policy from the REST API lets the small claim through');
+  const entry = run.steps.find((x) => x.stepId === 'policy');
+  assert.deepEqual([entry.status, entry.detail, entry.http.status, entry.http.headers['x-api-key']], ['ok', 'GET /v1/policies/P-10442 → 200', 200, '••••']);
+  assert.deepEqual(calls.actions[0], {
+    connection: 'acme-policy-admin', action: 'get_policy', input: { policyNumber: 'P-10442' }, stepId: 'policy',
+  });
+
+  const down = { id: 'run_10', number: 2, steps: [] };
+  await startRun({
+    definition: withPolicyAdmin, event: event({ ...MAYA, policyNumber: 'P-0', description: 'windshield chip' }), run: down, deps,
+  });
+  const failed = down.steps.find((x) => x.stepId === 'policy');
+  assert.deepEqual([failed.status, failed.error.reason, failed.http.attempts], ['error', 'HTTP 503', 3]);
+  assert.equal(down.status, 'waiting', 'onError continue: the decision sees no policy and asks a person');
+
+  withPolicyAdmin.steps[index].onError = 'human_review';
+  const handed = { id: 'run_11', number: 3, steps: [] };
+  await startRun({
+    definition: withPolicyAdmin, event: event({ ...MAYA, policyNumber: 'P-0', description: 'windshield chip' }), run: handed, deps,
+  });
+  assert.deepEqual(handed.steps.find((x) => x.stepId === 'policy').escalation, {
+    from: 'policy', fromName: 'Policy lookup in Acme Policy Admin', to: 'review', cause: 'error', reason: 'Policy lookup in Acme Policy Admin failed: HTTP 503',
+  });
+
+  delete withPolicyAdmin.steps[index].onError;
+  const stopped = { id: 'run_12', number: 4, steps: [] };
+  await startRun({
+    definition: withPolicyAdmin, event: event({ ...MAYA, policyNumber: 'P-0', description: 'windshield chip' }), run: stopped, deps,
+  });
+  assert.deepEqual([stopped.status, stopped.error], ['failed', 'Policy lookup in Acme Policy Admin failed: HTTP 503'], 'onError defaults to fail');
+});
+
 test('without an LLM, agent steps hand the run to a person and say why', async () => {
   const { deps, calls } = fakeDeps({ llm: null });
   const run = { id: 'run_5', number: 1045, steps: [] };

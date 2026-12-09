@@ -217,6 +217,78 @@ function inputEditor(ctx, step) {
   );
 }
 
+/** A call_action step: which connector and action, its inputs, and what happens on failure. */
+function callActionFields(ctx, step) {
+  const rest = ctx.connections.filter((c) => c.type === 'rest');
+  const connection = rest.find((c) => c.id === step.connection);
+  const actions = connection?.actions || [];
+  const action = actions.find((a) => a.name === step.action);
+  const connectionSelect = h(
+    'select',
+    { value: step.connection || '', dataset: { path: 'connection' }, 'aria-label': 'Connector' },
+    connection ? null : h('option', { value: step.connection || '' }, step.connection ? `${step.connection} (not connected)` : 'Choose a connector…'),
+    rest.map((c) => h('option', { value: c.id }, `${c.name}${c.connected ? '' : ' (no credential)'}`)),
+  );
+  connectionSelect.addEventListener('change', () => structural(ctx, step.id, (s) => {
+    const next = rest.find((c) => c.id === connectionSelect.value);
+    Object.assign(s, { connection: connectionSelect.value, action: next?.actions?.[0]?.name || '' });
+    s.input = Object.fromEntries((next?.actions?.[0]?.params || []).map((p) => [p.name, s.input?.[p.name] ?? '']));
+  }));
+  const actionSelect = h(
+    'select',
+    { value: step.action || '', dataset: { path: 'action' }, 'aria-label': 'Action' },
+    action ? null : h('option', { value: step.action || '' }, step.action ? `${step.action} (no such action)` : 'Choose an action…'),
+    actions.map((a) => h('option', { value: a.name }, `${a.name} (${a.method} ${a.path})`)),
+  );
+  actionSelect.addEventListener('change', () => structural(ctx, step.id, (s) => {
+    const next = actions.find((a) => a.name === actionSelect.value);
+    s.action = actionSelect.value;
+    // keep values of parameters with the same name
+    s.input = Object.fromEntries((next?.params || []).map((p) => [p.name, s.input?.[p.name] ?? '']));
+  }));
+  const listId = `fa-paths-${step.id}`;
+  const paths = availablePaths(ctx.definition, step.id, ctx.connections);
+  const params = action?.params || [];
+  const extra = Object.keys(step.input || {}).filter((k) => !params.some((p) => p.name === k));
+  const inputRows = params.map((p) => {
+    const value = step.input?.[p.name];
+    const missing = p.required && [undefined, null, ''].includes(value);
+    return h(
+      'li',
+      { class: missing ? 'fa-input-missing' : '', dataset: { param: p.name } },
+      h('code', { title: p.description || p.type }, p.name, p.required ? '*' : ''),
+      textControl(ctx, step, `input.${p.name}`, { list: listId, placeholder: missing ? 'Required: pick a value' : p.type }),
+    );
+  });
+  const target = escalationTarget(ctx.definition, step);
+  return [
+    h('p', { class: 'fa-agent-model' }, badge('No AI', 'rules', 'Runs the same request every time'), h('span', { class: 'fa-help' }, ' The gateway makes the request with the stored credential.')),
+    field('Connector', connectionSelect, rest.length ? null : 'No custom REST connectors yet: add one under Connections.'),
+    h('div', { class: 'fa-actions' }, h('a', { href: `#connections?add=&kind=rest&from=new${step.id ? `&bind=${encodeURIComponent(step.id)}` : ''}`, class: 'fa-link' }, 'Add custom REST connector')),
+    connection ? field('Action', actionSelect) : null,
+    action ? h(
+      'p',
+      { class: 'fa-request-preview' },
+      h('span', { class: `fa-method fa-method-${action.method.toLowerCase()}` }, action.method),
+      h('code', {}, ` ${connection.baseUrl}${action.path}`),
+    ) : null,
+    action ? h(
+      'fieldset',
+      { class: 'fa-fieldset' },
+      h('legend', {}, 'Inputs'),
+      h('p', { class: 'fa-help' }, 'A value or an expression, e.g. {{ input.policyNumber }}. * is required.'),
+      h('ul', { class: 'fa-kv' }, inputRows, extra.map((k) => h('li', { class: 'fa-input-unknown' }, h('code', {}, k), h('span', { class: 'fa-help' }, ' not a parameter of this action (ignored)')))),
+      h('datalist', { id: listId }, paths.map((p) => h('option', { value: `{{ ${p.path} }}` }, p.label))),
+    ) : null,
+    action ? h('p', { class: 'fa-help' }, `Output: steps.${step.id}.output.${['httpStatus', ...Object.keys(action.response?.fields || {})].join(', .')}${Object.keys(action.response?.fields || {}).length ? '' : ' and the response body\'s fields'}`) : null,
+    selectField(ctx, step, 'onError', 'If the request fails', [
+      ['fail', 'Fail the run'],
+      ['continue', 'Continue (later steps see httpStatus and error)'],
+      ['human_review', `Hand to a person${target ? ` (${target.name || target.id})` : ' (needs a review step after it)'}`],
+    ], 'Failed: a network error, a timeout, or a status code that isn\'t a success code for the action.'),
+  ];
+}
+
 function agentFields(ctx, step) {
   const llm = ctx.llm?.configured ? ctx.llm : null;
   const reviews = reviewsAfter(ctx.definition, step.id);
@@ -289,7 +361,7 @@ function conditionEditor(ctx, step) {
   }
   lists += 1;
   const listId = `fa-paths-${lists}`;
-  const paths = availablePaths(ctx.definition, step.id);
+  const paths = availablePaths(ctx.definition, step.id, ctx.connections);
   // single conditions are edited as a one-item "all" group
   const at = (i) => (group ? `when.${group}.${i}` : 'when');
   const rows = leaves.map((leaf, i) => {
@@ -407,6 +479,8 @@ function typeFields(ctx, step) {
       ];
     case 'agent':
       return agentFields(ctx, step);
+    case 'call_action':
+      return callActionFields(ctx, step);
     case 'decision':
       return [
         h(

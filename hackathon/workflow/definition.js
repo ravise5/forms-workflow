@@ -9,8 +9,8 @@
  *   "steps": [ { "id": "start", "type": "update_status", "status": "PROCESSING" }, ... ]
  * }
  *
- * Step types: update_status, ai_assess, lookup, agent, decision, human_review, notify,
- * create_record. `decision` has `then`/`else` step lists (and optional display `labels`:
+ * Step types: update_status, ai_assess, lookup, agent, call_action, decision, human_review,
+ * notify, create_record. `decision` has `then`/`else` step lists (and optional display `labels`:
  * {then, else}); `human_review` pauses the run until the review form is submitted and continues
  * with `on[<decision>]` (or `otherwise`), then with the steps after it. Values may use the
  * expression language in lib/expressions.js.
@@ -23,6 +23,11 @@
  * A nextAction of needs_human or request_more_info, or a failure with onError human_review (the
  * default), hands the run to a person: it continues at the human_review step `escalateTo`, or the
  * first one that runs after the agent step (see escalationTarget()).
+ *
+ * `call_action` runs one action of a custom REST connector, deterministically (no LLM):
+ *   {connection, action, input?: {<param>: expression}, onError?: fail|continue|human_review,
+ *    escalateTo?}
+ * Its output is the action's mapped response fields plus httpStatus.
  */
 import {
   checkCondition, checkExpression, listExpressions,
@@ -38,6 +43,9 @@ export const ON_ERROR = ['human_review', 'fail', 'continue'];
 export const TOOL_MODES = ['all', 'selected', 'except'];
 export const OUTPUT_TYPES = ['string', 'number', 'integer', 'boolean', 'array', 'object'];
 export const AGENT_DEFAULTS = { maxToolCalls: 8, timeoutSeconds: 120, onError: 'human_review' };
+export const ACTION_DEFAULTS = { onError: 'fail' };
+// steps whose onError can hand the run to a person
+export const ESCALATING_STEPS = ['agent', 'call_action'];
 // ai_assess tasks with rule-based logic (engine/steps.js), used without an LLM or when it fails
 export const RULE_ASSESS_TASKS = ['estimate_vehicle_damage'];
 const MAX_STEPS = 60;
@@ -49,6 +57,7 @@ export const STEP_TYPES = {
   ai_assess: { label: 'Assess (LLM or rule-based fallback)', required: ['task'] },
   lookup: { label: 'Look up data', required: ['table', 'key'] },
   agent: { label: 'Agent (LLM with MCP tools)', required: ['instructions'] },
+  call_action: { label: 'Call a REST action', required: ['connection', 'action'] },
   decision: { label: 'Decision', required: ['when'] },
   human_review: { label: 'Human review', required: ['form', 'notify'] },
   notify: { label: 'Notify', required: ['connection'] },
@@ -103,6 +112,14 @@ export function collectReferences(definition) {
       });
     }
     if (['notify', 'create_record'].includes(step.type) && step.connection) connections.add(step.connection);
+    if (step.type === 'call_action' && typeof step.connection === 'string' && step.connection) {
+      connections.add(step.connection);
+      if (typeof step.action === 'string' && step.action) {
+        tools.push({
+          stepId: step.id, connection: step.connection, tool: step.action, kind: 'action', input: step.input || {},
+        });
+      }
+    }
     if (step.type === 'human_review' && step.notify?.connection) {
       connections.add(step.notify.connection);
       if (step.notify.tool) tools.push({ stepId: step.id, connection: step.notify.connection, tool: step.notify.tool });
@@ -244,6 +261,12 @@ function checkStep(step, where, known) {
     case 'agent':
       errors.push(...checkAgentStep(step, where));
       break;
+    case 'call_action':
+      if (step.input !== undefined && (typeof step.input !== 'object' || step.input === null || Array.isArray(step.input))) {
+        errors.push(`${where} (${step.id}): input must map the action's parameters to values`);
+      }
+      if (step.onError !== undefined && !ON_ERROR.includes(step.onError)) errors.push(`${where} (${step.id}): onError must be one of ${ON_ERROR.join(', ')}`);
+      break;
     case 'decision':
       if (step.labels !== undefined && (typeof step.labels !== 'object' || step.labels === null || Array.isArray(step.labels)
         || ['then', 'else'].some((k) => step.labels[k] !== undefined && typeof step.labels[k] !== 'string'))) {
@@ -338,7 +361,7 @@ export function validateDefinitionDetailed(definition) {
   check(definition.steps, new Set(), 'steps');
   // where agent steps hand the run to a person
   walkSteps(definition.steps, (step, { path }) => {
-    if (step?.type !== 'agent' || typeof step.id !== 'string') return;
+    if (!ESCALATING_STEPS.includes(step?.type) || typeof step.id !== 'string') return;
     const target = escalationTarget(definition, step);
     if (step.escalateTo !== undefined && !target) {
       stepErrors(step.id, [`${path} (${step.id}): escalateTo must be a human_review step that runs after this one`]);
@@ -392,20 +415,37 @@ export function checkRequirements(definition, { connections = [], formFields, ll
     });
   });
   refs.tools.forEach(({
-    stepId, connection: id, tool, filter,
+    stepId, connection: id, tool, filter, kind, input,
   }) => {
     const connection = connections.find((c) => c.id === id);
     if (!connection) return;
     let names = filter?.mode === 'all' ? [] : filter?.names || [];
     if (tool) names = [tool];
-    if (connection.type !== 'mcp') {
+    if (kind === 'action' && connection.type !== 'rest') {
       requirements.push({
-        kind: 'tool', id: `${stepId}:${id}`, name: `${connection.name} for ${stepId}`, ok: false, message: `"${connection.name}" isn't an MCP server, so it has no tools`,
+        kind: 'tool', id: `${stepId}:${id}`, name: `${connection.name} for ${stepId}`, ok: false, message: `"${connection.name}" isn't a custom REST connector, so it has no actions`,
       });
       return;
     }
-    const known = (connection.tools || []).map((t) => t.name);
-    const missing = connection.discoveredAt ? names.filter((n) => !known.includes(n)) : [];
+    if (!['mcp', 'rest'].includes(connection.type)) {
+      requirements.push({
+        kind: 'tool', id: `${stepId}:${id}`, name: `${connection.name} for ${stepId}`, ok: false, message: `"${connection.name}" isn't an MCP server or REST connector, so it has no tools`,
+      });
+      return;
+    }
+    if (kind === 'action') {
+      const action = (connection.actions || []).find((a) => a.name === tool);
+      const unmapped = (action?.params || []).filter((p) => p.required && [undefined, null, ''].includes(input?.[p.name])).map((p) => p.name);
+      let message = `Used by ${stepId}`;
+      if (!action) message = `"${connection.name}" has no action "${tool}"`;
+      else if (unmapped.length) message = `Map the inputs of ${tool}: ${unmapped.join(', ')}`;
+      requirements.push({
+        kind: 'tool', id: `${stepId}:${id}`, stepId, name: `${connection.name}: ${tool}`, ok: Boolean(action) && !unmapped.length, message,
+      });
+      return;
+    }
+    const known = (connection.type === 'rest' ? connection.actions : connection.tools || []).map((t) => t.name);
+    const missing = connection.discoveredAt || connection.type === 'rest' ? names.filter((n) => !known.includes(n)) : [];
     if (filter?.mode === 'except') return;
     requirements.push({
       kind: 'tool',

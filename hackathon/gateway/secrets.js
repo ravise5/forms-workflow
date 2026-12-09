@@ -16,9 +16,21 @@ export const SECRET_KINDS = {
   'target-url': { label: 'Engine webhook URL', url: true },
   // a JSON object of header values; masked as the header names
   headers: { label: 'Custom headers', headers: true },
+  // JSON objects; masked as the field shown (a user name or client id) and ••••
+  basic: { label: 'User name and password', show: 'username' },
+  'oauth-client': { label: 'OAuth client credentials', show: 'clientId' },
 };
 
 function mask(plain, kind) {
+  if (SECRET_KINDS[kind].show) {
+    try {
+      const value = JSON.parse(plain)[SECRET_KINDS[kind].show];
+      const shown = String(value ?? '');
+      return `${shown.length > 12 ? `${shown.slice(0, 4)}…${shown.slice(-4)}` : shown} / ••••`;
+    } catch (e) {
+      return '••••••••';
+    }
+  }
   if (SECRET_KINDS[kind].headers) {
     try {
       return Object.keys(JSON.parse(plain)).map((name) => `${name}: ••••`).join(', ');
