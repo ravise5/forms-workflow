@@ -15,6 +15,7 @@
  * Pure functions, so they can be tested and reused by any runtime.
  */
 import { HttpError, isPlainObject, sleep } from './http.js';
+import { maskCredential } from './secrets.js';
 
 export const REST_AUTH_TYPES = ['none', 'api_key', 'bearer', 'basic', 'oauth2'];
 export const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
@@ -40,6 +41,22 @@ const RESERVED_HEADERS = new Set([
 const SECRETISH = /authorization|api[-_]?key|token|secret|password|cookie|^key$|^sig(nature)?$/i;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f]/;
+// body fields that hold credentials: at any depth, plus `key` and `token` at the top level
+const BODY_SECRET = /^(api[-_]?key|api[-_]?secret|client[-_]?secret|secret|password|access[-_]?token|auth[-_]?token)$/i;
+const BODY_SECRET_TOP = /^(key|token)$/i;
+
+/** Paths of body fields with a fixed (not {{param}}) value that look like credentials. */
+function secretBodyFields(value, path = []) {
+  if (Array.isArray(value)) return value.flatMap((v, i) => secretBodyFields(v, [...path, i]));
+  if (!isPlainObject(value)) return [];
+  return Object.entries(value).flatMap(([k, v]) => {
+    const secret = BODY_SECRET.test(k) || (!path.length && BODY_SECRET_TOP.test(k));
+    if (secret && v !== null && typeof v !== 'object' && !/\{\{/.test(String(v))) return [[...path, k]];
+    return secretBodyFields(v, [...path, k]);
+  });
+}
+
+const fieldLabel = (path) => path.map((p) => (typeof p === 'number' ? `[${p}]` : `.${p}`)).join('').replace(/^\./, '');
 export const TEST_HEADER = 'x-adobe-forms-test';
 
 const bad = (message) => new HttpError(400, 'invalid_body', message);
@@ -155,7 +172,18 @@ export function readAction(body, { auth } = {}) {
     }
   }
   if (requestBody !== undefined && method === 'GET') throw bad(`${at}: GET requests can't have a body`);
+  const bodyEncoding = body.bodyEncoding === 'form' ? 'form' : 'json';
+  if (bodyEncoding === 'form' && requestBody !== undefined) {
+    const flat = (v) => ['string', 'number', 'boolean'].includes(typeof v);
+    if (!isPlainObject(requestBody) || Object.values(requestBody).some((v) => !flat(v) && !(Array.isArray(v) && v.every(flat)))) {
+      throw bad(`${at}: a form-encoded body is an object of field → value (text, number, true/false, or a list of those)`);
+    }
+  }
   if (requestBody !== undefined && JSON.stringify(requestBody).length > 20000) throw bad(`${at}: the body template is too large`);
+  const secretField = requestBody === undefined ? null : secretBodyFields(requestBody)[0];
+  if (secretField) {
+    throw bad(`${at}: body field "${fieldLabel(secretField)}" looks like a credential: put a {{parameter}} there, or set the credential under Authentication`);
+  }
   const params = Array.isArray(body.params) ? body.params : [];
   if (params.length > MAX_PARAMS) throw bad(`${at}: at most ${MAX_PARAMS} parameters`);
   const seen = new Set();
@@ -166,8 +194,15 @@ export function readAction(body, { auth } = {}) {
     seen.add(paramName);
     const type = p.type || 'string';
     if (!PARAM_TYPES.includes(type)) throw bad(`${at}: parameter "${paramName}" type must be one of ${PARAM_TYPES.join(', ')}`);
+    // never keep an example of a credential-like parameter (it's shown to agents)
+    const example = p.example === undefined || p.example === null || p.example === '' || SECRETISH.test(paramName) ? undefined : p.example;
+    if (example !== undefined && JSON.stringify(example).length > 1000) throw bad(`${at}: the example of "${paramName}" is too long`);
     return {
-      name: paramName, type, required: p.required !== false, description: text(p.description, 300),
+      name: paramName,
+      type,
+      required: p.required !== false,
+      description: text(p.description, 300),
+      ...(example !== undefined && { example }),
     };
   });
   const used = placeholders([path, query, headers, requestBody ?? null]);
@@ -190,6 +225,7 @@ export function readAction(body, { auth } = {}) {
     query,
     headers,
     ...(requestBody !== undefined && { body: requestBody }),
+    bodyEncoding,
     params: readParams,
     response: { fields: Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, v.trim()])) },
     successStatus: [...new Set(success)],
@@ -216,7 +252,7 @@ export function actionTool(action) {
     inputSchema: {
       type: 'object',
       properties: Object.fromEntries(action.params.map((p) => [p.name, {
-        type: p.type, ...(p.description && { description: p.description }),
+        type: p.type, ...(p.description && { description: p.description }), ...(p.example !== undefined && { examples: [p.example] }),
       }])),
       required: action.params.filter((p) => p.required).map((p) => p.name),
     },
@@ -317,12 +353,23 @@ export function buildRequest(connection, action, input) {
     headers[key] = line;
   });
   let sentBody;
-  if (action.body !== undefined) {
+  let encoded;
+  if (action.body !== undefined && action.bodyEncoding === 'form') {
     sentBody = renderTemplate(action.body, values);
+    const form = new URLSearchParams();
+    Object.entries(sentBody).forEach(([key, value]) => {
+      if (value === undefined || value === null) return;
+      (Array.isArray(value) ? value : [value]).forEach((v) => form.append(key, typeof v === 'object' ? JSON.stringify(v) : String(v)));
+    });
+    encoded = form.toString();
+    headers['content-type'] = 'application/x-www-form-urlencoded';
+  } else if (action.body !== undefined) {
+    sentBody = renderTemplate(action.body, values);
+    encoded = JSON.stringify(sentBody);
     headers['content-type'] = 'application/json';
   }
   return {
-    method: action.method, url, headers, body: sentBody === undefined ? undefined : JSON.stringify(sentBody), sentBody,
+    method: action.method, url, headers, body: encoded, sentBody,
   };
 }
 
@@ -639,23 +686,22 @@ function unmarkPlaceholders(value, mark, unmark) {
 }
 
 /**
- * Reads a cURL command into an action draft. Placeholders in the command ({name}, {{name}},
- * :name path segments) become parameters; credentials are left out (the connector adds them).
- * @returns {{action: Object, notes: string[]}}
+ * The parts of a cURL command: method, URL, headers, data (with how each was passed) and -u.
+ * Parsing only; nothing is sent.
  */
-export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
+export function readCurl(command) {
   const words = shellWords(command);
   if (words[0] === 'curl') words.shift();
   const notes = [];
-  let method = null;
-  let rawUrl = null;
-  const headerLines = [];
-  const data = [];
-  let get = false;
-  let json = false;
+  const out = {
+    method: null, url: null, headers: [], data: [], user: null, get: false, json: false, notes,
+  };
   const FLAGS = new Set(['-s', '-S', '-L', '-i', '-k', '-v', '-f', '-g', '--silent', '--show-error', '--location', '--insecure',
     '--verbose', '--fail', '--compressed', '--include', '--globoff', '-sS', '-Ss', '-sL', '-Ls', '-sSL', '-fsSL']);
   const TAKES_VALUE = new Set(['-o', '--output', '--connect-timeout', '-m', '--max-time', '-A', '--user-agent', '-e', '--referer']);
+  const DATA = {
+    '-d': 'encoded', '--data': 'encoded', '--data-ascii': 'encoded', '--data-binary': 'raw', '--data-raw': 'raw', '--data-urlencode': 'urlencode',
+  };
   for (let i = 0; i < words.length; i += 1) {
     let w = words[i];
     let value;
@@ -667,59 +713,86 @@ export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
       if (i >= words.length) throw bad(`${w} needs a value`);
       return words[i];
     };
-    if (/^-X./.test(w)) {
-      method = w.slice(2).toUpperCase();
-    } else if (/^-H./.test(w)) {
-      headerLines.push(w.slice(2));
-    } else if (w === '-X' || w === '--request') {
-      method = next().toUpperCase();
-    } else if (w === '-H' || w === '--header') {
-      headerLines.push(next());
-    } else if (['-d', '--data', '--data-raw', '--data-binary', '--data-ascii', '--data-urlencode'].includes(w)) {
-      data.push(next());
-    } else if (w === '--json') {
-      data.push(next());
-      json = true;
-    } else if (w === '-u' || w === '--user') {
+    if (/^-X./.test(w)) out.method = w.slice(2).toUpperCase();
+    else if (/^-H./.test(w)) out.headers.push(w.slice(2));
+    else if (/^-u./.test(w)) out.user = w.slice(2);
+    else if (/^-d./.test(w)) out.data.push({ value: w.slice(2), how: 'encoded' });
+    else if (w === '-X' || w === '--request') out.method = next().toUpperCase();
+    else if (w === '-H' || w === '--header') out.headers.push(next());
+    else if (Object.hasOwn(DATA, w)) out.data.push({ value: next(), how: DATA[w] });
+    else if (w === '--json') {
+      out.data.push({ value: next(), how: 'raw' });
+      out.json = true;
+    } else if (w === '-u' || w === '--user') out.user = next();
+    else if (w === '--url') out.url = next();
+    else if (w === '-G' || w === '--get') out.get = true;
+    else if (w === '-F' || w === '--form') {
       next();
-      notes.push('The user name and password (-u) were left out: set Basic auth on the connector instead.');
-    } else if (w === '--url') {
-      rawUrl = next();
-    } else if (w === '-G' || w === '--get') {
-      get = true;
-    } else if (w === '-I' || w === '--head') {
-      notes.push('HEAD requests aren\'t supported; the action uses GET.');
-    } else if (TAKES_VALUE.has(w)) {
-      next();
-    } else if (FLAGS.has(w)) {
+      notes.push('Multipart form data (-F) isn\'t supported; that part was left out.');
+    } else if (w === '-I' || w === '--head') notes.push('HEAD requests aren\'t supported; the action uses GET.');
+    else if (TAKES_VALUE.has(w)) next();
+    else if (FLAGS.has(w)) {
       // output options: nothing to keep
-    } else if (w.startsWith('-')) {
-      notes.push(`Ignored the option ${w}.`);
-    } else if (!rawUrl) {
-      rawUrl = w;
-    } else {
-      notes.push(`Ignored "${w}".`);
-    }
+    } else if (w.startsWith('-')) notes.push(`Ignored the option ${w}.`);
+    else if (!out.url) out.url = w;
+    else notes.push(`Ignored "${w}".`);
   }
-  if (!rawUrl) throw bad('No URL found in the cURL command');
+  if (!out.url) throw bad('No URL found in the cURL command');
+  if (!/^https?:\/\//i.test(out.url)) out.url = `https://${out.url}`;
+  return out;
+}
+
+const headerOf = (line) => {
+  const at = line.indexOf(':');
+  return at < 1 ? null : { name: line.slice(0, at).trim().toLowerCase(), value: line.slice(at + 1).trim() };
+};
+
+/** The data of a cURL command as form fields, or null when it isn't form data. */
+function formFields(data, contentType) {
+  const fields = {};
+  const looksForm = (v) => /^[^=&\s{[]+=[^&]*(&[^=&\s]+=[^&]*)*$/s.test(v);
+  const ok = data.every((d) => d.how === 'urlencode' || looksForm(d.value));
+  if (!ok || (contentType && !/x-www-form-urlencoded/i.test(contentType))) return null;
+  data.forEach((d) => {
+    if (d.how === 'urlencode') {
+      // --data-urlencode name=value: the value is plain text
+      const at = d.value.indexOf('=');
+      if (at > 0) fields[d.value.slice(0, at)] = d.value.slice(at + 1);
+    } else {
+      new URLSearchParams(d.value).forEach((v, k) => { fields[k] = v; });
+    }
+  });
+  return fields;
+}
+
+/**
+ * Reads a cURL command into an action draft. Placeholders in the command ({name}, {{name}},
+ * :name path segments) become parameters; credentials are left out (the connector adds them).
+ * Form data (-d a=b, --data-urlencode) stays form-encoded; JSON stays JSON.
+ * @returns {{action: Object, notes: string[]}}
+ */
+export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
+  const curl = readCurl(command);
+  const { notes } = curl;
+  if (curl.user) notes.push('The user name and password (-u) were left out: the connector\'s Basic auth adds them.');
   // placeholders → markers that survive URL parsing
   const names = [];
   const mark = (name) => {
     if (!names.includes(name)) names.push(name);
     return `__p${names.indexOf(name)}__`;
   };
-  const marked = rawUrl
+  const marked = curl.url
     .replace(
       /\{\{\s*([A-Za-z_]\w*)\s*\}\}|\{([A-Za-z_]\w*)\}|%7B%7B([A-Za-z_]\w*)%7D%7D|%7B([A-Za-z_]\w*)%7D/gi,
       (...m) => mark(m[1] || m[2] || m[3] || m[4]),
     )
     .replace(/\/:([A-Za-z_]\w*)(?=\/|\?|#|$)/g, (_, name) => `/${mark(name)}`);
-  const unmark = (s) => String(s).replace(/__p(\d+)__/g, (_, i) => `{{${names[Number(i)]}}}`);
+  const unmark = (v) => String(v).replace(/__p(\d+)__/g, (_, i) => `{{${names[Number(i)]}}}`);
   let url;
   try {
     url = new URL(marked);
   } catch (e) {
-    throw bad(`"${rawUrl}" isn't a URL`);
+    throw bad(`"${curl.url}" isn't a URL`);
   }
   let path = url.pathname;
   if (baseUrl) {
@@ -745,12 +818,14 @@ export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
     query[unmark(k)] = unmark(v);
   });
   const headers = {};
-  headerLines.forEach((line) => {
-    const at = line.indexOf(':');
-    if (at < 1) return;
-    const name = line.slice(0, at).trim().toLowerCase();
-    const value = unmarkPlaceholders(line.slice(at + 1).trim(), mark, unmark);
-    if (name === 'content-type' || name === 'accept') return;
+  let contentType = null;
+  curl.headers.map(headerOf).filter(Boolean).forEach(({ name, value: raw }) => {
+    const value = unmarkPlaceholders(raw, mark, unmark);
+    if (name === 'content-type') {
+      contentType = value;
+      return;
+    }
+    if (name === 'accept') return;
     if (name === 'authorization' || name === 'cookie' || SECRETISH.test(name)
       || (auth.type === 'api_key' && auth.in === 'header' && name === auth.name)) {
       notes.push(`The ${name} header was left out: the connector adds the credential.`);
@@ -760,37 +835,53 @@ export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
     headers[name] = value;
   });
   let body;
-  if (data.length && get) {
-    new URLSearchParams(data.join('&')).forEach((v, k) => { query[k] = unmarkPlaceholders(v, mark, unmark); });
-  } else if (data.length) {
-    const rawBody = data.join('&');
-    // {{name}} and {name} as bare JSON values: quote them so the JSON parses
-    const quoted = rawBody
-      .replace(/:\s*\{\{\s*([A-Za-z_]\w*)\s*\}\}/g, ': "{{$1}}"')
-      .replace(/:\s*\{([A-Za-z_]\w*)\}(?=\s*[,}\]])/g, ': "{{$1}}"')
-      .replace(/"\{([A-Za-z_]\w*)\}"/g, '"{{$1}}"');
-    try {
-      body = JSON.parse(quoted);
-    } catch (e) {
-      if (!json && /^[^=&\s]+=[^&]*(&[^=&\s]+=[^&]*)*$/.test(rawBody)) {
-        body = {};
-        new URLSearchParams(rawBody).forEach((v, k) => { body[k] = unmarkPlaceholders(v, mark, unmark); });
-        notes.push('The form-encoded data was turned into a JSON body; check that the API accepts JSON.');
-      } else {
-        notes.push('The data isn\'t JSON, so no body was imported. Write the JSON body template by hand.');
+  let bodyEncoding = 'json';
+  if (curl.data.length && curl.get) {
+    Object.entries(formFields(curl.data) || {}).forEach(([k, raw]) => {
+      const v = unmarkPlaceholders(raw, mark, unmark);
+      if (auth.type === 'api_key' && auth.in === 'query' && k === auth.name) {
+        notes.push(`The API key parameter "${k}" was left out: the connector adds it.`);
+      } else if (SECRETISH.test(k) && !/\{\{/.test(v)) {
+        notes.push(`The query parameter "${k}" looks like a credential and was left out: set it under the connector's Authentication.`);
+      } else query[k] = v;
+    });
+  } else if (curl.data.length) {
+    const form = !curl.json && formFields(curl.data, contentType);
+    if (form) {
+      bodyEncoding = 'form';
+      body = Object.fromEntries(Object.entries(form).map(([k, v]) => [k, unmarkPlaceholders(v, mark, unmark)]));
+    } else {
+      const rawBody = curl.data.map((d) => d.value).join('&');
+      // {{name}} and {name} as bare JSON values: quote them so the JSON parses
+      const quoted = rawBody
+        .replace(/:\s*\{\{\s*([A-Za-z_]\w*)\s*\}\}/g, ': "{{$1}}"')
+        .replace(/:\s*\{([A-Za-z_]\w*)\}(?=\s*[,}\]])/g, ': "{{$1}}"')
+        .replace(/"\{([A-Za-z_]\w*)\}"/g, '"{{$1}}"');
+      try {
+        body = JSON.parse(quoted);
+      } catch (e) {
+        notes.push('The data is neither JSON nor form fields, so no body was imported. Write the body template by hand.');
       }
     }
+  }
+  if (body !== undefined) {
+    secretBodyFields(body).forEach((field) => {
+      const parent = field.slice(0, -1).reduce((v, k) => v[k], body);
+      if (Array.isArray(parent)) parent.splice(field[field.length - 1], 1);
+      else delete parent[field[field.length - 1]];
+      notes.push(`The body field "${fieldLabel(field)}" looks like a credential and was left out. A connector sends credentials in a header, a query parameter, Basic or OAuth; if this API needs it in the body, add a {{parameter}} for it.`);
+    });
   }
   const used = placeholders([path, query, headers, body ?? null]);
   const verb = {
     GET: 'get', POST: 'create', PUT: 'update', PATCH: 'update', DELETE: 'delete',
   };
-  let finalMethod = data.length && !get ? 'POST' : 'GET';
-  if (METHODS.includes(method)) finalMethod = method;
-  if (method && !METHODS.includes(method)) notes.push(`${method} isn't supported; the action uses ${finalMethod}.`);
+  let finalMethod = curl.data.length && !curl.get ? 'POST' : 'GET';
+  if (METHODS.includes(curl.method)) finalMethod = curl.method;
+  else if (curl.method) notes.push(`${curl.method} isn't supported; the action uses ${finalMethod}.`);
   const segments = path.split('/').filter(Boolean);
-  const lastStatic = [...segments].reverse().find((s) => !/\{\{/.test(s)) || 'resource';
-  const noun = singular(lastStatic.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')) || 'resource';
+  const lastStatic = [...segments].reverse().find((seg) => !/\{\{/.test(seg) && !/^[\d.]+$/.test(seg)) || 'resource';
+  const noun = singular(lastStatic.toLowerCase().replace(/\.[a-z]+$/, '').replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')) || 'resource';
   return {
     action: {
       name: `${verb[finalMethod]}_${noun}`.slice(0, 64),
@@ -800,6 +891,7 @@ export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
       query,
       headers,
       ...(body !== undefined && { body }),
+      bodyEncoding,
       params: [...used].map((name) => ({
         name, type: 'string', required: true, description: '',
       })),
@@ -807,6 +899,127 @@ export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
       successStatus: [],
       idempotencyHeader: null,
     },
+    notes,
+  };
+}
+
+const VERSION = /^(api|rest|services|v\d+(\.\d+)?|\d{4}-\d{2}-\d{2})$/i;
+const API_KEY_HEADER = /^(x-)?(api[-_]?key|api[-_]?token|auth[-_]?token|access[-_]?token)$|^x-[a-z0-9-]*-(key|token)$/i;
+const API_KEY_QUERY = /^(api[-_]?key|apikey|key|token|access_token|api_token|auth_token)$/i;
+
+/** "sandbox.api.mailtrap.io" → "Mailtrap". */
+function nameFromHost(hostname) {
+  const parts = hostname.toLowerCase().split('.').filter((p) => !['www', 'api', 'sandbox', 'rest'].includes(p));
+  const main = parts.length >= 2 ? parts[parts.length - 2] : parts[0] || hostname;
+  return main.charAt(0).toUpperCase() + main.slice(1);
+}
+
+/**
+ * What a cURL command says about the API: base URL (origin plus a version-like path prefix),
+ * a name, and the sign-in type with where the credential was (Bearer, Basic or -u, an API key
+ * header or query parameter). Parsing only.
+ * @returns {{connector: {name, baseUrl, auth}, credential: {label, value}|null}}
+ */
+/** The URL of a cURL command, with {param} placeholders replaced so it parses. */
+function curlUrl(curl) {
+  try {
+    return new URL(curl.url.replace(/\{\{?\s*([A-Za-z_]\w*)\s*\}?\}/g, 'x'));
+  } catch (e) {
+    throw bad(`"${curl.url}" isn't a URL. Replace placeholders such as <subdomain> in the host first.`);
+  }
+}
+
+/** The origin a cURL command sends to (where a credential in it belongs). */
+export function curlOrigin(command) {
+  return curlUrl(readCurl(command)).origin;
+}
+
+/** Query parameters of a cURL command: the URL's, plus -G data. */
+function curlQuery(curl, url) {
+  const entries = [...url.searchParams.entries()];
+  if (curl.get && curl.data.length) entries.push(...Object.entries(formFields(curl.data) || {}).map(([k, v]) => [k, String(v)]));
+  return entries;
+}
+
+export function inferConnector(command) {
+  const curl = readCurl(command);
+  const url = curlUrl(curl);
+  const segments = url.pathname.split('/').filter(Boolean);
+  // up to the last version-like segment near the start: /api, /v1, /policy-admin/v1, /2010-04-01
+  let last = -1;
+  segments.slice(0, Math.min(4, segments.length - 1)).forEach((seg, i) => {
+    if (VERSION.test(seg)) last = i;
+  });
+  const prefix = segments.slice(0, last + 1);
+  const baseUrl = `${url.origin}${prefix.length ? `/${prefix.join('/')}` : ''}`;
+  const headers = curl.headers.map(headerOf).filter(Boolean);
+  const authorization = headers.find((x) => x.name === 'authorization');
+  let auth = { type: 'none' };
+  let credential = null;
+  if (authorization && /^bearer\s+\S/i.test(authorization.value)) {
+    auth = { type: 'bearer' };
+    credential = { label: 'Bearer token (from the Authorization header)', value: authorization.value.replace(/^bearer\s+/i, '') };
+  } else if (authorization && /^basic\s+\S/i.test(authorization.value)) {
+    const decoded = Buffer.from(authorization.value.replace(/^basic\s+/i, ''), 'base64').toString('utf8');
+    const at = decoded.indexOf(':');
+    auth = { type: 'basic' };
+    credential = at > 0 ? { label: 'User name and password (from the Authorization header)', value: JSON.stringify({ username: decoded.slice(0, at), password: decoded.slice(at + 1) }) } : null;
+  } else if (curl.user) {
+    const at = curl.user.indexOf(':');
+    auth = { type: 'basic' };
+    credential = at > 0 ? { label: 'User name and password (from -u)', value: JSON.stringify({ username: curl.user.slice(0, at), password: curl.user.slice(at + 1) }) } : null;
+  } else {
+    const keyHeader = headers.find((x) => API_KEY_HEADER.test(x.name)) || (authorization && { name: 'authorization', value: authorization.value });
+    const keyQuery = curlQuery(curl, url).find(([k]) => API_KEY_QUERY.test(k));
+    if (keyHeader) {
+      auth = { type: 'api_key', in: 'header', name: keyHeader.name };
+      credential = { label: `API key (from the ${keyHeader.name} header)`, value: keyHeader.value };
+    } else if (keyQuery) {
+      auth = { type: 'api_key', in: 'query', name: keyQuery[0] };
+      credential = { label: `API key (from the ${keyQuery[0]} query parameter)`, value: keyQuery[1] };
+    }
+  }
+  // a placeholder ($TOKEN, {token}, <token>) isn't a credential
+  const placeholder = (v) => !v || /^\$|\{\{?|<[^>]+>|^\.\.\.$/.test(v);
+  if (credential) {
+    const parts = auth.type === 'basic' ? Object.values(JSON.parse(credential.value)) : [credential.value];
+    if (parts.some(placeholder)) credential = null;
+  }
+  return { connector: { name: nameFromHost(url.hostname), baseUrl, auth }, credential };
+}
+
+/**
+ * The credential in a cURL command for a given auth setting (the user may have changed the
+ * inferred one). Returns what readRestCredential expects, or null.
+ */
+export function credentialFromCurl(command, auth) {
+  const inferred = inferConnector(command);
+  if (!inferred.credential) {
+    // e.g. an api_key header the user named differently from what was inferred
+    if (auth.type !== 'api_key') return null;
+  }
+  const curl = readCurl(command);
+  const headers = curl.headers.map(headerOf).filter(Boolean);
+  const placeholder = (v) => !v || /^\$|\{\{?|<[^>]+>/.test(v);
+  let value = null;
+  if (auth.type === 'bearer') value = headers.find((x) => x.name === 'authorization' && /^bearer\s+/i.test(x.value))?.value.replace(/^bearer\s+/i, '');
+  if (auth.type === 'basic' && inferred.connector.auth.type === 'basic') value = inferred.credential ? JSON.parse(inferred.credential.value) : null;
+  if (auth.type === 'api_key' && auth.in === 'header') value = headers.find((x) => x.name === auth.name)?.value;
+  if (auth.type === 'api_key' && auth.in === 'query') value = curlQuery(curl, curlUrl(curl)).find(([k]) => k === auth.name)?.[1];
+  if (typeof value === 'string' && placeholder(value)) return null;
+  return value ?? null;
+}
+
+/** A draft for a new connector from a cURL command: connector settings, its first action, the credential found (masked). */
+export function parseCurlConnector(command) {
+  const { connector, credential } = inferConnector(command);
+  const { action, notes } = parseCurl(command, { baseUrl: connector.baseUrl, auth: connector.auth });
+  // masked like the secret store would show it once stored
+  const masked = credential && maskCredential(credential.value, connector.auth.type === 'basic' ? 'basic' : 'token');
+  return {
+    connector,
+    action,
+    credential: credential ? { found: true, label: credential.label, masked } : { found: false },
     notes,
   };
 }

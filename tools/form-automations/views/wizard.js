@@ -152,7 +152,8 @@ function connectionsFor(name, connections) {
 }
 
 /**
- * "Connect with MCP" and "Add custom REST connector" links, prefilled with the service name.
+ * "Connect with MCP", "Add custom REST connector" and "Import from cURL" links, prefilled with the
+ * service name.
  * onClick runs before navigating (the wizard remembers which placeholder to connect).
  */
 export function connectLinks(name, suggestions = [], { bind, onClick } = {}) {
@@ -172,6 +173,8 @@ export function connectLinks(name, suggestions = [], { bind, onClick } = {}) {
     link('mcp', 'Connect with MCP'),
     h('span', { class: 'fa-muted' }, ' or '),
     link('rest', 'Add custom REST connector'),
+    h('span', { class: 'fa-muted' }, ' or '),
+    link('curl', 'Import from cURL'),
   );
 }
 

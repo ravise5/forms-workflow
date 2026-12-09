@@ -4,7 +4,7 @@
 import {
   badge, busy, button, definitionList, details, empty, field, formatDate, h, jsonBlock, setContent,
 } from '../dom.js';
-import { addRestForm, restCard } from './rest-connector.js';
+import { addRestForm, curlConnectorForm, restCard } from './rest-connector.js';
 
 const SAMPLE_VALUES = {
   policyNumber: 'P-88231',
@@ -239,7 +239,7 @@ function addMcpForm(app, { preset = {}, onAdded, onCancel }) {
   );
 }
 
-function suggestionsCard(app, suggestions, connections, onUse, { rest = false } = {}) {
+function suggestionsCard(app, suggestions, connections, onUse, { rest = false, onCurl } = {}) {
   const same = (c, s) => c.id === s.id || (c.url && c.url === s.url)
     || (c.baseUrl && c.baseUrl === s.baseUrl);
   const added = (s) => connections.some((c) => same(c, s));
@@ -260,6 +260,7 @@ function suggestionsCard(app, suggestions, connections, onUse, { rest = false } 
       h('span', { class: 'fa-muted' }, s.description),
       ' ',
       button('Use', () => onUse(s)),
+      s.curl?.length && onCurl ? button('Import from cURL', () => onCurl(s.name, s.curl[0])) : null,
       s.curl?.length ? details('API docs: sample cURL commands', s.curl.map((c) => h('pre', { class: 'fa-json fa-curl', dataset: { curl: '' } }, c))) : null,
     ))),
   );
@@ -326,7 +327,7 @@ function connectionCard(app, connection, rerender) {
   return card;
 }
 
-function addConnection(app, rerender) {
+function addConnection(app, rerender, pick) {
   const types = app.session.connectionTypes.filter((t) => t.type !== 'mcp');
   const panel = h('article', { class: 'fa-card fa-card-new' });
   const show = () => {
@@ -366,7 +367,19 @@ function addConnection(app, rerender) {
       h('div', { class: 'fa-actions' }, create, button('Cancel', rerender)),
     );
   };
-  panel.append(h('h3', {}, 'Add an app connection'), h('p', { class: 'fa-muted' }, 'Slack, email or Salesforce, for notify, create record and review-request steps.'), button('Add connection', show));
+  panel.append(
+    h('h3', {}, 'Add an app connection'),
+    h('p', { class: 'fa-muted' }, 'Slack, email or Salesforce, for notify, create record and review-request steps.'),
+    button('Add connection', show),
+    h('p', { class: 'fa-muted' }, 'Any other service:'),
+    h(
+      'div',
+      { class: 'fa-actions', dataset: { panel: 'connect-picker' } },
+      button('Add MCP connection', () => pick.mcp()),
+      button('Add custom REST connector', () => pick.rest()),
+      button('Import from cURL', () => pick.curl()),
+    ),
+  );
   return panel;
 }
 
@@ -444,17 +457,35 @@ export default async function renderConnections(app, root) {
   const showRestForm = (preset = {}) => {
     setContent(restSlot, addRestForm(app, {
       preset,
-      // a connector needs actions before a workflow can use it: open its action editor
+      // a connector needs actions before a workflow can use it: open the cURL import
       onAdded: (connection) => setContent(
         restSlot,
         backNotice(),
-        restCard(app, connection, rerender, { openEditor: true }),
+        restCard(app, connection, rerender, { openEditor: 'import' }),
+      ),
+      onCancel: () => restSlot.replaceChildren(),
+    }));
+    restSlot.scrollIntoView?.({ block: 'nearest' });
+  };
+  const showCurlForm = (name = '', command = '') => {
+    setContent(restSlot, curlConnectorForm(app, {
+      name,
+      command,
+      // created with its first action: open the test panel on it
+      onAdded: (connection, actionName) => setContent(
+        restSlot,
+        backNotice(),
+        restCard(app, connection, rerender, { openTest: actionName }),
       ),
       onCancel: () => restSlot.replaceChildren(),
     }));
     restSlot.scrollIntoView?.({ block: 'nearest' });
   };
   const showForm = (preset = {}) => {
+    if (preset.type === 'curl') {
+      showCurlForm(preset.name);
+      return;
+    }
     if (preset.type === 'rest') {
       showRestForm(preset);
       return;
@@ -485,10 +516,20 @@ export default async function renderConnections(app, root) {
     h(
       'section',
       { dataset: { section: 'rest' } },
-      h('div', { class: 'fa-section-head' }, h('h2', {}, 'Custom REST connectors'), button('Add custom REST connector', () => showRestForm(), { kind: 'primary' })),
-      h('p', { class: 'fa-lead' }, 'For APIs with no MCP server, like a core system. You configure the connector and its actions by hand (or import them from cURL); no AI generates them. call_action steps run one action, the same way every time; agent steps can use the actions as tools.'),
+      h(
+        'div',
+        { class: 'fa-section-head' },
+        h('h2', {}, 'Custom REST connectors'),
+        h(
+          'div',
+          { class: 'fa-actions' },
+          button('Import from cURL', () => showCurlForm(), { kind: 'primary' }),
+          button('Add custom REST connector', () => showRestForm()),
+        ),
+      ),
+      h('p', { class: 'fa-lead' }, 'For APIs with no MCP server, like a core system. Paste one cURL command from the API\'s docs to get a connector and its first action, or set it up by hand; no AI generates them. call_action steps run one action, the same way every time; agent steps can use the actions as tools.'),
       restSlot,
-      h('div', { class: 'fa-grid fa-grid-wide' }, rest.map((c) => restCard(app, c, rerender)), suggestionsCard(app, suggestions.filter((sg) => sg.type === 'rest'), connections, showRestForm, { rest: true })),
+      h('div', { class: 'fa-grid fa-grid-wide' }, rest.map((c) => restCard(app, c, rerender)), suggestionsCard(app, suggestions.filter((sg) => sg.type === 'rest'), connections, showRestForm, { rest: true, onCurl: showCurlForm })),
       rest.length ? null : empty('No custom REST connectors yet.'),
     ),
     h(
@@ -496,7 +537,7 @@ export default async function renderConnections(app, root) {
       {},
       h('h2', {}, 'App connections'),
       h('p', { class: 'fa-lead' }, 'Fixed actions for notify, create record and review-request steps. Credentials are write-only: the gateway stores them encrypted and the app only ever sees masked values.'),
-      h('div', { class: 'fa-grid' }, apps.map((c) => connectionCard(app, c, rerender)), addConnection(app, rerender)),
+      h('div', { class: 'fa-grid' }, apps.map((c) => connectionCard(app, c, rerender)), addConnection(app, rerender, { mcp: () => showForm(), rest: () => showRestForm(), curl: () => showCurlForm() })),
     ),
     h('section', {}, h('h2', {}, 'Platform'), h('div', { class: 'fa-grid' }, llmCard(app.session.llm), engineCard(app.session.engines))),
     h(
@@ -509,10 +550,10 @@ export default async function renderConnections(app, root) {
   );
   const wanted = params.get('add');
   if (wanted !== null) {
-    const kind = params.get('kind') === 'rest' ? 'rest' : 'mcp';
-    const match = suggestions.find((sg) => sg.id === wanted && (sg.type || 'mcp') === kind);
+    const kind = ['rest', 'curl'].includes(params.get('kind')) ? params.get('kind') : 'mcp';
+    const match = kind !== 'curl' && suggestions.find((sg) => sg.id === wanted && (sg.type || 'mcp') === kind);
     const preset = match || { name: params.get('name') || '', type: kind };
     showForm(preset);
-    (kind === 'rest' ? restSlot : slot).scrollIntoView?.({ block: 'start' });
+    (kind === 'mcp' ? slot : restSlot).scrollIntoView?.({ block: 'start' });
   }
 }

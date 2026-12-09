@@ -382,6 +382,32 @@ test('a custom REST connector: actions from cURL, a masked test request, the cre
   })).status, 400);
 });
 
+test('a connector from cURL: the credential is stored only with consent, and never returned', async () => {
+  const { call, store } = await setup();
+  const command = `curl -X POST https://mocks.test/policy-admin/v1/claims/C-1/notes -H 'x-api-key: ${POLICY_ADMIN_KEY}' -H 'content-type: application/json' -d '{"text": "hello"}'`;
+  const { status, body: draft } = await call('POST', 'connections/import-curl', { command });
+  assert.equal(status, 200);
+  assert.deepEqual([draft.connector.baseUrl, draft.connector.auth, draft.connector.id], ['https://mocks.test/policy-admin/v1', { type: 'api_key', in: 'header', name: 'x-api-key' }, 'mocks']);
+  assert.deepEqual([draft.credential.found, draft.credential.masked], [true, '••••••••4321']);
+  assert.ok(!JSON.stringify(draft).includes(POLICY_ADMIN_KEY));
+  const create = (storeCredential, id) => call('POST', 'connections', {
+    type: 'rest', id, name: 'Policy Admin', baseUrl: draft.connector.baseUrl, auth: draft.connector.auth, actions: [draft.action], curl: { command, storeCredential },
+  });
+  const { status: elsewhere, body: refused } = await call('POST', 'connections', {
+    type: 'rest', id: 'elsewhere', name: 'Elsewhere', baseUrl: 'https://other.test/v1', auth: draft.connector.auth, actions: [], curl: { command, storeCredential: true },
+  });
+  assert.deepEqual([elsewhere, refused.error], [400, 'invalid_secret'], 'a credential only goes back to its own host');
+  assert.ok(!(await call('GET', 'connections')).body.connections.some((c) => c.id === 'elsewhere'));
+  const { body: without } = await create(false, 'without');
+  assert.deepEqual([without.connected, without.credential], [false, null], 'no consent: not stored');
+  const { status: created, body: withKey } = await create(true, 'with-key');
+  assert.deepEqual([created, withKey.connected, withKey.actions[0].path], [201, true, '/claims/C-1/notes']);
+  const { body: tested } = await call('POST', 'connections/with-key/test', { tool: draft.action.name, arguments: {} });
+  assert.deepEqual([tested.ok, tested.status, tested.request.headers['x-api-key']], [true, 201, '••••']);
+  const everything = JSON.stringify([withKey, tested, (await call('GET', 'connections')).body, store.toJSON()]);
+  assert.ok(!everything.includes(POLICY_ADMIN_KEY));
+});
+
 test('engines run REST actions only through the gateway, scoped to the workflow\'s steps', async () => {
   const { call, gateway, engine } = await setup();
   await connect(call);

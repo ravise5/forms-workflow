@@ -16,6 +16,9 @@
  *                                        REST: {tool: <action>, arguments} → the request (masked) and response
  *   POST   connections/{id}/actions      REST: add an action;  PUT|DELETE connections/{id}/actions/{name}
  *   POST   connections/{id}/import-curl  REST: {command} → {action, notes} (parsing only, nothing saved)
+ *   POST   connections/import-curl       {command} → a new connector's draft:
+ *                                        {connector, action, credential: {found, label, masked}, notes}
+ *                                        (then POST connections {type: 'rest', …, actions, curl: {command, storeCredential}})
  *   POST   automations/generate          {prompt, form, reviewFormUrl, generator}
  *   POST   automations/refine            {definition, instruction, form, generator} → new definition + changes
  *   POST   automations/validate          {definition, form} → errors by step, requirements
@@ -609,6 +612,10 @@ export function createAdminApi({
 
     if (resource === 'connections') {
       if (is('GET', 1)) return json(200, { connections: await connections.list() });
+      if (is('POST', 2) && id === 'import-curl') {
+        const body = await readJson(request);
+        return json(200, await connections.importCurlConnector(body.command));
+      }
       if (is('POST', 1)) {
         const body = await readJson(request);
         return json(201, await connections.create(body, user));

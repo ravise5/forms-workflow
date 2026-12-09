@@ -264,7 +264,15 @@ function callActionFields(ctx, step) {
   return [
     h('p', { class: 'fa-agent-model' }, badge('No AI', 'rules', 'Runs the same request every time'), h('span', { class: 'fa-help' }, ' The gateway makes the request with the stored credential.')),
     field('Connector', connectionSelect, rest.length ? null : 'No custom REST connectors yet: add one under Connections.'),
-    h('div', { class: 'fa-actions' }, h('a', { href: `#connections?add=&kind=rest&from=new${step.id ? `&bind=${encodeURIComponent(step.id)}` : ''}`, class: 'fa-link' }, 'Add custom REST connector')),
+    h(
+      'div',
+      { class: 'fa-actions' },
+      ['rest', 'curl'].map((kind) => h('a', {
+        href: `#connections?add=&kind=${kind}&from=new${step.id ? `&bind=${encodeURIComponent(step.id)}` : ''}`,
+        class: 'fa-link',
+        dataset: { kind },
+      }, kind === 'rest' ? 'Add custom REST connector' : 'Import from cURL')),
+    ),
     connection ? field('Action', actionSelect) : null,
     action ? h(
       'p',

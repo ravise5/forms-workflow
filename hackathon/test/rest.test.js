@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { checkResolvedHost, checkTargetUrl } from '../gateway/config.js';
 import {
-  actionTool, buildRequest, createTokenCache, executeAction, parseCurl, readAction, readRestConfig,
+  actionTool, buildRequest, createTokenCache, credentialFromCurl, executeAction, parseCurl,
+  parseCurlConnector, readAction, readRestConfig,
 } from '../gateway/rest.js';
 
 const checkUrl = (url) => checkTargetUrl(url, { allowLocal: false });
@@ -263,4 +264,74 @@ test('host names are checked after DNS', async () => {
   assert.match(await checkResolvedHost('rebind.test', async () => ['93.184.216.34', '10.0.0.7']), /private address/);
   assert.match(await checkResolvedHost('nowhere.test', async () => { throw new Error('ENOTFOUND'); }), /can't resolve/);
   assert.equal(await checkResolvedHost('api.acme.test', undefined), null, 'no resolver: name checks only');
+});
+
+const MAILTRAP = 'curl -X POST https://sandbox.api.mailtrap.io/api/send/12345 -H \'Authorization: Bearer abc\' -H \'Content-Type: application/json\' --data-raw \'{"from":{"email":"hello@example.com","name":"Mailtrap Test"},"to":[{"email":"to@example.com"}],"subject":"You are awesome!","text":"Congrats"}\'';
+const RESEND = 'curl -X POST https://api.resend.com/emails -H \'Authorization: Bearer re_xxx\' -H \'Content-Type: application/json\' -d \'{"from":"Acme <onboarding@resend.dev>","to":["delivered@resend.dev"],"subject":"hello","text":"hi"}\'';
+const TWILIO = 'curl -X POST "https://api.twilio.com/2010-04-01/Accounts/AC0123456789/Messages.json" --data-urlencode "Body=Hi there + welcome" --data-urlencode "From=+15017122661" -d "To=%2B15558675310" -u AC0123456789:twilio_auth_token_1';
+
+test('a new connector from real-world cURL commands: base URL, sign-in type, credential found (masked only)', () => {
+  const mailtrap = parseCurlConnector(MAILTRAP);
+  assert.deepEqual(mailtrap.connector, { name: 'Mailtrap', baseUrl: 'https://sandbox.api.mailtrap.io/api', auth: { type: 'bearer' } });
+  assert.deepEqual(mailtrap.credential, { found: true, label: 'Bearer token (from the Authorization header)', masked: '••••••••' });
+  assert.deepEqual([mailtrap.action.method, mailtrap.action.path, mailtrap.action.bodyEncoding], ['POST', '/send/12345', 'json']);
+  assert.deepEqual(mailtrap.action.body.to, [{ email: 'to@example.com' }]);
+  assert.ok(!JSON.stringify(mailtrap).includes('Bearer abc'), 'the token is not in the draft');
+
+  const resend = parseCurlConnector(RESEND);
+  assert.deepEqual([resend.connector.name, resend.connector.baseUrl, resend.connector.auth.type], ['Resend', 'https://api.resend.com', 'bearer']);
+  assert.deepEqual([resend.action.name, resend.action.path, resend.action.body.to], ['create_email', '/emails', ['delivered@resend.dev']]);
+  assert.ok(!JSON.stringify(resend).includes('re_xxx'));
+  assert.equal(credentialFromCurl(RESEND, { type: 'bearer' }), 're_xxx');
+
+  const twilio = parseCurlConnector(TWILIO);
+  assert.deepEqual(twilio.connector, { name: 'Twilio', baseUrl: 'https://api.twilio.com/2010-04-01', auth: { type: 'basic' } });
+  assert.deepEqual(twilio.credential, { found: true, label: 'User name and password (from -u)', masked: 'AC0123456789 / ••••' });
+  assert.equal(parseCurl(TWILIO).action.params.length, 0, 'no parameters until the user makes them');
+  assert.deepEqual([twilio.action.path, twilio.action.bodyEncoding], ['/Accounts/AC0123456789/Messages.json', 'form']);
+  assert.deepEqual(twilio.action.body, { Body: 'Hi there + welcome', From: '+15017122661', To: '+15558675310' }, 'form data stays form data');
+  assert.ok(!JSON.stringify(twilio).includes('twilio_auth_token_1'));
+  assert.deepEqual(credentialFromCurl(TWILIO, { type: 'basic' }), { username: 'AC0123456789', password: 'twilio_auth_token_1' });
+
+  const keyed = parseCurlConnector("curl 'https://api.example.com/v2/items?api_key=k-123&limit=5' -H 'X-Tenant: acme'");
+  assert.deepEqual(keyed.connector.auth, { type: 'api_key', in: 'query', name: 'api_key' });
+  assert.deepEqual(keyed.action.query, { limit: '5' });
+  const header = parseCurlConnector("curl https://api.example.com/v1/things -H 'x-api-key: k-456'");
+  assert.deepEqual([header.connector.baseUrl, header.connector.auth], ['https://api.example.com/v1', { type: 'api_key', in: 'header', name: 'x-api-key' }]);
+  assert.deepEqual(parseCurlConnector('curl https://api.example.com/v1/things -H "Authorization: Bearer $TOKEN"').credential, { found: false }, 'a placeholder isn\'t a credential');
+  assert.throws(() => parseCurlConnector('curl https://<subdomain>.zendesk.com/api/v2/tickets.json'), (e) => e.status === 400 && /isn't a URL/.test(e.message));
+});
+
+test('credentials in -G data and in the body are left out of imported actions, and masked like stored secrets', () => {
+  const NEWS = 'curl https://newsapi.org/v2/everything -G -d q=Apple -d apiKey=REALKEY1234567890';
+  const news = parseCurlConnector(NEWS);
+  assert.deepEqual([news.connector.auth, news.credential.found, news.action.query], [{ type: 'api_key', in: 'query', name: 'apiKey' }, true, { q: 'Apple' }]);
+  assert.equal(credentialFromCurl(NEWS, news.connector.auth), 'REALKEY1234567890');
+  assert.ok(!JSON.stringify(news).includes('REALKEY1234567890'));
+  const vonage = parseCurlConnector('curl -X POST https://rest.nexmo.com/sms/json -d from=Acme -d text=hi -d api_key=abcd1234 -d api_secret=s3cr3tvalue');
+  assert.deepEqual(vonage.action.body, { from: 'Acme', text: 'hi' });
+  assert.ok(vonage.notes.some((n) => /"api_secret" looks like a credential/.test(n)));
+  const mandrill = parseCurlConnector('curl -X POST https://mandrillapp.com/api/1.0/messages/send -d \'{"key": "md-secret", "message": {"text": "hi", "to": [{"email": "a@b.c"}]}}\'');
+  assert.deepEqual(mandrill.action.body, { message: { text: 'hi', to: [{ email: 'a@b.c' }] } });
+  const freshdesk = parseCurlConnector('curl -u abcdEFGH1234ijklMNOP:X https://acme.freshdesk.com/api/v2/tickets');
+  assert.equal(freshdesk.credential.masked, '••••••••MNOP / ••••', 'a key used as the user name is masked');
+  assert.ok(!JSON.stringify(freshdesk).includes('abcdEFGH'));
+  // saved actions: no fixed credentials in the body, no examples for credential-like parameters
+  const base = { name: 'send', method: 'POST', path: '/send' };
+  assert.throws(() => readAction({ ...base, body: { auth: { password: 'hunter2' } } }), /"auth.password" looks like a credential/);
+  assert.equal(readAction({ ...base, body: { password: '{{password}}' }, params: [{ name: 'password', example: 'hunter2' }] }).params[0].example, undefined);
+  assert.deepEqual(readAction({ ...base, body: { fields: { project: { key: 'PROJ' } } } }).body, { fields: { project: { key: 'PROJ' } } }, 'a nested "key" is data');
+});
+
+test('form-encoded actions send application/x-www-form-urlencoded', async () => {
+  const { action } = parseCurl(TWILIO, { baseUrl: 'https://api.twilio.com/2010-04-01', auth: { type: 'basic' } });
+  const twilio = readAction(action, { auth: { type: 'basic' } });
+  const request = buildRequest(readRestConfig({ baseUrl: 'https://api.twilio.com/2010-04-01', auth: { type: 'basic' } }), twilio, {});
+  assert.equal(request.headers['content-type'], 'application/x-www-form-urlencoded');
+  assert.equal(request.body, 'Body=Hi+there+%2B+welcome&From=%2B15017122661&To=%2B15558675310');
+  assert.throws(() => readAction({ ...action, body: { nested: { a: 1 } } }), /form-encoded body/);
+  const withExample = readAction({
+    name: 'send', method: 'POST', path: '/send', body: '{"to": "{{to}}"}', params: [{ name: 'to', example: 'to@example.com' }],
+  });
+  assert.deepEqual(actionTool(withExample).inputSchema.properties.to, { type: 'string', examples: ['to@example.com'] });
 });

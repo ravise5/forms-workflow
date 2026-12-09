@@ -3,8 +3,11 @@
 // test an action: the app shows the exact request the gateway made (credentials masked) and the
 // response. Credentials are write-only: they go to the gateway and are only ever shown masked.
 import {
-  badge, busy, button, definitionList, details, field, formatDate, h, jsonBlock, setContent,
+  badge, busy, button, definitionList, field, formatDate, h, jsonBlock, setContent,
 } from '../dom.js';
+import {
+  literals, makeParameter, previewRequest, suggestName,
+} from './curl-params.js';
 
 export const REST_AUTH = [
   ['none', 'None'],
@@ -184,15 +187,89 @@ function restCredentialForm(app, connection, onDone) {
 
 const PLACEHOLDER = /\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g;
 
-/** Editor for one action: by hand, or prefilled from a cURL command. */
-export function actionEditor(app, connection, { action, onSaved, onCancel }) {
+function showExample(value) {
+  if (value === undefined) return '';
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+function readExample(text) {
+  const raw = text.trim();
+  if (!raw) return undefined;
+  if (/^(-?\d+(\.\d+)?|true|false|null|\[.*\]|\{.*\})$/s.test(raw)) {
+    try {
+      return JSON.parse(raw);
+    } catch (e) {
+      // plain text
+    }
+  }
+  return raw;
+}
+
+/**
+ * Editor for one action: by hand, or prefilled from a cURL command, with clickable values to turn
+ * into parameters and a live preview of the request.
+ * @param {Object} options - {action (to edit), draft (to start from), importing (show the cURL
+ *   box), onSaved, onCancel, onSubmit (instead of saving to the connector), submitLabel,
+ *   baseUrl() (for a connector that isn't saved yet)}
+ */
+export function actionEditor(app, connection, {
+  action, draft: initial, importing = false, onSaved, onCancel, onSubmit, submitLabel, baseUrl,
+}) {
   const editing = Boolean(action);
+  const base = () => (baseUrl ? baseUrl() : connection.baseUrl);
   const slot = h('div', { class: 'fa-action-editor-body' });
+  const chips = h('div', { class: 'fa-make-params', dataset: { panel: 'make-params' } });
+  const preview = h('pre', { class: 'fa-json fa-request-live', dataset: { panel: 'request-preview' } });
   const curl = h('textarea', {
-    rows: 3, class: 'fa-code', spellcheck: 'false', placeholder: `curl ${connection.baseUrl}/items/{id} -H 'x-api-key: …'`,
+    rows: 4, class: 'fa-code', spellcheck: 'false', placeholder: `curl ${base()}/items/{id} -H 'x-api-key: …'`, 'aria-label': 'cURL command',
   });
   const importNotes = h('div', {});
   let read = () => ({});
+  let refreshTimer = null;
+  const refresh = () => {
+    let current;
+    try {
+      current = read();
+    } catch (e) {
+      preview.textContent = e.message;
+      return;
+    }
+    preview.textContent = previewRequest(base(), current);
+    const items = literals(current);
+    setContent(
+      chips,
+      items.length ? [
+        h('p', { class: 'fa-help' }, 'Values from the example request. Click one to make it a parameter that a workflow step (or an agent) fills in:'),
+        h('div', { class: 'fa-chips' }, items.map((item) => h('button', {
+          type: 'button',
+          class: 'fa-value-chip',
+          title: 'Make this a parameter',
+          dataset: { literal: item.id },
+          onClick: () => {
+            const taken = (current.params || []).map((p) => p.name);
+            // eslint-disable-next-line no-alert
+            const name = window.prompt(`Name of the parameter for ${item.label}`, suggestName(item, taken));
+            if (!name) return;
+            if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name.trim())) {
+              app.toast('A parameter name is letters, digits and _, starting with a letter', 'negative');
+              return;
+            }
+            // eslint-disable-next-line no-use-before-define
+            fill(makeParameter(read(), item, name.trim()));
+          },
+        }, item.label, h('span', { class: 'fa-chip-action' }, ' → {{…}}')))),
+      ] : null,
+    );
+  };
+  const scheduleRefresh = () => {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(refresh, 150);
+  };
+  slot.addEventListener('input', scheduleRefresh);
+  slot.addEventListener('change', scheduleRefresh);
+  slot.addEventListener('click', (e) => {
+    if (e.target.closest('.fa-icon-button, button')) scheduleRefresh();
+  });
   const fill = (draft = {}) => {
     const name = h('input', { value: draft.name || '', placeholder: 'e.g. get_policy', dataset: { field: 'name' } });
     const description = h('input', { value: draft.description || '', placeholder: 'What it does (agents read this)', dataset: { field: 'description' } });
@@ -204,11 +281,23 @@ export function actionEditor(app, connection, { action, onSaved, onCancel }) {
     const headers = pairRows(draft.headers, {
       keyLabel: 'Header', valueLabel: 'Value', keyPlaceholder: 'name', valuePlaceholder: 'value or {{param}}',
     });
+    const encoding = h(
+      'select',
+      { value: draft.bodyEncoding === 'form' ? 'form' : 'json', dataset: { field: 'bodyEncoding' }, 'aria-label': 'Body encoding' },
+      h('option', { value: 'json' }, 'JSON'),
+      h('option', { value: 'form' }, 'Form fields (x-www-form-urlencoded)'),
+    );
     const body = h('textarea', {
-      rows: 6, class: 'fa-code', spellcheck: 'false', placeholder: '{"text": "{{text}}"}', dataset: { field: 'body' },
+      rows: 7, class: 'fa-code', spellcheck: 'false', placeholder: '{"text": "{{text}}"}', dataset: { field: 'body' },
     });
     body.value = draft.body === undefined ? '' : JSON.stringify(draft.body, null, 2);
-    const bodyField = field('JSON body template', body, 'Use "{{param}}" in strings; a whole "{{param}}" keeps the value\'s type.');
+    const bodyField = h(
+      'div',
+      { class: 'fa-field' },
+      h('div', { class: 'fa-field-row fa-body-head' }, h('label', {}, 'Body'), encoding),
+      body,
+      h('p', { class: 'fa-help' }, 'JSON: use "{{param}}" in strings; a whole "{{param}}" keeps the value\'s type. Form fields: a JSON object of field → value, sent as application/x-www-form-urlencoded (Twilio and Mailgun style).'),
+    );
     const syncBody = () => { bodyField.hidden = method.value === 'GET'; };
     method.addEventListener('change', syncBody);
     syncBody();
@@ -222,6 +311,9 @@ export function actionEditor(app, connection, { action, onSaved, onCancel }) {
         h('select', { value: p.type || 'string', 'aria-label': 'Type' }, PARAM_TYPES.map((t) => h('option', { value: t }, t))),
         h('label', { class: 'fa-check' }, required, ' required'),
         h('input', { value: p.description || '', placeholder: 'description', 'aria-label': 'Description' }),
+        h('input', {
+          value: showExample(p.example), placeholder: 'example', 'aria-label': 'Example', class: 'fa-param-example',
+        }),
         h('button', {
           type: 'button', class: 'fa-icon-button', 'aria-label': 'Remove parameter', onClick: () => row.remove(),
         }, '×'),
@@ -230,12 +322,14 @@ export function actionEditor(app, connection, { action, onSaved, onCancel }) {
     };
     (draft.params || []).forEach(addParam);
     const readParams = () => [...params.children].map((row) => {
-      const [paramName, , paramDescription] = row.querySelectorAll('input');
+      const [paramName, , paramDescription, example] = row.querySelectorAll('input');
+      const value = readExample(example.value);
       return {
         name: paramName.value.trim(),
         type: row.querySelector('select').value,
         required: row.querySelector('input[type="checkbox"]').checked,
         description: paramDescription.value,
+        ...(value !== undefined && { example: value }),
       };
     }).filter((p) => p.name);
     const detect = button('Find {{parameters}}', () => {
@@ -266,6 +360,7 @@ export function actionEditor(app, connection, { action, onSaved, onCancel }) {
         query: query.read(),
         headers: headers.read(),
         ...(parsedBody !== undefined && { body: parsedBody }),
+        bodyEncoding: encoding.value,
         params: readParams(),
         response: { fields: mapping.read() },
         successStatus: success.value.split(/[\s,]+/).filter(Boolean).map(Number),
@@ -279,55 +374,198 @@ export function actionEditor(app, connection, { action, onSaved, onCancel }) {
         'div',
         { class: 'fa-request-line' },
         field('Method', method),
-        field('Path', path, `Relative to ${connection.baseUrl}. Placeholders like {{policyNumber}} are filled from the parameters, encoded.`),
+        field('Path', path, `Relative to ${base()}. Placeholders like {{policyNumber}} are filled from the parameters, encoded.`),
       ),
       h('div', { class: 'fa-field' }, h('label', {}, 'Query parameters'), query.el),
       h('div', { class: 'fa-field' }, h('label', {}, 'Headers'), headers.el),
       bodyField,
-      h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Parameters'), h('p', { class: 'fa-help' }, 'The inputs a workflow step (or an agent) gives this action.'), params, h('div', { class: 'fa-actions' }, button('+ Parameter', () => addParam()), detect)),
+      h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Parameters'), h('p', { class: 'fa-help' }, 'The inputs a workflow step (or an agent) gives this action. The example is used in tests and shown to agents.'), params, h('div', { class: 'fa-actions' }, button('+ Parameter', () => addParam()), detect)),
       h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Response'), h('p', { class: 'fa-help' }, 'Pick output fields by path. Without any, the response body\'s fields are the output. httpStatus is always added.'), mapping.el, h('div', { class: 'fa-field-row' }, field('Success status codes', success), field('Idempotency header', idempotency, 'Retries for POST and PATCH only happen when this is set.'))),
     );
+    refresh();
   };
-  fill(action || {});
-  const importButton = button('Import', null);
+  fill(initial || action || {});
+  const importBox = h(
+    'div',
+    { class: 'fa-curl-box', dataset: { panel: 'curl-import' }, hidden: !importing },
+    h('label', {}, 'Paste a cURL command from the API\'s docs'),
+    h('p', { class: 'fa-help' }, 'It\'s read, not sent. Credentials in it are left out of the action. {id}, {{id}} and :id become parameters.'),
+    curl,
+  );
+  const importButton = button('Import', null, { kind: 'primary' });
+  importBox.append(h('div', { class: 'fa-actions' }, importButton));
   importButton.addEventListener('click', busy(importButton, async () => {
     const { action: draft, notes } = await app.api.post(`connections/${connection.id}/import-curl`, { command: curl.value });
     fill(draft);
+    importBox.hidden = true;
     setContent(importNotes, h(
       'div',
       { class: 'fa-notice', dataset: { imported: draft.name } },
-      `Imported ${draft.method} ${draft.path}. Check the parameters and response, then save.`,
+      `Imported ${draft.method} ${draft.path}. Turn the values you want to fill in into parameters, check the response, then save.`,
       notes.length ? h('ul', { class: 'fa-notes' }, notes.map((n) => h('li', {}, n))) : null,
     ));
   }, app));
-  const save = button(editing ? 'Save action' : 'Add action', null, { kind: 'primary' });
+  const save = button(submitLabel || (editing ? 'Save action' : 'Add action'), null, { kind: 'primary' });
   save.addEventListener('click', busy(save, async () => {
     const body = read();
+    if (onSubmit) {
+      await onSubmit(body);
+      return;
+    }
     const updated = editing
       ? await app.api.put(`connections/${connection.id}/actions/${encodeURIComponent(action.name)}`, body)
       : await app.api.post(`connections/${connection.id}/actions`, body);
     app.toast(`${connection.name}: action ${body.name} saved.`);
     onSaved(updated, body.name);
   }, app));
-  const curlPanel = details(
-    'Import from cURL',
-    h('p', { class: 'fa-help' }, 'Paste a request from the API\'s docs. It\'s parsed, not sent; credentials in it are left out. {id}, {{id}} and :id become parameters.'),
-    curl,
-    h('div', { class: 'fa-actions' }, importButton),
-  );
-  curlPanel.open = !editing;
-  return h(
+  const showImport = connection.id && !onSubmit
+    ? button('Import from cURL', () => {
+      importBox.hidden = false;
+      curl.focus();
+    }) : null;
+  const el = h(
     'div',
     { class: 'fa-inline-form fa-action-editor', dataset: { panel: 'rest-action' } },
-    h('h4', {}, editing ? `Edit ${action.name}` : 'New action'),
-    curlPanel,
+    h('div', { class: 'fa-section-head' }, h('h4', {}, editing ? `Edit ${action.name}` : 'New action'), importing ? null : showImport),
+    importBox,
     importNotes,
     slot,
-    h('div', { class: 'fa-actions' }, save, button('Cancel', onCancel)),
+    chips,
+    h('div', { class: 'fa-field' }, h('label', {}, 'Request preview'), h('p', { class: 'fa-help' }, 'What this action sends, with {{parameters}} still in place. The connector adds the credential.'), preview),
+    h('div', { class: 'fa-actions' }, save, onCancel ? button('Cancel', onCancel) : null),
   );
+  el.readAction = () => read();
+  el.fillAction = (draft) => fill(draft);
+  return el;
+}
+
+const CURL_AUTH = REST_AUTH.filter(([v]) => v !== 'oauth2');
+
+/**
+ * A new connector from one pasted cURL command: base URL, sign-in type and first action are read
+ * from it (parsing only, nothing is sent). A credential in the command is only stored when the
+ * user ticks "Store this credential"; it's never put in the action.
+ */
+export function curlConnectorForm(app, {
+  name: presetName = '', command: presetCommand = '', onAdded, onCancel,
+}) {
+  const card = h('article', { class: 'fa-card fa-card-wide', dataset: { panel: 'curl-connector' } });
+  const command = h('textarea', {
+    rows: 6,
+    class: 'fa-code',
+    spellcheck: 'false',
+    'aria-label': 'cURL command',
+    placeholder: "curl -X POST https://api.example.com/v1/messages -H 'Authorization: Bearer …' -H 'Content-Type: application/json' -d '{\"to\": \"…\"}'",
+  });
+  command.value = presetCommand;
+  const intro = h('p', { class: 'fa-muted' }, `${presetName ? `Connect ${presetName}: ` : ''}paste a request from the API's docs or Postman ("Copy as cURL"). It's read here, not sent. You get a connector (base URL and sign-in) and its first action, then pick which values to fill in per run.`);
+  const read = button('Read command', null, { kind: 'primary' });
+  const showPaste = () => setContent(
+    card,
+    h('h3', {}, presetName ? `Import ${presetName} from cURL` : 'New connector from cURL'),
+    intro,
+    field('cURL command', command),
+    h('div', { class: 'fa-actions' }, read, button('Cancel', onCancel)),
+  );
+  // eslint-disable-next-line no-use-before-define
+  read.addEventListener('click', busy(read, async () => showDraft(await app.api.post('connections/import-curl', { command: command.value })), app));
+
+  function showDraft(draft) {
+    const name = h('input', { value: presetName || draft.connector.name, dataset: { field: 'connector-name' } });
+    const id = h('input', { placeholder: draft.connector.id ? `from the name, e.g. ${draft.connector.id}` : 'from the name' });
+    const baseUrl = h('input', { type: 'url', value: draft.connector.baseUrl, dataset: { field: 'base-url' } });
+    const authType = h('select', { value: draft.connector.auth.type }, CURL_AUTH.map(([v, label]) => h('option', { value: v }, label)));
+    const keyIn = h('select', { value: draft.connector.auth.in || 'header' }, h('option', { value: 'header' }, 'Header'), h('option', { value: 'query' }, 'Query parameter'));
+    const keyName = h('input', { value: draft.connector.auth.name || 'x-api-key' });
+    const apiKeyFields = h('div', { class: 'fa-field-row' }, field('Send the key in', keyIn), field('Name', keyName));
+    const store = h('input', { type: 'checkbox', dataset: { field: 'store-credential' } });
+    const { found } = draft.credential;
+    const credentialBox = h('div', { class: 'fa-credential-found', dataset: { panel: 'credential-found' } });
+    const sync = () => {
+      apiKeyFields.hidden = authType.value !== 'api_key';
+      // consent is given for the credential shown; a hidden box can't stay ticked
+      store.checked = false;
+      if (authType.value === 'none') setContent(credentialBox, null);
+      else if (found && authType.value === draft.connector.auth.type) {
+        setContent(
+          credentialBox,
+          h('p', {}, 'The command contains a credential: ', h('strong', {}, draft.credential.label), ' ', h('code', { class: 'fa-masked' }, draft.credential.masked)),
+          h('label', { class: 'fa-check' }, store, ' Store this credential (encrypted on the gateway, never shown again)'),
+          h('p', { class: 'fa-help' }, 'It\'s never put in the action, the workflow or the logs. Leave this unticked to drop it and add the credential later with Connect.'),
+        );
+      } else {
+        setContent(credentialBox, h('p', { class: 'fa-help' }, 'No credential for this sign-in type in the command. Add it after creating the connector (Connect).'));
+      }
+    };
+    authType.addEventListener('change', sync);
+    sync();
+    const authOf = () => (authType.value === 'api_key'
+      ? { type: 'api_key', in: keyIn.value, name: keyName.value.trim() }
+      : { type: authType.value });
+    let previousBase = baseUrl.value.trim().replace(/\/+$/, '');
+    const draftConnection = { name: name.value, baseUrl: previousBase, auth: draft.connector.auth };
+    const editor = actionEditor(app, draftConnection, {
+      draft: draft.action,
+      baseUrl: () => baseUrl.value.trim().replace(/\/+$/, ''),
+      submitLabel: 'Create connector and action',
+      onSubmit: async (action) => {
+        const auth = authOf();
+        const connection = await app.api.post('connections', {
+          type: 'rest',
+          name: name.value,
+          ...(id.value.trim() && { id: id.value.trim() }),
+          baseUrl: baseUrl.value.trim(),
+          auth,
+          defaultHeaders: {},
+          mock: /^http:\/\/(localhost|127\.0\.0\.1)/.test(baseUrl.value),
+          actions: [action],
+          curl: {
+            command: command.value,
+            storeCredential: credentialBox.contains(store) && store.checked,
+          },
+        });
+        app.toast(`${connection.name} added with the action ${action.name}.${connection.connected ? ' Send a test request.' : ''}`);
+        onAdded(connection, action.name);
+      },
+    });
+    // keep the action's full URL when the base URL is edited: https://h/v1 + /a/b ⇄ https://h + /v1/a/b
+    baseUrl.addEventListener('change', () => {
+      const next = baseUrl.value.trim().replace(/\/+$/, '');
+      const current = editor.readAction();
+      const full = `${previousBase}${current.path}`;
+      if (next && full.startsWith(next)) {
+        editor.fillAction({ ...current, path: full.slice(next.length) || '/' });
+        previousBase = next;
+      } else {
+        baseUrl.value = previousBase;
+        app.toast('The base URL must be the start of the request\'s URL', 'negative');
+      }
+    });
+    setContent(
+      card,
+      h('h3', {}, presetName ? `Import ${presetName} from cURL` : 'New connector from cURL'),
+      draft.notes.length ? h('ul', { class: 'fa-notes' }, draft.notes.map((n) => h('li', {}, n))) : null,
+      h('h4', {}, 'Connector'),
+      h(
+        'div',
+        { class: 'fa-form-grid' },
+        field('Name', name),
+        field('Id (optional)', id),
+        field('Base URL', baseUrl, 'Every action\'s path is relative to it; requests can\'t leave it. Edit it if the API\'s common prefix is longer or shorter.'),
+        field('Sign-in', authType, 'Read from the command. Change it if it\'s wrong.'),
+        apiKeyFields,
+      ),
+      credentialBox,
+      editor,
+      h('div', { class: 'fa-actions' }, button('Start again', showPaste), button('Cancel', onCancel)),
+    );
+  }
+  showPaste();
+  return card;
 }
 
 function sampleValue(param) {
+  if (param.example !== undefined) return showExample(param.example);
   if (Object.hasOwn(SAMPLES, param.name)) return SAMPLES[param.name];
   return { number: '0', integer: '0', boolean: 'false' }[param.type] ?? '';
 }
@@ -374,7 +612,9 @@ export function restTestPanel(app, connection, { actionName, onClose }) {
     const action = actions.find((a) => a.name === select.value);
     controls = (action?.params || []).map((p) => {
       const input = ['array', 'object'].includes(p.type)
-        ? h('textarea', { rows: 2, class: 'fa-code', dataset: { param: p.name } })
+        ? h('textarea', {
+          rows: 2, class: 'fa-code', dataset: { param: p.name }, value: sampleValue(p),
+        })
         : h('input', { value: sampleValue(p), dataset: { param: p.name } });
       return { p, input, el: field(`${p.name}${p.required ? '' : ' (optional)'}`, input, p.description || p.type) };
     });
@@ -412,15 +652,16 @@ export function restTestPanel(app, connection, { actionName, onClose }) {
 }
 
 /** A custom REST connector: settings, actions, test panel. */
-export function restCard(app, connection, rerender, { openEditor = false } = {}) {
+export function restCard(app, connection, rerender, { openEditor = false, openTest = null } = {}) {
   const card = h('article', { class: 'fa-card fa-card-wide fa-card-rest', dataset: { connection: connection.id, type: 'rest' } });
   const render = (mode = null, arg = null) => {
     let panel = null;
     if (mode === 'test') panel = restTestPanel(app, connection, { actionName: arg, onClose: () => render() });
     if (mode === 'credential') panel = restCredentialForm(app, connection, rerender);
-    if (mode === 'action') {
+    if (mode === 'action' || mode === 'import') {
       panel = actionEditor(app, connection, {
         action: arg,
+        importing: mode === 'import',
         onSaved: (updated) => {
           Object.assign(connection, updated);
           render();
@@ -485,17 +726,20 @@ export function restCard(app, connection, rerender, { openEditor = false } = {})
             type: 'button', class: 'fa-icon-button', 'aria-label': `Delete ${a.name}`, onClick: () => removeAction(a),
           }, '×'),
         ),
-      ))) : h('p', { class: 'fa-muted' }, 'No actions yet. Add one by hand or import it from a cURL command.'),
+      ))) : h('p', { class: 'fa-muted' }, 'No actions yet. Add one by hand, or paste a cURL command from the API\'s docs (Import from cURL).'),
       panel || h(
         'div',
         { class: 'fa-actions' },
         button('+ Add action', () => render('action'), { kind: actions.length ? 'secondary' : 'primary' }),
+        button('Import from cURL', () => render('import')),
         actions.length ? button('Test an action', () => render('test')) : null,
         connection.auth?.type !== 'none' ? button(connection.connected ? 'Replace credential' : 'Connect', () => render('credential')) : null,
         remove,
       ),
     );
   };
-  render(openEditor ? 'action' : null);
+  if (openTest) render('test', openTest);
+  else if (openEditor) render(openEditor === 'import' ? 'import' : 'action');
+  else render();
   return card;
 }

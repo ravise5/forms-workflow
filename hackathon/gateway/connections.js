@@ -17,7 +17,8 @@ import { connectMcp } from '../lib/mcp-client.js';
 import { own } from '../lib/own.js';
 import { HttpError, iso, isPlainObject } from './http.js';
 import {
-  actionTool, createTokenCache, executeAction, parseCurl, readAction, readActions, readRestConfig,
+  actionTool, createTokenCache, credentialFromCurl, curlOrigin, executeAction, parseCurl, parseCurlConnector, readAction,
+  readActions, readRestConfig,
 } from './rest.js';
 
 const sanitize = (text, max = 4000) => String(text ?? '').slice(0, max);
@@ -276,9 +277,24 @@ export function createConnections({
   /**
    * Creates a custom REST connector.
    * @param {Object} body - {id?, name, description?, baseUrl, auth, defaultHeaders?, timeoutMs?,
-   *   actions?, credential?, mock?}
+   *   actions?, credential?, mock?, curl?: {command, storeCredential}}. With `curl` and
+   *   storeCredential: true, the credential is taken from the command (the user agreed to store
+   *   it); it's never put in the action, returned or logged.
    */
   async function createRest(body, user) {
+    if (body.curl !== undefined) {
+      if (!isPlainObject(body.curl) || typeof body.curl.command !== 'string') throw new HttpError(400, 'invalid_body', 'curl must be {command, storeCredential}');
+      if (body.curl.storeCredential === true && !body.credential) {
+        const { auth, baseUrl } = readRestConfig({ baseUrl: body.baseUrl, auth: body.auth });
+        // a credential only ever goes back to the host it was written for
+        if (curlOrigin(body.curl.command) !== new URL(baseUrl).origin) {
+          throw new HttpError(400, 'invalid_secret', `The credential in the cURL command is for ${curlOrigin(body.curl.command)}, not ${new URL(baseUrl).origin}: it wasn't stored`);
+        }
+        const found = auth.type === 'none' ? null : credentialFromCurl(body.curl.command, auth);
+        if (!found) throw new HttpError(400, 'invalid_secret', 'No credential for this sign-in type was found in the cURL command');
+        return createRest({ ...body, curl: undefined, credential: found }, user);
+      }
+    }
     if (typeof body.name !== 'string' || !body.name.trim() || body.name.length > 120) {
       throw new HttpError(400, 'invalid_body', 'name is required (max 120 characters)');
     }
@@ -654,6 +670,16 @@ export function createConnections({
       const record = await load(id, 'rest');
       if (!(record.actions || []).some((a) => a.name === name)) throw new HttpError(404, 'action_not_found', `No action "${name}"`);
       return present(await store.update(key(id), (r) => ({ ...r, actions: r.actions.filter((a) => a.name !== name) })));
+    },
+
+    /** A new connector from a cURL command: settings, first action, the credential found (masked only). */
+    async importCurlConnector(command) {
+      if (typeof command !== 'string' || !command.trim() || command.length > 20000) throw new HttpError(400, 'invalid_body', 'Paste a cURL command');
+      const draft = parseCurlConnector(command);
+      const blocked = checkUrl(draft.connector.baseUrl);
+      if (blocked) draft.notes.unshift(`The base URL would be refused: ${blocked}`);
+      const id = slug(draft.connector.name);
+      return { ...draft, connector: { ...draft.connector, id: (await store.get(key(id))) ? '' : id } };
     },
 
     /** Reads a cURL command into an action draft (parsing only). */

@@ -21,11 +21,14 @@ export const SECRET_KINDS = {
   'oauth-client': { label: 'OAuth client credentials', show: 'clientId' },
 };
 
-function mask(plain, kind) {
+/** How a stored secret is shown: never in full. */
+export function maskCredential(plain, kind) {
   if (SECRET_KINDS[kind].show) {
     try {
-      const value = JSON.parse(plain)[SECRET_KINDS[kind].show];
-      const shown = String(value ?? '');
+      const parsed = JSON.parse(plain);
+      const shown = String(parsed[SECRET_KINDS[kind].show] ?? '');
+      // `-u APIKEY:X` (Freshdesk, BambooHR, Toggl): the user name is the secret
+      if (kind === 'basic' && String(parsed.password ?? '').length <= 1) return `${maskSecret(shown)} / ••••`;
       return `${shown.length > 12 ? `${shown.slice(0, 4)}…${shown.slice(-4)}` : shown} / ••••`;
     } catch (e) {
       return '••••••••';
@@ -79,7 +82,7 @@ export async function createSecretStore({ store, masterKey, now = () => Date.now
         name,
         kind,
         owner,
-        masked: mask(plain, kind),
+        masked: maskCredential(plain, kind),
         createdAt: at,
         updatedAt: at,
         updatedBy: user || null,
@@ -97,7 +100,7 @@ export async function createSecretStore({ store, masterKey, now = () => Date.now
       const updated = await store.update(key(id), (r) => ({
         ...r,
         enc,
-        masked: mask(plain, r.kind),
+        masked: maskCredential(plain, r.kind),
         updatedAt: iso(now()),
         updatedBy: user || null,
       }));

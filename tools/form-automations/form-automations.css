@@ -1417,6 +1417,10 @@ button.fa-node-selected:hover {
     gap: 8px;
 }
 
+.fa-field-row[hidden] {
+    display: none;
+}
+
 .fa-condition-intro {
     margin: 0 0 4px;
 }
@@ -2252,7 +2256,7 @@ button.fa-node-selected:hover {
 
 .fa-param-row {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 100px auto minmax(0, 1.4fr) auto;
+    grid-template-columns: minmax(0, 1fr) 100px auto minmax(0, 1.4fr) minmax(0, 1fr) auto;
     gap: 6px;
     align-items: center;
 }
@@ -2364,6 +2368,93 @@ button.fa-node-selected:hover {
     flex-wrap: wrap;
     gap: 6px;
     align-items: center;
+}
+
+/* Import from cURL: the paste box, the credential found, "make parameter" chips, live preview */
+.fa-curl-box {
+    margin: 0 0 12px;
+    padding: 12px;
+    background: var(--fa-info-bg);
+    border: 1px dashed var(--fa-info);
+    border-radius: 8px;
+}
+
+.fa-credential-found {
+    margin: 8px 0 12px;
+}
+
+.fa-credential-found:not(:empty) {
+    padding: 10px 12px;
+    background: var(--fa-notice-bg);
+    border-left: 3px solid var(--fa-notice);
+    border-radius: 4px;
+}
+
+.fa-credential-found p {
+    margin: 0 0 6px;
+}
+
+.fa-body-head {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.fa-main .fa-body-head select {
+    width: auto;
+}
+
+.fa-make-params {
+    margin: 12px 0;
+}
+
+.fa-make-params .fa-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.fa-main .fa-value-chip {
+    display: inline-flex;
+    gap: 4px;
+    align-items: center;
+    max-width: 100%;
+    padding: 3px 10px;
+    font-family: "Source Code Pro", ui-monospace, monospace;
+    font-size: 12px;
+    color: var(--fa-text);
+    background: var(--fa-surface);
+    border: 1px solid var(--fa-border);
+    border-radius: 999px;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+    transition: border-color 0.15s, background-color 0.15s;
+}
+
+.fa-main .fa-value-chip:hover,
+.fa-main .fa-value-chip:focus-visible {
+    background: var(--fa-info-bg);
+    border-color: var(--fa-blue);
+}
+
+.fa-chip-action {
+    color: var(--fa-blue);
+    white-space: nowrap;
+}
+
+.fa-main .fa-request-live {
+    max-height: 260px;
+    margin: 0;
+    white-space: pre-wrap;
+    overflow: auto;
+    overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .fa-main .fa-value-chip {
+        transition: none;
+    }
 }
 
 @media (width <= 800px) {

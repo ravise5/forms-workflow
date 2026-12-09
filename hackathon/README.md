@@ -108,7 +108,7 @@ Experience Workspace, it uses the SDK's IMS token and lists forms through the DA
 |---|---|
 | **Automations** (`#automations`) | List: form, status, generator, run counts and success rate. Detail: the workflow as a read-only diagram (click a step for its settings), field mapping, requirements, recent runs; **Edit workflow**, **Pause** / **Activate**, **Continue setup** for drafts. The pre-configured automation is read-only. |
 | **New automation** (`#new`) | The wizard below. |
-| **Connections** (`#connections`) | Shared by all automations and connected once by an admin. **MCP servers**: add one by URL (Streamable HTTP) with no auth, a Bearer token or custom headers; its tools are discovered (`tools/list`) and shown as chips; **Test a tool** with sample arguments (called through the gateway); **Refresh tools**, **Replace credential**, **Remove** (refused while an automation uses it). "Ready to connect" offers the local mock MCP servers (HubSpot, Slack, Email, Salesforce). **Custom REST connectors**: base URL, auth and actions defined by hand or imported from cURL, with a test panel that shows the masked request ([below](#custom-rest-connectors-and-call_action-steps)); "Ready to connect" offers the mock Acme Policy Admin API with its sample cURL commands. **App connections**: the fixed Slack, Email and Salesforce connectors used by `notify`, `create_record` and review requests. "Platform" shows the LLM provider and the workflow engine. "Stored secrets" lists everything the gateway holds, masked, with its owner. |
+| **Connections** (`#connections`) | Shared by all automations and connected once by an admin. **MCP servers**: add one by URL (Streamable HTTP) with no auth, a Bearer token or custom headers; its tools are discovered (`tools/list`) and shown as chips; **Test a tool** with sample arguments (called through the gateway); **Refresh tools**, **Replace credential**, **Remove** (refused while an automation uses it). "Ready to connect" offers the local mock MCP servers (HubSpot, Slack, Email, Salesforce). **Custom REST connectors**: base URL, auth and actions defined by hand or imported from cURL, with a test panel that shows the masked request ([below](#custom-rest-connectors-and-call_action-steps)); **Import from cURL** creates a connector and its first action from one pasted command ([below](#import-from-curl)); "Ready to connect" offers the mock Acme Policy Admin API with its sample cURL commands. The "Add an app connection" card also lists **Add MCP connection**, **Add custom REST connector** and **Import from cURL** for any other service. **App connections**: the fixed Slack, Email and Salesforce connectors used by `notify`, `create_record` and review requests. "Platform" shows the LLM provider and the workflow engine. "Stored secrets" lists everything the gateway holds, masked, with its owner. |
 | **Runs** (`#runs`) | Every submission, filterable by automation. Detail: the run on the workflow diagram ([below](#workflow-diagram-editor-refine-and-validation)), status history, delivery, step log, gateway calls, the related review submission, submitted data and outputs. Updates live. |
 
 The **New automation** wizard:
@@ -269,14 +269,17 @@ No AI generates or runs them.
 - **Actions**, each with:
   - a name, description and method;
   - a path relative to the base URL with `{{param}}` placeholders, plus query parameters,
-    headers and a JSON body template (a whole `"{{param}}"` keeps the value's type);
-  - declared parameters (name, type, required, description);
+    headers and a body template (a whole `"{{param}}"` keeps the value's type), sent as JSON or
+    as form fields (`application/x-www-form-urlencoded`, Twilio and Mailgun style);
+  - declared parameters (name, type, required, description, example);
   - a response mapping (output field → path such as `terms.deductible` or `drivers[0].name`;
     without one, the body's fields), and success status codes (default: any 2xx);
   - an optional idempotency header.
-- **Import from cURL**: paste a request from the API's docs. Method, path, query, headers and JSON
-  body are read; `{id}`, `{{id}}` and `:id` become parameters. The credential in it (an
-  `Authorization`, API key or cookie header, `-u`) is left out with a note.
+- **Import from cURL**: paste a request from the API's docs. Method, path, query, headers and body
+  (JSON or form fields) are read; `{id}`, `{{id}}` and `:id` become parameters. The credential in
+  it (an `Authorization`, API key or cookie header, `-u`) is left out of the action with a note. A
+  pasted command can also create the whole connector, and literal values can be turned into
+  parameters with one click ([Import from cURL](#import-from-curl)).
 - **Test panel**: enter sample inputs and **Send test request**. The app shows the exact request
   the gateway sent (method, URL, headers, body; credentials as `••••`), the response status,
   duration, attempts and body, and the output later steps get. Test requests carry
@@ -322,15 +325,17 @@ No AI generates or runs them.
   - The LLM generator gets each connector's actions (request line, parameters, returns). It is told
     to use `call_action` for one specific operation and an agent step when judgment is needed. Its
     references and required inputs are checked.
-- **"X isn't connected"** offers **Connect with MCP** or **Add custom REST connector**, each opening
-  Connections with the form prefilled; the step stays in the workflow as a placeholder and is
+- **"X isn't connected"** offers **Connect with MCP**, **Add custom REST connector** or **Import
+  from cURL**, each opening Connections with the form prefilled; the step stays in the workflow as a placeholder and is
   connected in place ([below](#placeholders-for-services-that-arent-connected)).
 
 **In the app**
 
-- **Connections → Custom REST connectors**: connector cards with their actions (method, path,
-  **Test**, **Edit**, delete), **+ Add action** (with **Import from cURL**), **Test an action**,
-  **Replace credential**, **Remove**.
+- **Connections → Custom REST connectors**: **Import from cURL** and **Add custom REST connector**
+  in the section header; connector cards with their actions (method, path, **Test**, **Edit**,
+  delete), **+ Add action**, **Import from cURL**, **Test an action**, **Replace credential**,
+  **Remove**. The action editor shows the values you can make parameters and a live request
+  preview.
 - **Diagram**: a `call_action` node shows **REST action**, **no AI** and the request line (`GET
   /policies/{{policyNumber}}`). In a run it shows the response status (`HTTP 200`).
 - **Step editor**: connector, action, the request preview, each parameter with a value or
@@ -360,6 +365,90 @@ curl -s http://localhost:8792/policy-admin/v1/policies/P-88231 \
   -H "x-api-key: $(grep '^MOCK_POLICY_ADMIN_KEY=' .env | cut -d= -f2-)"
 # {"policyNumber":"P-88231","holder":"Maya Lopez","status":"active","deductible":500,…}
 ```
+
+### Import from cURL
+
+One pasted cURL command, from an API's docs or Postman's "Copy as cURL", gives a connector and its
+first action. Parsing only: nothing is sent while importing, and no AI is involved.
+
+**What it does**
+
+- **Visible wherever you add a connection**:
+  - **Connections → Custom REST connectors**: **Import from cURL** next to **Add custom REST
+    connector**;
+  - the "Add an app connection" card's "Any other service" picker;
+  - on placeholder nodes, in their side panel and in "Services in your description" (**Connect
+    with MCP** or **Add custom REST connector** or **Import from cURL**), prefilled with the
+    service's name;
+  - in a `call_action` step's panel;
+  - on the Acme Policy Admin "Ready to connect" suggestion (prefilled with its first sample);
+  - on each connector card, next to **+ Add action**, to add another action. The paste box is
+    shown directly, not folded away.
+- **A new connector from one paste** (`POST connections/import-curl`):
+  - **Base URL**: the URL's origin plus the leading path up to the last version-like segment
+    (`api`, `rest`, `services`, `v1`, `v2.1`, a date like `2010-04-01`) in the first four
+    segments, so `https://sandbox.api.mailtrap.io/api/send/12345` gives
+    `https://sandbox.api.mailtrap.io/api` and the action `POST /send/12345`. Editable: changing
+    it keeps the request's full URL and recomputes the action's path.
+  - **Name** from the host (`sandbox.api.mailtrap.io` → *Mailtrap*); the id comes from the name.
+  - **Sign-in type**, inferred and editable:
+    - `Authorization: Bearer …` → Bearer token;
+    - `Authorization: Basic …` or `-u user:password` → Basic;
+    - an `x-api-key`, `api-key`, `x-…-token`-style header, or an `api_key`, `apikey`, `key` or
+      `token` query parameter (in the URL or as `-G -d` data) → API key, with that header or
+      parameter name.
+    - Placeholders such as `$TOKEN`, `{token}` or `<token>` aren't treated as credentials. A
+      placeholder in the host (`https://<subdomain>.zendesk.com`) gets "isn't a URL": replace it
+      first.
+  - **The credential found in the command** is shown masked only, the way the secret store
+    shows it (`••••••••abcd`, `user / ••••`; a key used as the user name, as in `-u KEY:X`, is
+    masked too) with an unticked **Store this credential** box. Changing the sign-in type unticks
+    it.
+    - Ticked: when the connector is created, the gateway reads the credential from the command
+      again and stores it in the encrypted secret store.
+    - Unticked: it's dropped; add it later with **Connect**.
+    - It's only stored for the host it was written for: if the base URL is changed to another
+      host, the gateway refuses to store it (400).
+    - Either way it's never put in the action, the workflow, logs or responses, and the browser
+      never receives it back.
+  - **The first action**: method, path, query, headers and body, without the sign-in header or
+    query parameter. Other credential-like values are left out with a note: secret-looking query
+    parameters (also in `-G` data), and body fields such as `api_key`, `api_secret`,
+    `client_secret`, `password` or `access_token` (and a top-level `key` or `token`). Saving an
+    action with such a body field set to a fixed value is refused; use a `{{parameter}}`.
+- **Make parameter**: the action editor lists the literal values in the path (id-like segments),
+  query and body as chips. Click one, confirm the suggested name (`to[0].email` → `toEmail`,
+  `/Accounts/AC123/…` → `accountId`), and the value becomes `{{name}}` with a required parameter
+  typed from the literal (string, integer, number or boolean; ids in the path stay text, so
+  `00123` and long ids are kept exactly). The original value is kept as the parameter's
+  **example**, which prefills the test panel and is shown to agents in the tool schema.
+  Credential-like fields are never offered, and credential-like parameters never keep an
+  example.
+- **Live request preview**: the request line, headers and body with `{{parameters}}` in place,
+  updated as you edit. The credential isn't in it; the connector adds it.
+- **Body encoding per action**: JSON, or form fields (`application/x-www-form-urlencoded`).
+  Form data in a cURL command (`-d a=1 -d b=2`, `--data-urlencode`) imports as form fields
+  instead of being converted to JSON. Form bodies are flat (field → value). Multipart `-F` isn't
+  supported and is noted.
+- Checked against real-world shapes: Mailtrap's sandbox send, Resend's `POST /emails`, and a
+  form-encoded Twilio-style `POST /2010-04-01/Accounts/{sid}/Messages.json` with `-u SID:TOKEN`.
+
+**Code**: `gateway/rest.js` (`readCurl`, `parseCurl`, `inferConnector`, `credentialFromCurl`,
+`parseCurlConnector`, form bodies in `buildRequest`), `gateway/connections.js`
+(`importCurlConnector`, `curl` consent in `createRest`), `gateway/admin.js`, `mocks/apps.js`
+(Mailtrap-style endpoint); app: `views/rest-connector.js` (`curlConnectorForm`, `actionEditor`),
+`views/curl-params.js` (literals, suggested names, make parameter, preview),
+`views/connections.js`, `views/wizard.js`, `views/step-editor.js`. Tests: `test/rest.test.js`,
+`test/admin.test.js`, `../test/unit/form-automations-curl-params.test.js`,
+`scripts/browser-smoke.js`.
+
+**Real or mocked**: parsing, inference, credential consent and form encoding are real. The
+Mailtrap-style endpoint is a local mock (`POST /api/send/{inboxId}` on :8792, Bearer
+`MOCK_EMAIL_API_KEY`); its emails appear in the inbox's Email column. Real Mailtrap works the
+same way with their sandbox cURL and your token, and then **Test** sends a real email to your
+Mailtrap sandbox.
+
+**Try it**: [Act 1, any REST API from one cURL command](#demo-walkthrough).
 
 ### Placeholders for services that aren't connected
 
@@ -550,6 +639,7 @@ Calls made by the wizard's **Test** carry a test flag (`_meta`), and the mocks m
 | HubSpot | http://localhost:8792/hubspot/mcp (`MOCK_HUBSPOT_TOKEN`) | `search_contacts {query}`, `create_contact {email, firstname, lastname, …}` (fails on a duplicate email; test calls aren't kept). Pre-seeded contact `sam.lee@example.com`. For the "add a new third party" moment in Act 1. |
 | Slack, Email, Salesforce MCP | http://localhost:8792/slack/mcp, `/email/mcp`, `/salesforce/mcp` (`MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN`) | `post_message`, `list_channels`; `send_email`; `create_case`, `create_record`. Offered under **Connections → Ready to connect**. |
 | Acme Policy Admin | http://localhost:8792/policy-admin/v1 (`x-api-key: MOCK_POLICY_ADMIN_KEY`) | The insurer's core policy system: a REST API with **no MCP server**, for the custom REST connector moment. `GET /policies/{policyNumber}` (the policy table's rows plus `coverage` and `currency`; 404 when unknown), `POST /claims/{claimId}/notes {text, author?, policyNumber?}` → 201. Every call is listed in the inbox's "Acme Policy Admin" column (method, path, status, TEST). Offered under **Connections → Custom REST connectors → Ready to connect** with its sample cURL commands. |
+| Mailtrap-style email API | http://localhost:8792/api/send/{inboxId} (`Authorization: Bearer MOCK_EMAIL_API_KEY`) | Same request shape as Mailtrap's sandbox send: `{from: {email, name?}, to: [{email}], subject, text}` → `{success: true, message_ids}`; 401 without the key, 400 without from, to or subject. The email appears in the inbox's Email column (from "Mailtrap-style API"). For the "any API from one cURL command" moment. |
 | Slack, email, Salesforce APIs | `mocks/`, http://localhost:8792 | A Slack incoming webhook (`/slack/services/…`), an HTTP email API (`/email/v1/send`) and Salesforce REST sObject create (`/salesforce/services/data/v60.0/sobjects/Case/`), used by the app connections. |
 | Inbox | http://localhost:8792/ | Ana's view of everything the mocks received: Slack messages with review links, emails, Salesforce cases, HubSpot contacts and Acme Policy Admin calls, with the tool that made each and [TEST] marks (`/api/messages` as JSON). Kept in memory, so it's cleared when the services restart. |
 | Demo connections | `scripts/seed.js` | On every start, creates the Slack, Email and Salesforce app connections and the **Acme Fraud Check** MCP connection ("connected by Acme admin") through the admin API, so their credentials go through the secret store, and discovers the MCP tools. Existing connections are left alone. HubSpot and Acme Policy Admin aren't seeded: you add them in Act 1. |
@@ -605,6 +695,38 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Import from cURL (checkpoint, 2026-12-09)
+
+- **Import from cURL** is a visible button wherever a connection is added: next to **Add custom
+  REST connector**, in the "Any other service" picker, on placeholder nodes and panels, in
+  `call_action` steps, on the Acme Policy Admin suggestion, and on each connector card (no longer
+  a folded panel).
+- **A new connector from one paste** (`POST connections/import-curl`): base URL (origin plus a
+  version-like prefix, editable), name, and sign-in type inferred (Bearer, Basic or `-u`, API key
+  header or query). The credential found is offered masked with an explicit **Store this
+  credential** consent; without it, it's dropped. It never appears in the action, logs or
+  responses.
+- **Make parameter**: literal values in the path, query and body are chips; one click turns a
+  value into `{{name}}` with a suggested name, its type and the original as the example. A live
+  request preview shows the result.
+- **Body encoding per action**: JSON or `application/x-www-form-urlencoded`; form-encoded cURL
+  data imports as form fields. Parameters have an optional `example`, used by the test panel and
+  agent tool schemas.
+- Mailtrap-style mock endpoint `POST /api/send/{inboxId}` on :8792 for the demo; parsing tested
+  with Mailtrap, Resend and Twilio-style commands.
+- Review fixes before the checkpoint:
+  - credentials in `-G` data and in body fields are left out of imported actions (NewsAPI,
+    Vonage and Mandrill shapes), and fixed credential-like body fields are refused on save;
+  - the masked credential follows the secret store's rules, including `-u KEY:X`;
+  - a credential from a command is only stored for that command's host;
+  - path ids stay text when made parameters;
+  - the consent box unticks when the sign-in type changes;
+  - a `<placeholder>` host gets a 400 with guidance instead of a 500.
+- The LLM generator's prompt says more clearly that a placeholder step is kept and connected
+  later, never run or skipped.
+- Fixed: rows of fields that should be hidden (for example "Send the key in" for a Bearer token)
+  showed anyway.
 
 ### Placeholders and connecting in place (checkpoint, 2026-12-09)
 
@@ -849,9 +971,9 @@ longer validate.
 |---|---|---|---|
 | `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): gateway, webhooks, secrets, admin API, generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), fraud agent | Node only |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
-| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace. Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
+| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/` | Root `npm install` |
-| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`) and the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`), plus the rest of the boilerplate | Root `npm install` |
+| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) and cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
 
@@ -880,8 +1002,8 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
 3. **Not connected, not dropped**: HubSpot and Acme Policy Admin have no connection yet, so their
    steps are **placeholders**: dashed red nodes that say **Not connected** and *Needs HubSpot* /
    *Needs Acme Policy Admin*, placed where the description puts them, after the review. Each node,
-   its side panel and "Services in your description" offer **Connect with MCP** or **Add custom
-   REST connector**. The editor says "2 steps need a connection". The draft can be saved, but
+   its side panel and "Services in your description" offer **Connect with MCP**, **Add custom
+   REST connector** or **Import from cURL**. The editor says "2 steps need a connection". The draft can be saved, but
    Check, Test and Activate wait until they're connected.
    **The HubSpot moment**: on the *Add the customer to HubSpot* node, click **Connect with MCP**.
    Connections opens with the HubSpot form prefilled (URL `http://localhost:8792/hubspot/mcp`,
@@ -897,11 +1019,12 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
      `http://localhost:8792/policy-admin/v1`, API key in header `x-api-key`. Paste
      `MOCK_POLICY_ADMIN_KEY` (`grep '^MOCK_POLICY_ADMIN_KEY=' hackathon/.env`), then click **Add
      connector**.
-   - The action editor opens with **Import from cURL**. In the Ready to connect card, open "API
-     docs: sample cURL commands" and copy the first command. Paste it and click **Import**: you
-     get `GET /policies/{{policyNumber}}` with parameter `policyNumber`, and the API key header is
-     left out. Click **Add action**.
-   - Do the same with the second command (**+ Add action**): `POST /claims/{{claimId}}/notes`.
+   - The connector card opens with its **Paste a cURL command** box. In the Ready to connect
+     card, open "API docs: sample cURL commands" and copy the first command. Paste it and click
+     **Import**: you get `GET /policies/{{policyNumber}}` with parameter `policyNumber`, and the
+     API key header is left out. Click **Add action**.
+   - Do the same with the second command (**Import from cURL** on the card):
+     `POST /claims/{{claimId}}/notes`.
    - On *get_policy*, click **Test** → **Send test request**: `HTTP 200`, the request with
      `x-api-key: ••••`, Maya's policy in the response, and the output later steps get.
    - Click **Back to the automation**. The placeholder is connected in place as a **REST action**
@@ -932,6 +1055,37 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
 7. **Activate**: the workflow goes live in the engine and the claim form's
    `fd:submit.workflow.automationId` is set to the new automation. Toast: "Form now submits to
    workflow".
+
+**Act 1, optional: any REST API from one cURL command** (Connections; independent of the
+automation). "Your email provider has no MCP server? Paste the cURL from its docs."
+
+1. Print a Mailtrap sandbox-style command aimed at the local mock, with the mock key from
+   `.env` (the real one would be `https://sandbox.api.mailtrap.io/api/send/<inbox id>` with your
+   Mailtrap token):
+
+   ```bash
+   cd hackathon
+   echo "curl -X POST http://localhost:8792/api/send/12345 \
+     -H 'Authorization: Bearer $(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)' \
+     -H 'Content-Type: application/json' \
+     --data-raw '{\"from\":{\"email\":\"hello@example.com\",\"name\":\"Mailtrap Test\"},\"to\":[{\"email\":\"to@example.com\"}],\"subject\":\"You are awesome!\",\"text\":\"Congrats\"}'"
+   ```
+
+2. **Connections → Custom REST connectors → Import from cURL**, paste it, **Read command**. You
+   get base URL `http://localhost:8792/api`, sign-in **Bearer token**, and the action
+   `create_send` (`POST /send/12345`) with the JSON body. The orange box says the command
+   contains a Bearer token, shown as `••••` plus its last 4 characters.
+3. **Make parameters**: under the editor, click the chips `to[0].email: "to@example.com"`,
+   `subject: "You are awesome!"` and `text: "Congrats"`, accepting the suggested names `toEmail`,
+   `subject` and `text`. The body now says `{{toEmail}}`, `{{subject}}` and `{{text}}`; the
+   parameters list them with their examples; the request preview updates.
+4. **Store the token**: the name is read from the host (*Localhost* here, *Mailtrap* for the
+   real API); rename it *Mailtrap (mock)*, tick **Store this credential**, then **Create
+   connector and action**.
+5. **Test**: the card opens the test panel prefilled with the examples. Change the subject and
+   **Send test request**: `HTTP 200`, the request with `authorization: Bearer ••••`, and
+   `message_ids`. The mock inbox (http://localhost:8792/) shows the email under Email. The action
+   is now available to `call_action` steps and as an agent tool.
 
 **Act 2: Maya submits** (http://localhost:3001/hackathon/demo/claim.html). Policy `P-88231`, "The rear bumper is dented and the tail light is
 cracked", the photos from `demo/photos/`. The tracker shows Received → Automated review → In review.
@@ -1283,11 +1437,12 @@ masked values only.
 | GET | `session` | Who's signed in; engine, LLM and generator status |
 | GET | `connections`, `secrets` | Connections with masked credentials; stored secrets, masked |
 | POST | `connections` | App connection `{id, type, name, config, credential?}`, or MCP server `{type: "mcp", name, id?, description?, url, auth: {type: none\|bearer\|headers, headers?}, credential?}` (a token, or an object of header values) |
-| POST | `connections` (REST) | `{type: "rest", name, id?, description?, baseUrl, auth: {type: none\|api_key\|bearer\|basic\|oauth2, in?, name?, tokenUrl?, scope?, clientAuth?}, defaultHeaders?, timeoutMs?, actions?, credential?}`; the credential is a key or token, `{username, password}` or `{clientId, clientSecret}` |
+| POST | `connections` (REST) | `{type: "rest", name, id?, description?, baseUrl, auth: {type: none\|api_key\|bearer\|basic\|oauth2, in?, name?, tokenUrl?, scope?, clientAuth?}, defaultHeaders?, timeoutMs?, actions?, credential?, curl?: {command, storeCredential}}`; the credential is a key or token, `{username, password}` or `{clientId, clientSecret}`. With `curl.storeCredential: true` (the user's consent), the credential is read from the command for the chosen auth. Actions take `bodyEncoding: json\|form` and parameters an optional `example` |
 | PATCH, DELETE | `connections/{id}` | Update an MCP server or REST connector (moving it to another host, or changing its auth, drops the credential); remove a connection (409 while an automation uses it) |
 | POST | `connections/{id}/actions` | REST: add an action |
 | PUT, DELETE | `connections/{id}/actions/{name}` | REST: replace (or rename) an action; delete it |
 | POST | `connections/{id}/import-curl` | REST: `{command}` → `{action, notes}`; parsing only, nothing is saved or sent |
+| POST | `connections/import-curl` | `{command}` → a new connector's draft: `{connector: {name, id, baseUrl, auth}, action, credential: {found, label?, masked?}, notes}`; parsing only, the credential is never returned |
 | PUT, DELETE | `connections/{id}/credential` | Store `{value}` or remove the credential |
 | POST | `connections/{id}/discover` | MCP: list and remember the server's tools |
 | POST | `connections/{id}/test` | MCP: `{tool, arguments}` → `{isError, result, durationMs}` (sent with the test flag). REST: `{tool: <action>, arguments}` → the masked request, response, output and duration |
@@ -1417,8 +1572,12 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
   "Run/Use/Check with/Add … to <Name>" and "in/with/from <Two Or More Words>").
 - Binding a placeholder is keyword-based (tool and action names against the step's sentence);
   check the step it opens.
-- REST connectors: JSON bodies only (no form-encoded or multipart bodies), no pagination, no
-  OAuth authorization-code flow (client credentials only), responses up to 1 MB. The OAuth token
+- REST connectors: JSON or flat form-encoded bodies (no multipart or nested form fields), no
+  pagination, no OAuth authorization-code flow (client credentials only), responses up to 1 MB.
+  cURL import reads common options only (`-X`, `-H`, `-d` and its variants, `--json`, `-u`,
+  `-G`, `--url`); others are ignored with a note. Base URL, name and sign-in inference are
+  heuristics; check them in the preview. A connector can't send a credential inside the body
+  (Vonage-style `api_key` fields); such APIs need a `{{parameter}}` filled by the workflow. The OAuth token
   cache is per gateway process. The template's REST matching is keyword-based.
 - The Experience Workspace mode of the app (SDK handshake, DA list/source calls) hasn't been run.
 - Workflow submit is for adaptive (JSON) forms; document-based forms aren't supported.

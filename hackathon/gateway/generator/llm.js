@@ -39,7 +39,8 @@ Every step has "id" (letters, digits, _; unique), "type" and "name". Types:
   "add a note in X"); use an agent step when the work needs judgment or several calls.
 - Placeholder for a service that isn't connected: an agent step with "needsConnection": {"service": "<name as the user
   wrote it>", "purpose": "<the sentence it comes from>"}, "tools": [] and instructions saying what to do with it. Put it
-  where the description implies (checks before the decision, updates after the review). The user connects it later.
+  where the description implies (checks before the decision, updates after the review). The user connects it later;
+  until then the workflow can be saved but not tested or activated (a placeholder never runs or gets skipped).
 - decision: {"when": condition, "then": [steps], "else": [steps]}. Output: result, reasons.
 - human_review: {"form": "<review form page URL>", "prefill": object, "assignee": string, "publicMessage": string,
   "notify": {"connection": "<connection id>", "to": string, "subject": string, "text": string, "linkText": string},

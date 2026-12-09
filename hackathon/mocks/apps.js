@@ -14,6 +14,7 @@
  * REST API only, no MCP server (for custom REST connectors; x-api-key: MOCK_POLICY_ADMIN_KEY):
  *   GET  /policy-admin/v1/policies/{policyNumber}        Acme Policy Admin: a policy, or 404
  *   POST /policy-admin/v1/claims/{claimId}/notes          add a note to a claim {text, author?, policyNumber?}
+ *   POST /api/send/{inboxId}                              Mailtrap-style email sending API (Bearer MOCK_EMAIL_API_KEY)
  * A request with X-Adobe-Forms-Test: true is a test call (shown as TEST).
  * Inbox:
  *   GET  /api/messages     everything received, as JSON
@@ -335,9 +336,31 @@ export function createMockApps({ env, log = () => {}, policies = [] }) {
     return json(404, { error: 'not_found' });
   }
 
+  // the same request shape as Mailtrap's sending API, for "paste the API's cURL" demos
+  async function mailtrapSend(request, inboxId) {
+    if (!matches(bearer(request), env.MOCK_EMAIL_API_KEY)) return json(401, { success: false, errors: ['Unauthorized'] });
+    const payload = await body(request);
+    const to = Array.isArray(payload?.to) ? payload.to.map((t) => t?.email).filter(Boolean) : [];
+    if (!payload?.from?.email || !to.length || !payload.subject) return json(400, { success: false, errors: ["'from', 'to' and 'subject' are required"] });
+    const message = {
+      tool: `Mailtrap-style API (inbox ${text(inboxId, 40)})`,
+      id: `msg_${inbox.email.length + 1}`,
+      from: payload.from.name ? `${text(payload.from.name, 100)} <${text(payload.from.email, 320)}>` : text(payload.from.email, 320),
+      to: to.map((t) => text(t, 320)).join(', '),
+      subject: text(payload.subject, 300),
+      text: text(payload.text || payload.html),
+      test: request.headers.get('x-adobe-forms-test') === 'true',
+      at: at(),
+    };
+    inbox.email.unshift(message);
+    log(`mailtrap-style email to ${message.to}: ${message.subject}`);
+    return json(200, { success: true, message_ids: [message.id] });
+  }
+
   async function route(request) {
     const url = new URL(request.url);
     const parts = url.pathname.split('/').filter(Boolean);
+    if (request.method === 'POST' && parts[0] === 'api' && parts[1] === 'send' && parts.length === 3) return mailtrapSend(request, decodeURIComponent(parts[2]));
     if (parts[0] === 'policy-admin') return policyAdmin(request, url, parts);
     if (url.pathname === '/health') return json(200, { ok: true });
     if (request.method === 'GET' && url.pathname === '/api/messages') return json(200, inbox);
