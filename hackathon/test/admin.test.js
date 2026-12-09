@@ -844,3 +844,72 @@ test('with nothing connected, an LLM workflow that uses the presets and placehol
   const unmet = generated.requirements.filter((r) => !r.ok && r.blocking !== false).map((r) => `${r.kind}:${r.name}`);
   assert.deepEqual(unmet.sort(), ['connection:email', 'connection:slack', 'placeholder:Acme Fraud Check'].sort());
 });
+
+test('the connections overview says what each connection is used by, how it is doing, and what automations wait for', async () => {
+  const { call } = await setup();
+  await connect(call);
+  await connectAcme(call);
+  // a server that refuses the credential: remembered as an error, with the status
+  await call('POST', 'connections', {
+    type: 'mcp', id: 'crm', name: 'CRM', url: 'https://crm.test/mcp', auth: { type: 'headers', headers: ['x-api-key'] }, credential: { 'x-api-key': 'wrong-key' },
+  });
+  assert.equal((await call('POST', 'connections/crm/discover')).status, 502);
+  await call('POST', 'connections/acme-fraud-check/test', { tool: 'check_claim_fraud', arguments: { policyNumber: 'P-88231' } });
+  const { body: generated } = await call('POST', 'automations/generate', {
+    prompt: `${DEMO_PROMPT} Add the customer to HubSpot.`, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review',
+  });
+  const { body: draft } = await call('POST', 'automations', { name: 'Claims', form: DEMO_FORM, definition: generated.definition });
+  // a connection the draft names that doesn't exist (yet)
+  const { body: other } = await call('POST', 'automations', {
+    name: 'Leads',
+    form: DEMO_FORM,
+    definition: {
+      schema: 'forms-workflow/v1',
+      name: 'Leads',
+      inputs: {},
+      steps: [{
+        id: 'lead', type: 'call_action', connection: 'zendesk', action: 'create_ticket', input: {},
+      }],
+    },
+  });
+
+  const { body } = await call('GET', 'connections');
+  const byId = Object.fromEntries(body.connections.map((c) => [c.id, c]));
+  assert.deepEqual(byId.slack.usedBy.map((a) => [a.id, a.steps]), [[draft.id, ['review']]]);
+  assert.deepEqual(byId.salesforce.usedBy.map((a) => [a.name, a.steps]), [['Claims', ['case']]]);
+  assert.deepEqual(byId.slack.health, { ok: true, label: 'Connected' });
+  assert.deepEqual([byId.crm.health.ok, byId.crm.health.label], [false, 'Error · 401']);
+  assert.match(byId.crm.health.reason, /^Tool discovery failed/);
+  assert.deepEqual(body.needed.map((n) => [n.service, n.connectionId, n.automations.map((a) => [a.id, a.stepId])]), [
+    ['HubSpot', null, [[draft.id, 'hubspot']]],
+    ['zendesk', 'zendesk', [[other.id, 'lead']]],
+  ]);
+
+  // a placeholder named like a missing connection id is a separate need
+  await call('POST', 'automations', {
+    name: 'Support',
+    form: DEMO_FORM,
+    definition: {
+      schema: 'forms-workflow/v1',
+      name: 'Support',
+      inputs: {},
+      steps: [{
+        id: 'ticket', type: 'agent', name: 'Open a ticket', instructions: 'Open a ticket.', tools: [], needsConnection: { service: 'Zendesk' },
+      }],
+    },
+  });
+  const { body: both } = await call('GET', 'connections');
+  assert.deepEqual(both.needed.filter((n) => /zendesk/i.test(n.service)).map((n) => [n.service, n.connectionId]).sort(), [['Zendesk', null], ['zendesk', 'zendesk']]);
+
+  // a new credential clears the error seen with the old one
+  await call('PUT', 'connections/crm/credential', { value: { 'x-api-key': 'another-key' } });
+  const { body: fixed } = await call('GET', 'connections');
+  assert.deepEqual(fixed.connections.find((c) => c.id === 'crm').health, { ok: true, label: 'Connected' });
+
+  const { body: activity } = await call('GET', 'connections/acme-fraud-check/activity');
+  assert.ok(activity.events.some((e) => e.kind === 'info' && e.text === 'Added by Acme admin'));
+  assert.ok(activity.events.some((e) => e.kind === 'info' && e.text === 'Credential stored by Acme admin'));
+  assert.ok(activity.events.some((e) => e.kind === 'ok' && /^Test: check_claim_fraud/.test(e.text)));
+  assert.ok(activity.events.some((e) => /3 tools discovered/.test(e.text)));
+  assert.equal((await call('GET', 'connections/nope/activity')).status, 404);
+});

@@ -12,10 +12,11 @@
  */
 import { createApi, createContent } from './api.js';
 import {
-  badge, button, field, h,
+  badge, button, closeOverlays, field, h,
 } from './dom.js';
 import renderAutomations from './views/automations.js';
-import renderConnections from './views/connections.js';
+import renderConnections, { attentionCount } from './views/connections.js';
+import { platformChip } from './views/platform.js';
 import renderRuns from './views/runs.js';
 import renderWizard from './views/wizard.js';
 
@@ -74,27 +75,32 @@ function signIn(root, message, onToken) {
 
 function header(app) {
   const { session } = app;
-  const llm = session.llm.configured ? badge(session.llm.label, 'ai') : badge('No LLM: rule-based, no AI', 'rules', 'No LLM provider is configured on the gateway');
+  const right = h('div', { class: 'fa-header-right' });
+  const initials = session.user.name.split(/\s+/).map((w) => w[0]).join('').slice(0, 2)
+    .toUpperCase();
+  right.append(
+    badge(app.mode === 'ew' ? 'Experience Workspace' : 'Local mode', 'neutral'),
+    // the LLM and the engine; the AI label stays visible on every tab
+    platformChip(app, right),
+    h('span', { class: 'fa-user' }, h('span', { class: 'fa-avatar', 'aria-hidden': 'true' }, initials), session.user.name),
+  );
   return h(
     'header',
     { class: 'fa-header' },
     h('div', {}, h('h1', {}, 'Form Automations'), h('p', { class: 'fa-muted' }, 'AEM Forms · what happens after submit')),
-    h(
-      'div',
-      { class: 'fa-badges' },
-      badge(app.mode === 'ew' ? 'Experience Workspace' : 'Local mode', 'neutral'),
-      badge(`Engine: ${session.engine.label}`, 'info'),
-      llm,
-      h('span', { class: 'fa-user' }, session.user.name),
-    ),
+    right,
   );
 }
 
-function nav(current) {
+/** The tabs; Connections shows how many connections need attention (errors, needed services). */
+function nav(current, app) {
   return h('nav', { class: 'fa-tabs', 'aria-label': 'Sections' }, TABS.map(([id, label]) => h(
     'a',
-    { href: `#${id}`, class: current === id ? 'active' : '', 'aria-current': current === id ? 'page' : null },
+    {
+      href: `#${id}`, class: current === id ? 'active' : '', 'aria-current': current === id ? 'page' : null, dataset: { tab: id },
+    },
     label,
+    id === 'connections' && app.attention ? h('span', { class: 'fa-tab-count', title: `${app.attention} need attention` }, String(app.attention)) : null,
   )));
 }
 
@@ -115,6 +121,9 @@ async function start(root, { mode, getToken, context }) {
   const timers = new Set();
   const toasts = h('div', { class: 'fa-toasts', role: 'status', 'aria-live': 'polite' });
   const main = h('main', { class: 'fa-main' });
+  // drawers, modals and popovers: outside <main>, which views re-render (Runs every few seconds);
+  // fa-main so the views' styles apply inside them
+  const layer = h('div', { class: 'fa-main fa-layer' });
   const app = {
     mode,
     api,
@@ -123,6 +132,17 @@ async function start(root, { mode, getToken, context }) {
       mode, getToken, context, formsPath: new URLSearchParams(window.location.search).get('forms') || undefined,
     }),
     wizard: null,
+    main,
+    layer,
+    // connections that need attention (errors, services automations wait for): the tab's count
+    attention: 0,
+    setAttention(count) {
+      app.attention = count;
+      const tab = document.querySelector('.fa-tabs [data-tab="connections"]');
+      if (!tab) return;
+      tab.querySelector('.fa-tab-count')?.remove();
+      if (count) tab.append(h('span', { class: 'fa-tab-count', title: `${count} need attention` }, String(count)));
+    },
     navigate: (hash) => {
       if (window.location.hash === `#${hash}`) window.dispatchEvent(new HashChangeEvent('hashchange'));
       else window.location.hash = hash;
@@ -142,6 +162,11 @@ async function start(root, { mode, getToken, context }) {
     },
   };
 
+  try {
+    app.attention = attentionCount(await api.get('connections'));
+  } catch (e) {
+    // the count is a hint; the Connections tab shows the details
+  }
   const shell = h('div', { class: 'fa-shell' });
   const route = async () => {
     timers.forEach(clearTimeout);
@@ -149,7 +174,9 @@ async function start(root, { mode, getToken, context }) {
     const [path] = window.location.hash.slice(1).split('?');
     const [view = 'automations', id] = path.split('/');
     const tab = view === 'new' ? 'automations' : view;
-    shell.replaceChildren(header(app), nav(tab), main, toasts);
+    closeOverlays();
+    layer.replaceChildren();
+    shell.replaceChildren(header(app), nav(tab, app), main, layer, toasts);
     main.replaceChildren(h('p', { class: 'fa-muted' }, 'Loading…'));
     try {
       if (view === 'new') await renderWizard(app, main, id);

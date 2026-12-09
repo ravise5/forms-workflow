@@ -45,7 +45,7 @@ import { bindPlaceholder } from './generator/bind.js';
 import { detectServices } from './generator/services.js';
 import { describeTypes } from './connections.js';
 import { describeEngines } from './engines/index.js';
-import { restPresets } from './presets.js';
+import { PRESET_IDS, restPresets } from './presets.js';
 import {
   HttpError, iso, isPlainObject, json, randomId, randomToken, readJson, requireString, sha256,
 } from './http.js';
@@ -208,6 +208,110 @@ export function createAdminApi({
         total: 0, tests: 0, done: 0, rejected: 0, waiting: 0, failed: 0, running: 0, lastRunAt: null,
       },
     };
+  }
+
+  const squash = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const DAY = 24 * 60 * 60 * 1000;
+
+  /** Is a connection usable, and if not, why (for "Needs attention"). */
+  function healthOf(c) {
+    if (c.discoveryError) {
+      const status = /\b([45]\d\d)\b/.exec(c.discoveryError.message)?.[1];
+      return { ok: false, label: status ? `Error · ${status}` : 'Error', reason: `Tool discovery failed: ${c.discoveryError.message}` };
+    }
+    if (!c.connected) return { ok: false, label: 'No credential', reason: 'Add the credential (Connect) before automations can use it.' };
+    if (c.lastTest && !c.lastTest.ok) return { ok: false, label: 'Last test failed', reason: c.lastTest.error || 'The last test call failed.' };
+    return { ok: true, label: 'Connected' };
+  }
+
+  /**
+   * Connections with what uses them and how they're doing, plus the services automations are
+   * waiting for (placeholder steps, and connection ids that don't exist).
+   */
+  async function connectionsOverview() {
+    const [list, all, submissions] = await Promise.all([connections.list(), automations.list(), store.list('submission:')]);
+    const stats = {};
+    const since = now() - DAY;
+    submissions.forEach((sub) => (sub.audit || []).forEach((entry) => {
+      if (!entry.connectionId) return;
+      const stat = stats[entry.connectionId] || { calls24h: 0, lastCall: null };
+      if (Date.parse(entry.at) >= since) stat.calls24h += 1;
+      if (!stat.lastCall || entry.at > stat.lastCall.at) stat.lastCall = { at: entry.at, ok: entry.ok !== false };
+      stats[entry.connectionId] = stat;
+    }));
+    const refs = all.map((a) => ({ automation: summarize(a), references: collectReferences(a.definition) }));
+    const usedBy = (id) => refs.filter(({ automation, references }) => references.connections.includes(id)
+      || (all.find((a) => a.id === automation.id)?.connections || []).includes(id))
+      .map(({ automation, references }) => ({
+        id: automation.id,
+        name: automation.name,
+        status: automation.status,
+        steps: [...new Set(references.tools.filter((t) => t.connection === id).map((t) => t.stepId))],
+      }));
+    const needed = new Map();
+    // a missing connection id and a placeholder are different needs, even with the same name
+    const need = (service, connectionId, automation, step) => {
+      const key = connectionId ? `id:${connectionId}` : `service:${squash(service)}`;
+      const entry = needed.get(key) || {
+        service, connectionId: connectionId || null, preset: PRESET_IDS.includes(connectionId) ? connectionId : null, automations: [],
+      };
+      if (!entry.automations.some((a) => a.id === automation.id && a.stepId === step?.stepId)) {
+        entry.automations.push({
+          id: automation.id, name: automation.name, status: automation.status, stepId: step?.stepId || null, stepName: step?.name || null,
+        });
+      }
+      needed.set(key, entry);
+    };
+    refs.forEach(({ automation, references }) => {
+      references.placeholders.forEach((p) => need(p.service, null, automation, p));
+      references.connections.filter((id) => !list.some((c) => c.id === id)).forEach((id) => {
+        const preset = restPresets(env).find((x) => x.id === id);
+        const tool = references.tools.find((t) => t.connection === id);
+        need(preset?.name.replace(/:.*| \(.*/, '') || id, id, automation, tool && { stepId: tool.stepId, name: tool.stepId });
+      });
+    });
+    // a service with a connected connection of that name isn't waiting for one any more
+    const connectedNames = list.filter((c) => c.connected).flatMap((c) => [squash(c.name), squash(c.id)]);
+    const matchesConnected = (service) => connectedNames
+      .some((name) => name && (name.includes(squash(service)) || squash(service).includes(name)));
+    const waiting = [...needed.values()].filter((n) => n.connectionId || !matchesConnected(n.service));
+    return {
+      connections: list.map((c) => ({
+        ...c, usedBy: usedBy(c.id), health: healthOf(c), calls24h: stats[c.id]?.calls24h || 0, lastCall: stats[c.id]?.lastCall || null,
+      })),
+      needed: waiting,
+    };
+  }
+
+  /** What happened with a connection: set up, tests, discovery, and calls made by runs. */
+  async function connectionActivity(id) {
+    const connection = await connections.get(id);
+    if (!connection) throw new HttpError(404, 'connection_not_found', `Connection "${id}" not found`);
+    const events = [];
+    if (connection.createdAt) events.push({ at: connection.createdAt, kind: 'info', text: `Added${connection.createdBy ? ` by ${connection.createdBy}` : ''}${connection.migratedFrom ? ` (migrated from the ${connection.migratedFrom} app connection)` : ''}` });
+    if (connection.connectedAt) events.push({ at: connection.connectedAt, kind: 'info', text: `Credential stored${connection.connectedBy ? ` by ${connection.connectedBy}` : ''}` });
+    if (connection.discoveredAt) events.push({ at: connection.discoveredAt, kind: 'ok', text: `${(connection.tools || []).length} tools discovered` });
+    if (connection.discoveryError) events.push({ at: connection.discoveryError.at, kind: 'error', text: `Tool discovery failed: ${connection.discoveryError.message}` });
+    if (connection.lastTest) {
+      const t = connection.lastTest;
+      events.push({
+        at: t.at, kind: t.ok ? 'ok' : 'error', text: `Test: ${t.tool}${t.status ? ` → HTTP ${t.status}` : ''}${t.ok ? '' : `: ${t.error || 'failed'}`}`, test: true,
+      });
+    }
+    const submissions = await store.list('submission:');
+    submissions.forEach((sub) => (sub.audit || []).filter((entry) => entry.connectionId === id).forEach((entry) => {
+      const what = entry.tool || entry.action;
+      const status = entry.http?.status ? ` → HTTP ${entry.http.status}` : '';
+      events.push({
+        at: entry.at,
+        kind: entry.ok === false ? 'error' : 'ok',
+        text: `${entry.type === 'tool' ? 'Tool' : 'Action'} ${what}${status}${entry.ok === false && entry.error ? `: ${String(entry.error).slice(0, 120)}` : ''}`,
+        runId: sub.id,
+        stepId: entry.stepId || null,
+        test: Boolean(sub.test),
+      });
+    }));
+    return { events: events.sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 25) };
   }
 
   async function detail(record) {
@@ -687,7 +791,8 @@ export function createAdminApi({
     }
 
     if (resource === 'connections') {
-      if (is('GET', 1)) return json(200, { connections: await connections.list() });
+      if (is('GET', 1)) return json(200, await connectionsOverview());
+      if (is('GET', 3) && action === 'activity') return json(200, await connectionActivity(id));
       if (is('POST', 2) && id === 'import-curl') {
         const body = await readJson(request);
         return json(200, await connections.importCurlConnector(body.command));

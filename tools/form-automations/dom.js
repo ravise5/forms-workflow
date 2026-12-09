@@ -141,3 +141,128 @@ export function definitionList(entries) {
   return h('dl', { class: 'fa-dl' }, entries.filter(([, v]) => v !== undefined && v !== null && v !== '')
     .map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
 }
+
+/* ---------- overlays: drawer, modal, popover ---------- */
+
+const overlays = [];
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+document.addEventListener('keydown', (e) => {
+  // overlays whose DOM went away (a view re-rendered under them) no longer count
+  for (let i = overlays.length - 1; i >= 0; i -= 1) {
+    if (!overlays[i].panel.isConnected) overlays.splice(i, 1);
+  }
+  const top = overlays[overlays.length - 1];
+  if (!top) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    top.close();
+    return;
+  }
+  if (e.key !== 'Tab' || !top.trap) return;
+  // keep focus inside the dialog
+  const items = [...top.panel.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+  if (!items.length) return;
+  const [first, last] = [items[0], items[items.length - 1]];
+  const active = document.activeElement;
+  const outside = active === top.panel || !top.panel.contains(active);
+  if (e.shiftKey && (outside || document.activeElement === first)) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && (outside || document.activeElement === last)) {
+    e.preventDefault();
+    first.focus();
+  }
+});
+
+/**
+ * Opens a dialog in `container`: a right-side drawer or a centered modal, over a scrim. Escape,
+ * the scrim and close() close it (the topmost one first) and give focus back to what opened it.
+ * @param {Element} container - the app's overlay layer (app.layer), which views don't replace
+ * @param {Object} options - {kind: 'drawer' | 'modal', label, className, onClose}
+ * @returns {{panel: Element, close: Function, isOpen: Function}}
+ */
+export function openOverlay(container, {
+  kind = 'modal', label, className = '', onClose = () => {},
+} = {}) {
+  const opener = document.activeElement;
+  const scrim = h('div', { class: `fa-scrim fa-scrim-${kind}` });
+  const panel = h('div', {
+    class: `fa-${kind}${className ? ` ${className}` : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-label': label, tabindex: '-1',
+  });
+  const entry = { panel, trap: true };
+  entry.close = () => {
+    const index = overlays.indexOf(entry);
+    if (index < 0) return;
+    overlays.splice(index, 1);
+    scrim.remove();
+    panel.remove();
+    onClose();
+    if (opener?.isConnected) opener.focus();
+  };
+  scrim.addEventListener('click', entry.close);
+  overlays.push(entry);
+  container.append(scrim, panel);
+  // the dialog itself, unless something in it (a search box, a form's first field) took focus
+  requestAnimationFrame(() => {
+    if (!panel.contains(document.activeElement)) panel.focus();
+  });
+  return { panel, close: entry.close, isOpen: () => overlays.includes(entry) && panel.isConnected };
+}
+
+/** A popover under `anchor` (inside `holder`); closes on Escape or a click outside. */
+export function openPopover(holder, anchor, content, { onClose = () => {} } = {}) {
+  const panel = h('div', { class: 'fa-popover', role: 'dialog' }, content);
+  const entry = { panel, trap: false };
+  const outside = (e) => {
+    if (!panel.contains(e.target) && !anchor.contains(e.target)) entry.close();
+  };
+  entry.close = () => {
+    const index = overlays.indexOf(entry);
+    if (index < 0) return;
+    overlays.splice(index, 1);
+    document.removeEventListener('mousedown', outside, true);
+    panel.remove();
+    anchor.setAttribute('aria-expanded', 'false');
+    onClose();
+  };
+  overlays.push(entry);
+  holder.append(panel);
+  anchor.setAttribute('aria-expanded', 'true');
+  setTimeout(() => document.addEventListener('mousedown', outside, true));
+  return entry;
+}
+
+/** Closes every open overlay (e.g. when the route changes). */
+export function closeOverlays() {
+  [...overlays].reverse().forEach((o) => o.close());
+}
+
+/* ---------- presenters ---------- */
+
+const LOGO_COLORS = ['#5b3fc4', '#0d66d0', '#12805c', '#b5361b', '#7a3e9d', '#1f6f8b', '#9a5b00', '#4b4b4b'];
+
+/** Initials on a color derived from the name ("Acme Fraud Check" → FC on purple). */
+export function logo(name, { size = 36, ghost = false } = {}) {
+  const words = String(name || '?').replace(/\(.*?\)|:.*$/g, '').split(/[\s_-]+/).filter((w) => /[a-z0-9]/i.test(w));
+  const meaningful = words.length > 2 ? words.filter((w) => !/^(acme|the|mock)$/i.test(w)) : words;
+  const initials = (meaningful.length > 1 ? meaningful[0][0] + meaningful[1][0] : (meaningful[0] || '?').slice(0, 2)).toUpperCase();
+  const hash = [...String(name)].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 9973, 7);
+  return h('span', {
+    class: `fa-logo${ghost ? ' fa-logo-ghost' : ''}`,
+    style: `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.36)}px;${ghost ? '' : `background:${LOGO_COLORS[hash % LOGO_COLORS.length]}`}`,
+    'aria-hidden': 'true',
+  }, initials);
+}
+
+/** A small rounded label: positive, negative, notice, info, ai, rules, neutral, mock, kind. */
+export function pill(text, kind = 'neutral', { title, dot = false } = {}) {
+  return h('span', { class: `fa-pill fa-pill-${kind}`, title }, dot ? h('span', { class: 'fa-dot', 'aria-hidden': 'true' }) : null, text);
+}
+
+/** An ⓘ that shows a short explanation on hover and focus. */
+export function tip(text) {
+  return h('button', {
+    type: 'button', class: 'fa-tip', 'aria-label': text, dataset: { tip: text },
+  }, 'ⓘ');
+}

@@ -63,20 +63,33 @@ async function actOne(browser, env, errors) {
   assert.equal(new URL(raj.url()).hash, '#automations', 'the token is removed from the URL');
 
   await raj.click('a[href="#connections"]');
-  await raj.waitForSelector('[data-connection="acme-fraud-check"][data-type="mcp"]');
-  // Slack, Email and Salesforce are REST presets, with their actions
-  const cards = await Promise.all(['slack', 'email', 'salesforce'].map((id) => raj.textContent(`[data-connection="${id}"][data-type="rest"]`)));
-  cards.forEach((text) => assert.match(text, /REST.*Preset.*Connected.*Acme admin/s));
-  assert.match(cards[0], /POST.*\/chat\.postMessage.*post_message/s);
-  assert.match(cards[2], /create_case.*create_record/s);
-  assert.equal(await raj.$$eval('h2', (l) => l.filter((x) => x.textContent === 'App connections').length), 0, 'no App connections any more');
-  assert.match(await raj.textContent('[data-connection="acme-fraud-check"]'), /Connected.*check_claim_fraud.*get_claim_history/s);
-  assert.match(await raj.textContent('[data-panel="llm"]'), new RegExp(`Configured.*${SCRIPTED_MODEL}`, 's'));
+  await raj.waitForSelector('.fa-tile[data-connection="acme-fraud-check"][data-type="mcp"]');
+  // the catalog: Connected tiles for the MCP server and the Slack, Email and Salesforce REST presets
+  const connected = await raj.$$eval('.fa-group[data-group="connected"] .fa-tile', (l) => l.map((t) => t.dataset.connection).sort());
+  assert.deepEqual(connected, ['acme-fraud-check', 'email', 'salesforce', 'slack']);
+  const tiles = await Promise.all(['slack', 'email', 'salesforce'].map((id) => raj.textContent(`.fa-tile[data-connection="${id}"][data-type="rest"]`)));
+  tiles.forEach((text) => assert.match(text, /REST · \d actions? · Used by.*Connected.*Mock · no AI.*Preset/s));
+  assert.match(await raj.textContent('.fa-tile[data-connection="acme-fraud-check"]'), /MCP · 3 tools.*Connected.*Mock · no AI/s);
+  // HubSpot and Acme Policy Admin are Available, not yet connected
+  assert.deepEqual(await raj.$$eval('.fa-group[data-group="available"] .fa-tile', (l) => l.map((t) => t.dataset.suggestion).filter((id) => ['hubspot', 'acme-policy-admin'].includes(id)).sort()), ['acme-policy-admin', 'hubspot']);
+  // the LLM and the engine are in the header chip
+  assert.match(await raj.textContent('[data-panel="platform"]'), new RegExp(`AI: ${SCRIPTED_MODEL}.*Local engine`, 's'));
+  await raj.click('[data-panel="platform"]');
+  await raj.waitForSelector('.fa-popover [data-panel="llm"]');
+  assert.match(await raj.textContent('.fa-popover [data-panel="llm"]'), new RegExp(`Configured.*${SCRIPTED_MODEL}`, 's'));
+  assert.match(await raj.textContent('.fa-popover [data-panel="engine"]'), /Local engine.*In use.*Workfront Fusion.*Not available/s);
+  await raj.keyboard.press('Escape');
+  // a preset's drawer: its actions and its credential, masked
+  await raj.click('.fa-tile[data-connection="slack"] .fa-tile-link');
+  await raj.waitForSelector('.fa-drawer[data-connection="slack"] [data-action="post_message"]');
+  assert.match(await raj.textContent('.fa-drawer'), /POST.*post_message.*\/chat\.postMessage.*Credentials.*Bearer token.*••••.*Stored by Acme admin.*Used by \(1\)/s);
   await assertNoSecrets(raj, env);
   await capture(raj, '1a-connections');
-  log('Act 1: MCP servers and the Slack, Email and Salesforce REST presets are connected by Acme admin and shown masked');
+  await raj.keyboard.press('Escape');
+  log('Act 1: the Connections catalog shows the MCP server and the Slack, Email and Salesforce REST presets, connected by Acme admin, masked');
 
-  await raj.click('[data-connection="acme-fraud-check"] >> text=Test a tool');
+  await raj.click('.fa-tile[data-connection="acme-fraud-check"] .fa-tile-link');
+  await raj.click('.fa-drawer button:text-is("▷ Test a tool")');
   await raj.selectOption('[data-panel="mcp-test"] select', 'check_claim_fraud');
   await raj.click('[data-panel="mcp-test"] >> text=Call tool');
   await raj.waitForSelector('[data-panel="mcp-test"] .fa-test-result .fa-badges');
@@ -84,6 +97,8 @@ async function actOne(browser, env, errors) {
   await assertNoSecrets(raj, env);
   await capture(raj, '1b-mcp-test');
   log('Act 1: the Acme Fraud Check MCP tool was called through the gateway: low_risk (0.91)');
+  await raj.keyboard.press('Escape');
+  await raj.waitForSelector('.fa-drawer', { state: 'detached' });
 
   await raj.click('a[href="#automations"]');
   await raj.click('text=New automation');
@@ -130,26 +145,28 @@ async function actOne(browser, env, errors) {
   // the core system has no MCP server: a custom REST connector, actions imported from cURL
   assert.match(await raj.textContent('[data-panel="services"] [data-service="Acme Policy Admin"].missing'), /isn.t connected/);
   await raj.click('[data-connect-step="acme_policy_admin"] [data-kind="rest"]');
-  await raj.waitForSelector('[data-panel="add-rest"]');
+  await raj.waitForSelector('.fa-modal [data-panel="add-rest"]');
   assert.equal(await raj.inputValue('[data-panel="add-rest"] input[type="url"] >> nth=0'), `${env.MOCKS_URL}/policy-admin/v1`);
   await raj.fill('[data-panel="add-rest"] input[type="password"]:visible', env.MOCK_POLICY_ADMIN_KEY);
   await capture(raj, '1d-rest-connector');
   await raj.click('[data-panel="add-rest"] >> text=Add connector');
-  await raj.waitForSelector('[data-panel="rest-action"]');
-  const curls = await raj.$$eval('[data-suggestion="acme-policy-admin"] [data-curl]', (l) => l.map((x) => x.textContent));
+  // the new connector's drawer opens on the cURL import, with the samples from the API's docs
+  await raj.waitForSelector('.fa-drawer[data-connection="acme-policy-admin"] [data-panel="rest-action"]');
+  const curls = await raj.$$eval('.fa-drawer [data-panel="curl-import"] [data-curl]', (l) => l.map((x) => x.textContent));
   assert.equal(curls.length, 2);
   for (let i = 0; i < curls.length; i += 1) {
     /* eslint-disable no-await-in-loop */
-    if (i) await raj.click('[data-type="rest"] button:text-is("Import from cURL")');
-    await raj.fill('[data-panel="curl-import"] textarea', curls[i]);
-    await raj.click('[data-panel="rest-action"] button:text-is("Import")');
-    await raj.waitForSelector('[data-panel="rest-action"] [data-imported]');
+    if (i) await raj.click('.fa-drawer-actions button:text-is("Import from cURL")');
+    await raj.click(`.fa-drawer [data-example="${i}"] button:text-is("Use this example")`);
+    assert.equal(await raj.inputValue('.fa-drawer [data-panel="curl-import"] textarea'), curls[i]);
+    await raj.click('.fa-drawer [data-panel="rest-action"] button:text-is("Import")');
+    await raj.waitForSelector('.fa-drawer [data-panel="rest-action"] [data-imported]');
     if (!i) await capture(raj, '1d-rest-import');
-    await raj.click('[data-panel="rest-action"] button:text-is("Add action")');
-    await raj.waitForSelector(`[data-type="rest"] [data-action="${i ? 'create_note' : 'get_policy'}"]`);
+    await raj.click('.fa-drawer [data-panel="rest-action"] button:text-is("Add action")');
+    await raj.waitForSelector(`.fa-drawer [data-action="${i ? 'create_note' : 'get_policy'}"]`);
     /* eslint-enable no-await-in-loop */
   }
-  await raj.click('[data-type="rest"] [data-action="get_policy"] button:text-is("Test")');
+  await raj.click('.fa-drawer [data-action="get_policy"] button:text-is("Test")');
   assert.equal(await raj.inputValue('[data-panel="rest-test"] [data-param="policyNumber"]'), 'P-88231');
   await raj.click('[data-panel="rest-test"] >> text=Send test request');
   await raj.waitForSelector('[data-panel="rest-test"] .fa-http');
@@ -157,7 +174,7 @@ async function actOne(browser, env, errors) {
   await assertNoSecrets(raj, env);
   await capture(raj, '1d-rest-test');
   log('Act 1: Acme Policy Admin (REST only) added as a custom REST connector; actions imported from cURL; the test shows the masked request');
-  await raj.click('text=Back to the automation');
+  await raj.click('.fa-drawer [data-panel="back"] >> text=Back to the automation');
   await raj.waitForSelector('[data-panel="services"] [data-service="Acme Policy Admin"].ok');
   const noteNode = '[data-diagram="edit"] [data-step-id="acme_policy_admin"]';
   assert.equal(await raj.getAttribute(noteNode, 'data-step-type'), 'call_action');
@@ -311,7 +328,9 @@ async function actTwoAndThree(browser, env, errors) {
 
 async function importFromCurl(raj, env) {
   await raj.click('a[href="#connections"]');
-  await raj.click('[data-section="rest"] .fa-section-head button:text-is("Import from cURL")');
+  // Add connection → Import from cURL
+  await raj.click('[data-action="add-connection"]');
+  await raj.click('.fa-modal [data-choice="curl"]');
   const form = '[data-panel="curl-connector"]';
   // Mailtrap's sandbox sample, pointed at the local Mailtrap-style mock
   await raj.fill(`${form} textarea`, `curl -X POST ${env.MOCKS_URL}/api/send/12345 -H 'Authorization: Bearer ${env.MOCK_EMAIL_API_KEY}' `
@@ -343,7 +362,7 @@ async function importFromCurl(raj, env) {
   await raj.check('[data-field="store-credential"]');
   await capture(raj, '5-curl-import');
   await raj.click(`${form} button:text-is("Create connector and action")`);
-  await raj.waitForSelector('[data-type="rest"] [data-panel="rest-test"]');
+  await raj.waitForSelector('.fa-drawer[data-type="rest"] [data-panel="rest-test"]');
   assert.equal(await raj.inputValue('[data-panel="rest-test"] [data-param="toEmail"]'), 'to@example.com');
   await raj.fill('[data-panel="rest-test"] [data-param="subject"]', 'Claim received');
   await raj.click('[data-panel="rest-test"] >> text=Send test request');

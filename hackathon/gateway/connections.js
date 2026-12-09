@@ -443,8 +443,9 @@ export function createConnections({
       const record = await load(id);
       if (record.type !== 'mcp' && record.type !== 'rest') throw new HttpError(400, 'invalid_type', `"${record.name}" can't take a credential`);
       const secret = record.type === 'mcp' ? await storeMcpCredential(record, value, user) : await storeRestCredential(record, value, user);
+      // errors seen with the old credential no longer say anything
       return present(await store.update(key(id), (r) => ({
-        ...r, credentialId: secret.id, connectedBy: user?.name || null, connectedAt: iso(now()),
+        ...r, credentialId: secret.id, connectedBy: user?.name || null, connectedAt: iso(now()), discoveryError: null, lastTest: null,
       })));
     },
 
@@ -593,6 +594,8 @@ export function createConnections({
           tools = (await mcp.listTools()).slice(0, MAX_TOOLS).map(readTool);
         });
       } catch (e) {
+        // remembered, so the Connections screen can say what's wrong
+        await store.update(key(id), (r) => ({ ...r, discoveryError: { at: iso(now()), message: String(e.message).slice(0, 300) } }));
         if (e instanceof HttpError) throw e;
         throw new HttpError(502, 'discovery_failed', `Couldn't list the tools of "${record.name}": ${e.message}`);
       }
@@ -601,6 +604,7 @@ export function createConnections({
         server: { name: server.name || null, title: server.title || null, version: server.version || null },
         tools,
         discoveredAt: iso(now()),
+        discoveryError: null,
       })));
     },
 

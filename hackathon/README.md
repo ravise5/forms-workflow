@@ -108,7 +108,8 @@ Experience Workspace, it uses the SDK's IMS token and lists forms through the DA
 |---|---|
 | **Automations** (`#automations`) | List: form, status, generator, run counts and success rate. Detail: the workflow as a read-only diagram (click a step for its settings), field mapping, requirements, recent runs; **Edit workflow**, **Pause** / **Activate**, **Continue setup** for drafts. The pre-configured automation is read-only. |
 | **New automation** (`#new`) | The wizard below. |
-| **Connections** (`#connections`) | Shared by all automations and connected once by an admin. **MCP servers**: add one by URL (Streamable HTTP) with no auth, a Bearer token or custom headers; its tools are discovered (`tools/list`) and shown as chips; **Test a tool** with sample arguments (called through the gateway); **Refresh tools**, **Replace credential**, **Remove** (refused while an automation uses it). "Ready to connect" offers the local mock MCP servers (HubSpot, Slack, Email, Salesforce). **Custom REST connectors**: base URL, auth and actions defined by hand or imported from cURL, with a test panel that shows the masked request ([below](#custom-rest-connectors-and-call_action-steps)); **Import from cURL** creates a connector and its first action from one pasted command ([below](#import-from-curl)); "Ready to connect" offers the Slack, Email and Salesforce [REST presets](#rest-presets-slack-email-and-salesforce) (when not connected) and the mock Acme Policy Admin API with its sample cURL commands. There are only two kinds of connection: MCP servers and REST APIs. "Platform" shows the LLM provider and the workflow engine. "Stored secrets" lists everything the gateway holds, masked, with its owner. |
+| **Connections** (`#connections`) | A catalog of everything automations can use, connected once by an admin ([details](#connections-catalog)). Tiles grouped **Needs attention** (errors, missing credentials, and services automations are waiting for), **Connected** and **Available** (presets and mock services not added yet), with search (names, tools and actions) and filter chips; each tile opens a **drawer** with Test, tools or actions, credentials, *Used by* and activity. One **Add connection** picker: suggested services, then **MCP server**, **REST API**, **REST preset…** or **Import from cURL**. Two kinds of connection: MCP servers and REST APIs. The tab shows how many need attention. |
+| Header | **Platform chip**: `✦ AI: <model> · Local engine ▾` (or `No AI · rules`) on every tab; its popover shows the LLM provider and the engines, and opens **All secrets** (every secret the gateway holds, masked). |
 | **Runs** (`#runs`) | Every submission, filterable by automation. Detail: the run on the workflow diagram ([below](#workflow-diagram-editor-refine-and-validation)), status history, delivery, step log, gateway calls, the related review submission, submitted data and outputs. Updates live. |
 
 The **New automation** wizard:
@@ -176,6 +177,64 @@ endpoints and was verified against Amazon Bedrock (Claude Opus 5.5).
 
 **Try it**: [Act 1](#demo-walkthrough).
 
+### Connections catalog
+
+The Connections tab as a catalog (Option A of the design exploration): what's connected, what's
+broken, and what automations are waiting for, at a glance.
+
+**What it does**
+
+- **Tiles**, grouped:
+  - **Needs attention**: connections whose tool discovery failed (`Error · 401`, with the
+    message), that have no credential, or whose last test failed (**Fix** opens the drawer), and
+    **services automations are waiting for**: a placeholder step (`Needed by 1 automation`,
+    "Waiting: <automation> · <step>") or a connection id that doesn't exist yet, such as a preset
+    a generated workflow uses. **Connect** opens the picker on that service.
+  - **Connected**: each tile says what it is and provides (`MCP · 3 tools`, `REST · 2 actions`)
+    and how many automations use it.
+  - **Available**: the presets and mock services that aren't added yet, with **Connect**.
+  - Every local mock says **Mock · no AI**; presets say **Preset**.
+- **Search** over names, ids, descriptions, tools and actions (`claim_history` finds Acme Fraud
+  Check); **filter chips** All / Connected / Needs attention / Available with counts; **Group by**
+  status or kind (MCP servers, REST APIs, not connected yet). The Connections tab shows the
+  number that need attention.
+- **A drawer per connection**, from the right: what it is (kind, status, Mock, Preset), its main
+  actions (**▷ Test a tool** and **↻ Refresh tools** for MCP; **▷ Test action**, **+ Add
+  action**, **Import from cURL** for REST; **⋯** → Replace credential, Remove connection), what's
+  wrong and which automations it affects, then sections: Tools or Actions, **Credentials**
+  (masked, who stored it and when, **Replace**, **All secrets**), **Used by** (automations and
+  their steps), **Activity** (added, credential stored, tools discovered or failed, tests, and
+  calls made by runs) and Details. Test panels, the credential form and the action editor open
+  at the top of the drawer. Escape or the backdrop closes it.
+- **One Add connection picker**: a search box (pasting a `curl …` command, an MCP URL or an API
+  URL jumps to the matching form), **Suggested** services (needed ones first; already-added ones
+  are marked ✓), then **MCP server**, **REST API**, **REST preset…** and **Import from cURL**.
+  A service an automation waits for offers **Connect with MCP**, **Add custom REST connector**
+  or **Import from cURL**, with "For <automation> (step …)".
+- **Header platform chip** instead of the Platform section: `✦ AI: <model> | Local engine ▾`, or
+  `No AI · rules`, on every tab. Its popover shows the LLM provider and the engines, with one-line
+  explanations behind ⓘ, and **All secrets** (the former Stored secrets table).
+- **Links keep working**: the wizard's "X isn't connected" links
+  (`#connections?add=<id>&kind=mcp|rest|curl&name=…&from=new&bind=…`) open the picker on the
+  prefilled form, with **Back to the automation**; adding an MCP server from the wizard still
+  returns to it and connects the placeholder. `#connections?open=<id>` opens a drawer.
+- One-line copy, with longer explanations in ⓘ tips. Positive pills and badges use `#0e6e4f` for
+  4.5:1 contrast at 12 px.
+
+**Code**: app `views/connections.js` (catalog, drawer, picker), `views/platform.js` (header chip,
+All secrets), `views/rest-connector.js` (`restDetail`), `dom.js` (`openOverlay`, `openPopover`,
+`logo`, `pill`, `tip`), `form-automations.js` (header, tab count), `form-automations.css`;
+gateway `gateway/admin.js` (`connectionsOverview`, `connectionActivity`), `gateway/connections.js`
+(`discoveryError`). Tests: `test/admin.test.js` (overview, needed, health, activity),
+`scripts/browser-smoke.js`.
+
+**Real or mocked**: real; *Used by*, needed services and activity come from the automations and
+the runs' audit records.
+
+**Try it**: Act 1 step 1. To see **Needs attention**: add an MCP server with a wrong token
+(**Add connection → Suggested → HubSpot**, any token), or save a draft whose description names a
+service that isn't connected (*Open a ticket in Zendesk*).
+
 ### Agent steps and MCP connections
 
 An **agent step** (`type: agent`) is the workflow step that works with third-party services. It's an
@@ -221,6 +280,11 @@ LLM tool-use loop over the tools of MCP servers that an admin connected once.
 
 **In the app**
 
+- Connections: an MCP server's tile says how many tools it has and how many automations use it;
+  its drawer has **▷ Test a tool** (pick a tool, edit the sample arguments, **Call tool**), the
+  tool list with a filter and a **Test** per tool, **↻ Refresh tools**, the credential, *Used by*
+  and activity. A server whose tool discovery fails (for example HTTP 401) moves to **Needs
+  attention** with the error and a **Replace credential** button.
 - Diagram: an agent node shows `AI: <model>` (or **needs an LLM** / **no LLM**), its MCP servers
   and tools as chips (`Acme Fraud Check · 2 tools`), and where it hands the run (`⤳ Adjuster
   review if it needs a person or fails`).
@@ -333,11 +397,13 @@ No AI generates or runs them.
 
 **In the app**
 
-- **Connections → Custom REST connectors**: **Import from cURL** and **Add custom REST connector**
-  in the section header; connector cards with their actions (method, path, **Test**, **Edit**,
-  delete), **+ Add action**, **Import from cURL**, **Test an action**, **Replace credential**,
-  **Remove**. The action editor shows the values you can make parameters and a live request
-  preview.
+- **Connections**: **Add connection → REST API** (or **Import from cURL**). A REST connector's
+  drawer has **▷ Test action**, **+ Add action** and **Import from cURL**, its actions (method,
+  name, path, **Test**, **Edit**, delete; "Same input, same request. No AI."), the credential
+  (**Replace**), *Used by*, activity and details; **⋯** has **Replace credential** and **Remove
+  connection** (refused while an automation uses it). The action editor shows the values you can
+  make parameters and a live request preview; the import box offers the samples from the API's
+  docs when there are any (**Use this example**).
 - **Diagram**: a `call_action` node shows **REST action**, **no AI** and the request line (`GET
   /policies/{{policyNumber}}`). In a run it shows the response status (`HTTP 200`).
 - **Step editor**: connector, action, the request preview, each parameter with a value or
@@ -392,9 +458,10 @@ REST presets now: custom REST connectors with the base URL, sign-in and actions 
   they're connected**: they show up as unmet connections, not as an invalid workflow. So a
   description generated with nothing connected is a valid draft with placeholders and connections
   to add (it used to fail validation and fall back to the rules).
-- In the app: the presets are under **Connections → Custom REST connectors** with a *Preset*
-  badge and their actions. When one isn't connected, "Ready to connect" offers it: **Use** fills
-  in the form (paste the token), and the test panel opens on its first action. The step menu (+ on
+- In the app: the presets are REST tiles with a *Preset* pill. When one isn't connected, it's under
+  **Available** (or **Needs attention**, if an automation already uses its id) and in **Add
+  connection → REST preset…**: **Connect** fills in the form (paste the token), and the drawer
+  opens on a test of its first action. The step menu (+ on
   an arrow) has **Send an email**, **Post to Slack** and **Create a Salesforce case**, which add a
   `call_action` on the preset. A review step's panel picks the connector, the action and the
   message fields.
@@ -447,8 +514,8 @@ Nothing to do for the demo: restart `npm start`.
 **Real or mocked**: the presets and migration are real; the demo points them at the local mocks.
 The real Slack, email and Salesforce endpoints weren't called.
 
-**Try it**: Act 1 step 1 ([Demo walkthrough](#demo-walkthrough)), or remove the Email connector in
-Connections and add it back from "Ready to connect".
+**Try it**: Act 1 step 1 ([Demo walkthrough](#demo-walkthrough)), or open **Connections → Add
+connection → REST preset…**.
 
 ### Import from cURL
 
@@ -458,15 +525,14 @@ first action. Parsing only: nothing is sent while importing, and no AI is involv
 **What it does**
 
 - **Visible wherever you add a connection**:
-  - **Connections → Custom REST connectors**: **Import from cURL** next to **Add custom REST
-    connector**;
-  - the "Add an app connection" card's "Any other service" picker;
+  - **Connections → Add connection → Import from cURL** (pasting a `curl …` command into the
+    picker's search box goes straight there too);
   - on placeholder nodes, in their side panel and in "Services in your description" (**Connect
     with MCP** or **Add custom REST connector** or **Import from cURL**), prefilled with the
     service's name;
   - in a `call_action` step's panel;
-  - on the Acme Policy Admin "Ready to connect" suggestion (prefilled with its first sample);
-  - on each connector card, next to **+ Add action**, to add another action. The paste box is
+  - in a REST connector's drawer, next to **+ Add action**, to add another action, with the
+    samples from the API's docs (Acme Policy Admin has two) one click away. The paste box is
     shown directly, not folded away.
 - **A new connector from one paste** (`POST connections/import-curl`):
   - **Base URL**: the URL's origin plus the leading path up to the last version-like segment
@@ -707,8 +773,9 @@ panel shows; to see it anyway, throttle the network in the browser's dev tools (
   signing secret, engine key and engine webhook URL. Responses carry secret ids and masked values
   only.
 - Encrypted at rest with AES-256-GCM under `SECRETS_MASTER_KEY`, each bound to its record id.
-  **Connections → Stored secrets** lists them, masked, with their owner. Values can be replaced,
-  never read back.
+  Each connection's drawer shows its credential under **Credentials**, masked, with who stored
+  it and when; the header's platform popover opens **All secrets**, every secret with its owner.
+  Values can be replaced, never read back.
 - Engines never receive stored credentials: they call the gateway's broker routes with their
   engine key, and the gateway injects the MCP or connection credential, only for the connections
   and tools the automation's definition uses. The local engine
@@ -724,7 +791,7 @@ panel shows; to see it anyway, throttle the network in the browser's dev tools (
 
 **Real or mocked**: real; the master key comes from `.env` instead of a secrets manager or KMS.
 
-**Try it**: open **Connections → Stored secrets**. Check that a credential isn't stored in clear
+**Try it**: open the header's platform chip → **All secrets**. Check that a credential isn't stored in clear
 text (`npm run smoke:browser` also checks that no secret from `.env` reaches the app's page):
 
 ```bash
@@ -780,8 +847,8 @@ Calls made by the wizard's **Test** carry a test flag (`_meta`), and the mocks m
 |---|---|---|
 | Acme Fraud Check | `agents/acme-fraud-check/`, http://localhost:8791/mcp (`ACME_FRAUD_API_KEY`) | Stand-in for the customer's own MCP server. Tools: `check_claim_fraud {policyNumber, incidentDate, amount, photoCount, description}` → `{decision, confidence, riskScore, findings, nextAction, summary}`; `get_claim_history {policyNumber}`; `get_policy {policyNumber}`. Risk score from: the watchlist policy `P-66666` (which also has 2 claims in the last 12 months), no photos, an amount over $10,000, a missing or future incident date, an incident more than 90 days ago. Result `low_risk` (0.91, `continue`), `medium_risk` or `high_risk` (`needs_human`). The demo claim gives `low_risk`, 0.91. |
 | HubSpot | http://localhost:8792/hubspot/mcp (`MOCK_HUBSPOT_TOKEN`) | `search_contacts {query}`, `create_contact {email, firstname, lastname, …}` (fails on a duplicate email; test calls aren't kept). Pre-seeded contact `sam.lee@example.com`. For the "add a new third party" moment in Act 1. |
-| Slack, Email, Salesforce MCP | http://localhost:8792/slack/mcp, `/email/mcp`, `/salesforce/mcp` (`MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN`) | `post_message`, `list_channels`; `send_email`; `create_case`, `create_record`. Offered under **Connections → Ready to connect**. |
-| Acme Policy Admin | http://localhost:8792/policy-admin/v1 (`x-api-key: MOCK_POLICY_ADMIN_KEY`) | The insurer's core policy system: a REST API with **no MCP server**, for the custom REST connector moment. `GET /policies/{policyNumber}` (the policy table's rows plus `coverage` and `currency`; 404 when unknown), `POST /claims/{claimId}/notes {text, author?, policyNumber?}` → 201. Every call is listed in the inbox's "Acme Policy Admin" column (method, path, status, TEST). Offered under **Connections → Custom REST connectors → Ready to connect** with its sample cURL commands. |
+| Slack, Email, Salesforce MCP | http://localhost:8792/slack/mcp, `/email/mcp`, `/salesforce/mcp` (`MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN`) | `post_message`, `list_channels`; `send_email`; `create_case`, `create_record`. Offered under **Connections → Available** and **Add connection**. |
+| Acme Policy Admin | http://localhost:8792/policy-admin/v1 (`x-api-key: MOCK_POLICY_ADMIN_KEY`) | The insurer's core policy system: a REST API with **no MCP server**, for the custom REST connector moment. `GET /policies/{policyNumber}` (the policy table's rows plus `coverage` and `currency`; 404 when unknown), `POST /claims/{claimId}/notes {text, author?, policyNumber?}` → 201. Every call is listed in the inbox's "Acme Policy Admin" column (method, path, status, TEST). Offered under **Connections → Available** and **Add connection**; its sample cURL commands appear in the connector's import box. |
 | Mailtrap-style email API | http://localhost:8792/api/send/{inboxId} (`Authorization: Bearer MOCK_EMAIL_API_KEY`) | Same request shape as Mailtrap's sandbox send: `{from: {email, name?}, to: [{email}], subject, text}` → `{success: true, message_ids}`; 401 without the key, 400 without from, to or subject. The email appears in the inbox's Email column (from "Mailtrap-style API"). For the "any API from one cURL command" moment. |
 | Slack, email, Salesforce APIs | `mocks/`, http://localhost:8792 | The Slack Web API's `chat.postMessage` (`/slack/api/chat.postMessage`, Bearer `MOCK_SLACK_WEBHOOK_TOKEN`; a `<url\|label>` link in the text is shown as a button), an HTTP email API (`/email/v1/send`) and Salesforce REST sObject create (`/salesforce/services/data/v60.0/sobjects/{object}/`), used by the [REST presets](#rest-presets-slack-email-and-salesforce). Requests with `X-Adobe-Forms-Test: true` are marked [TEST]. |
 | Inbox | http://localhost:8792/ | Ana's view of everything the mocks received: Slack messages with review links, emails, Salesforce cases, HubSpot contacts and Acme Policy Admin calls, with the tool that made each and [TEST] marks (`/api/messages` as JSON). Kept in memory, so it's cleared when the services restart. |
@@ -829,7 +896,7 @@ Nothing is presented as AI unless an LLM actually ran.
 `views/diagram.js` (`assessLabel`), `views/workflow-editor.js` (`refinedBadge`), `engine/steps.js`
 (`RULES_SOURCE`), `gateway/admin.js` (server-set `generatedBy` and refinements).
 
-**Try it**: the header badge, **Connections → AI provider (LLM)**, the banner after **Generate
+**Try it**: the header's platform chip and its popover, the banner after **Generate
 workflow**, the chip on *Damage assessment* in the diagram, the step details in Runs, and the
 "Assessment made by" field on the review form. To see the AI labels, [enable an
 LLM](#enabling-a-real-llm).
@@ -838,6 +905,29 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Connections catalog (checkpoint, 2026-12-09)
+
+- The Connections tab is a catalog ([details](#connections-catalog)): tiles grouped Needs
+  attention / Connected / Available, search and filter chips, group by status or kind, and a
+  count on the tab.
+- A drawer per connection with test, tools or actions, credentials, Used by and activity; the
+  test panels, credential form and action editor open inside it.
+- One **Add connection** picker: suggested and needed services, then MCP server, REST API, REST
+  preset… and Import from cURL; pasting a curl command or a URL jumps to the right form.
+- Platform (LLM and engine) moved to a header chip with a popover; Stored secrets became each
+  connection's Credentials plus an **All secrets** view.
+- Gateway: `GET connections` adds `usedBy`, `health`, `calls24h`, `lastCall` and the `needed`
+  services; new `GET connections/{id}/activity`; failed tool discovery is remembered.
+- Contrast: positive pills and badges use `#0e6e4f`.
+- The import box offers the samples from the API's docs (Acme Policy Admin) as **Use this
+  example**.
+- Review fixes before the checkpoint: toasts show above drawers and modals; overlays live in their
+  own layer, so the Runs tab's refresh can't strand one; a new credential clears the old error
+  (and an MCP server's tools are listed again); a missing connection id and a same-named
+  placeholder are separate needs; the picker's URL and curl shortcut runs on paste or Enter, not
+  while typing; Shift+Tab stays inside dialogs; the wizard's "LLM settings" opens the header's
+  platform chip.
 
 ### Slack, Email and Salesforce as REST presets (checkpoint, 2026-12-09)
 
@@ -1155,7 +1245,7 @@ longer validate.
 |---|---|---|---|
 | `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): gateway, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
-| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
+| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/` | Root `npm install` |
 | `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`) and the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
@@ -1172,13 +1262,15 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
 
 **Act 1: Raj builds the automation** (Form Automations app)
 
-1. **Connections**: under **MCP servers**, *Acme Fraud Check* (the customer's own MCP server) shows
-   *Connected* by "Acme admin" with its tools as chips: `check_claim_fraud`, `get_claim_history`,
-   `get_policy`. **Test a tool** → `check_claim_fraud` → **Call tool**: `low_risk`, confidence 0.91,
-   "called through the gateway; the credential stayed there". Under **Custom REST connectors**, the
-   Slack, Email and Salesforce **presets** (REST, *Preset*, their actions listed, credentials
-   masked), and the LLM card. Agent steps need an LLM
-   ([Enabling a real LLM](#enabling-a-real-llm)); without one they hand every claim to the adjuster.
+1. **Connections**: the catalog. Under **Connected**, *Acme Fraud Check* (the customer's own MCP
+   server, `MCP · 3 tools`) and the Slack, Email and Salesforce **presets** (`REST`, *Preset*);
+   all *Mock · no AI*. Under **Available**, HubSpot and Acme Policy Admin, not added yet. Click
+   *Acme Fraud Check*: the drawer shows its tools, the credential (masked, stored by "Acme
+   admin"), the automations that use it and its activity. **▷ Test a tool** → `check_claim_fraud`
+   → **Call tool**: `OK`, `low_risk`, confidence 0.91, "Through the gateway: the credential stayed
+   there". The header chip says `✦ AI: <model>` (or `No AI · rules`); click it for the LLM and the
+   engine. Agent steps need an LLM ([Enabling a real LLM](#enabling-a-real-llm)); without one they
+   hand every claim to the adjuster.
 2. **Automations → New automation → Report a car claim → Use the demo description**, and add two
    sentences at the end: *Add the customer to HubSpot. Add a note to the claim in Acme Policy
    Admin.* Pick the generator (with an LLM,
@@ -1193,8 +1285,8 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
    REST connector** or **Import from cURL**. The editor says "2 steps need a connection". The draft can be saved, but
    Check, Test and Activate wait until they're connected.
    **The HubSpot moment**: on the *Add the customer to HubSpot* node, click **Connect with MCP**.
-   Connections opens with the HubSpot form prefilled (URL `http://localhost:8792/hubspot/mcp`,
-   Bearer). Paste `MOCK_HUBSPOT_TOKEN` from `hackathon/.env`
+   Connections opens with **Add connection** on the HubSpot form, prefilled (URL
+   `http://localhost:8792/hubspot/mcp`, Bearer). Paste `MOCK_HUBSPOT_TOKEN` from `hackathon/.env`
    (`grep '^MOCK_HUBSPOT_TOKEN=' hackathon/.env`) and click **Add and discover tools**
    (`search_contacts`, `create_contact`). The app returns to the review and **connects the
    placeholder in place**: the node becomes an agent step with HubSpot's tools, its settings open,
@@ -1202,15 +1294,15 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
 4. **The core-system moment** ("your policy system has no MCP server; add it as a custom REST
    connector in a minute"): on the *Add a note to the claim in Acme Policy Admin* node, click **Add
    custom REST connector**.
-   - The form is prefilled from "Ready to connect": base URL
+   - The form is prefilled from the Acme Policy Admin suggestion: base URL
      `http://localhost:8792/policy-admin/v1`, API key in header `x-api-key`. Paste
      `MOCK_POLICY_ADMIN_KEY` (`grep '^MOCK_POLICY_ADMIN_KEY=' hackathon/.env`), then click **Add
      connector**.
-   - The connector card opens with its **Paste a cURL command** box. In the Ready to connect
-     card, open "API docs: sample cURL commands" and copy the first command. Paste it and click
-     **Import**: you get `GET /policies/{{policyNumber}}` with parameter `policyNumber`, and the
-     API key header is left out. Click **Add action**.
-   - Do the same with the second command (**Import from cURL** on the card):
+   - The connector's drawer opens on its **Paste a cURL command** box, with the two samples from
+     the API's docs below it. Click **Use this example** on the first, then **Import**: you get
+     `GET /policies/{{policyNumber}}` with parameter `policyNumber`, and the API key header is
+     left out. Click **Add action**.
+   - Do the same with the second sample (**Import from cURL** at the top of the drawer):
      `POST /claims/{{claimId}}/notes`.
    - On *get_policy*, click **Test** → **Send test request**: `HTTP 200`, the request with
      `x-api-key: ••••`, Maya's policy in the response, and the output later steps get.
@@ -1258,7 +1350,7 @@ automation). "Your email provider has no MCP server? Paste the cURL from its doc
      --data-raw '{\"from\":{\"email\":\"hello@example.com\",\"name\":\"Mailtrap Test\"},\"to\":[{\"email\":\"to@example.com\"}],\"subject\":\"You are awesome!\",\"text\":\"Congrats\"}'"
    ```
 
-2. **Connections → Custom REST connectors → Import from cURL**, paste it, **Read command**. You
+2. **Connections → Add connection → Import from cURL**, paste it, **Read command**. You
    get base URL `http://localhost:8792/api`, sign-in **Bearer token**, and the action
    `create_send` (`POST /send/12345`) with the JSON body. The orange box says the command
    contains a Bearer token, shown as `••••` plus its last 4 characters.
@@ -1269,7 +1361,7 @@ automation). "Your email provider has no MCP server? Paste the cURL from its doc
 4. **Store the token**: the name is read from the host (*Localhost* here, *Mailtrap* for the
    real API); rename it *Mailtrap (mock)*, tick **Store this credential**, then **Create
    connector and action**.
-5. **Test**: the card opens the test panel prefilled with the examples. Change the subject and
+5. **Test**: the connector's drawer opens on the test panel, prefilled with the examples. Change the subject and
    **Send test request**: `HTTP 200`, the request with `authorization: Bearer ••••`, and
    `message_ids`. The mock inbox (http://localhost:8792/) shows the email under Email. The action
    is now available to `call_action` steps and as an agent tool.
@@ -1302,8 +1394,8 @@ Without Act 1, the claim form uses the pre-configured automation `auto_claims_fn
 Auto-approve path: policy `P-10442` and "a stone chipped the windshield" ($450). Other mock
 policies: `P-66666` (fraud watchlist), `P-30017` (lapsed). `npm run reset` clears all local state
 (submissions, secrets, MCP connections added in the app, app-created automations, form bindings).
-To repeat the HubSpot moment, reset (stop `npm start` first); **Connections → HubSpot → Remove**
-works only while no automation uses it.
+To repeat the HubSpot moment, reset (stop `npm start` first); **Connections → HubSpot → ⋯ → Remove
+connection** works only while no automation uses it.
 
 ## Troubleshooting
 
@@ -1351,8 +1443,8 @@ If a reviewer's submit fails to reach the engine, the link is released so they c
 
 **Is an LLM configured?**
 
-- The app header shows "No LLM: rule-based, no AI" or "AI: <model> via <host>".
-- **Connections → Platform → AI provider (LLM)** says *Configured* or *Not configured*.
+- The app header's platform chip shows `No AI · rules` or `✦ AI: <model>`; click it: **AI provider
+  (LLM)** says *Configured* (with the model, host and API) or *Not configured*.
 - At startup the engine logs `ai_assess steps use …` or `no LLM provider configured: …`.
 - A failed call is logged (`[gateway] generate: LLM failed (HTTP 400), used the rule-based logic`,
   `[engine] ai_assess …: LLM failed …`) and labeled in the app; in Runs, click the assessment step
@@ -1484,8 +1576,8 @@ Provider quirks are handled for you:
 
 What changes in the UI:
 
-- The header badge shows `AI: <model> via <host> (<api>)`; **Connections → AI provider (LLM)** says
-  *Configured*.
+- The header chip shows `✦ AI: <model>`; its popover says *Configured*, with `<model> via <host>
+  (<api>)`.
 - **Describe** offers "Automatic: AI (<model>)" (the default; the rule-based template if the call
   fails) and "AI only". The review banner says **Generated by AI**, or **Generated by rules (no
   AI)** with **LLM failed (…) → rules** when the call failed.
@@ -1627,7 +1719,9 @@ masked values only.
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `session` | Who's signed in; engine, LLM and generator status |
-| GET | `connections`, `secrets` | Connections with masked credentials; stored secrets, masked |
+| GET | `connections` | `{connections, needed}`: connections with masked credentials, plus `usedBy` (automations and their steps), `health` (`{ok, label, reason}`: tool discovery errors, no credential, a failed last test), `calls24h` and `lastCall`; `needed`: services automations wait for (placeholder steps, or connection ids that don't exist, e.g. a preset not connected yet) with the automations and steps |
+| GET | `connections/{id}/activity` | `{events}`: added, credential stored, tools discovered or failed, last test, and the tool and action calls of runs (newest first, at most 25) |
+| GET | `secrets` | Stored secrets, masked |
 | POST | `connections` | MCP server `{type: "mcp", name, id?, description?, url, auth: {type: none\|bearer\|headers, headers?}, credential?}` (a token, or an object of header values) |
 | POST | `connections` (REST) | `{type: "rest", name, id?, description?, baseUrl, auth: {type: none\|api_key\|bearer\|basic\|oauth2, in?, name?, tokenUrl?, scope?, clientAuth?}, defaultHeaders?, timeoutMs?, actions?, credential?, curl?: {command, storeCredential}, preset?: slack\|email\|salesforce}`; a preset fills in what isn't given (base URL, auth, actions, id, name); the credential is a key or token, `{username, password}` or `{clientId, clientSecret}`. With `curl.storeCredential: true` (the user's consent), the credential is read from the command for the chosen auth. Actions take `bodyEncoding: json\|form` and parameters an optional `example` and `default` (used when a step gives no value; agents may leave such a parameter out) |
 | PATCH, DELETE | `connections/{id}` | Update an MCP server or REST connector (moving it to another host, or changing its auth, drops the credential); remove a connection (409 while an automation uses it) |
@@ -1765,6 +1859,9 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
   "Run/Use/Check with/Add … to <Name>" and "in/with/from <Two Or More Words>").
 - Binding a placeholder is keyword-based (tool and action names against the step's sentence);
   check the step it opens.
+- Connections catalog: the drawer covers the right part of the grid; there's no table view (worth
+  adding beyond about 30 connections). Activity lists the latest 25 events and reads every run's
+  audit records, which is fine locally but wouldn't scale as is.
 - Slack's Web API reports some errors with HTTP 200 and `"ok": false`; REST connectors judge
   success by status code only, so such a failure counts as sent (the mock answers 401 or 400).
 - REST connectors: JSON or flat form-encoded bodies (no multipart or nested form fields), no

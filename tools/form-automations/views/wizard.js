@@ -476,7 +476,12 @@ function check(app, state, go) {
   const linkFor = (r) => {
     if (r.ok) return null;
     if (r.kind === 'connection' || r.kind === 'tool') return h('a', { href: '#connections' }, r.kind === 'tool' ? 'Check its tools' : 'Connect it');
-    if (r.kind === 'llm') return h('a', { href: '#connections' }, 'LLM settings');
+    // the LLM is in the header's platform chip
+    if (r.kind === 'llm') {
+      return h('button', {
+        type: 'button', class: 'fa-button fa-button-link', onClick: () => document.querySelector('[data-panel="platform"]')?.click(),
+      }, 'LLM settings');
+    }
     if (r.kind === 'placeholder') {
       return h('a', {
         href: '',

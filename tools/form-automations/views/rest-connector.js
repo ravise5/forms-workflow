@@ -3,7 +3,7 @@
 // test an action: the app shows the exact request the gateway made (credentials masked) and the
 // response. Credentials are write-only: they go to the gateway and are only ever shown masked.
 import {
-  badge, busy, button, definitionList, field, formatDate, h, jsonBlock, setContent,
+  badge, busy, button, field, h, jsonBlock, setContent,
 } from '../dom.js';
 import {
   literals, makeParameter, previewRequest, suggestName,
@@ -170,20 +170,22 @@ export function addRestForm(app, { preset = {}, onAdded, onCancel }) {
   );
 }
 
+/** Stores (or replaces) a REST connector's credential; onDone(saved). */
 function restCredentialForm(app, connection, onDone) {
   const inputs = credentialInputs(connection.auth);
   const save = button('Save credential', null, { kind: 'primary' });
   save.addEventListener('click', busy(save, async () => {
     await app.api.put(`connections/${connection.id}/credential`, { value: inputs.read() });
     app.toast(`${connection.name}: credential stored. It can't be viewed again.`);
-    onDone();
+    await onDone(true);
   }, app));
   return h(
     'div',
-    { class: 'fa-inline-form' },
+    { class: 'fa-inline-form', dataset: { panel: 'credential' } },
+    h('h4', {}, connection.connected ? 'Replace credential' : 'Connect'),
     inputs.fields,
-    h('p', { class: 'fa-help' }, 'Write-only: stored encrypted on the gateway and only shown masked.'),
-    h('div', { class: 'fa-actions' }, save, button('Cancel', onDone)),
+    h('p', { class: 'fa-help' }, 'Write-only: stored encrypted on the gateway, never shown again.'),
+    h('div', { class: 'fa-actions' }, save, button('Cancel', () => onDone(false))),
   );
 }
 
@@ -216,6 +218,7 @@ function readExample(text) {
  */
 export function actionEditor(app, connection, {
   action, draft: initial, importing = false, onSaved, onCancel, onSubmit, submitLabel, baseUrl,
+  examples = [],
 }) {
   const editing = Boolean(action);
   const base = () => (baseUrl ? baseUrl() : connection.baseUrl);
@@ -395,6 +398,20 @@ export function actionEditor(app, connection, {
     h('label', {}, 'Paste a cURL command from the API\'s docs'),
     h('p', { class: 'fa-help' }, 'It\'s read, not sent. Credentials in it are left out of the action. {id}, {{id}} and :id become parameters.'),
     curl,
+    examples.length ? h(
+      'div',
+      { class: 'fa-curl-examples' },
+      h('p', { class: 'fa-help' }, 'From the API\'s docs:'),
+      examples.map((command, i) => h(
+        'div',
+        { class: 'fa-curl-example', dataset: { example: String(i) } },
+        h('pre', { class: 'fa-json fa-curl', dataset: { curl: '' } }, command),
+        button('Use this example', () => {
+          curl.value = command;
+          curl.focus();
+        }, { kind: 'link' }),
+      )),
+    ) : null,
   );
   const importButton = button('Import', null, { kind: 'primary' });
   importBox.append(h('div', { class: 'fa-actions' }, importButton));
@@ -655,96 +672,80 @@ export function restTestPanel(app, connection, { actionName, onClose }) {
   );
 }
 
-/** A custom REST connector: settings, actions, test panel. */
-export function restCard(app, connection, rerender, { openEditor = false, openTest = null } = {}) {
-  const card = h('article', { class: 'fa-card fa-card-wide fa-card-rest', dataset: { connection: connection.id, type: 'rest' } });
-  const render = (mode = null, arg = null) => {
-    let panel = null;
-    if (mode === 'test') panel = restTestPanel(app, connection, { actionName: arg, onClose: () => render() });
-    if (mode === 'credential') panel = restCredentialForm(app, connection, rerender);
-    if (mode === 'action' || mode === 'import') {
-      panel = actionEditor(app, connection, {
-        action: arg,
-        importing: mode === 'import',
-        onSaved: (updated) => {
-          Object.assign(connection, updated);
-          render();
-        },
-        onCancel: () => render(),
+/**
+ * A REST connector's parts for the connection drawer: its buttons, its actions, its settings and
+ * the panels (test, action editor, cURL import, credential) that open at the top of the drawer.
+ * @param {Object} ctx - {showPanel(mode, arg), refresh()}
+ */
+export function restDetail(app, connection, ctx) {
+  const actions = connection.actions || [];
+  const removeAction = async (action) => {
+    // eslint-disable-next-line no-alert
+    if (!window.confirm(`Delete the action ${action.name}?`)) return;
+    await app.api.del(`connections/${connection.id}/actions/${encodeURIComponent(action.name)}`);
+    app.toast(`${connection.name}: action ${action.name} deleted.`);
+    await ctx.refresh();
+  };
+  const panel = (mode, arg) => {
+    if (mode === 'test') return restTestPanel(app, connection, { actionName: arg, onClose: () => ctx.showPanel(null) });
+    if (mode === 'credential') {
+      return restCredentialForm(app, connection, async (saved) => {
+        if (saved) await ctx.refresh();
+        else ctx.showPanel(null);
       });
     }
-    const remove = button('Remove', null, { kind: 'quiet' });
-    remove.addEventListener('click', busy(remove, async () => {
-      // eslint-disable-next-line no-alert
-      if (!window.confirm(`Remove ${connection.name}? Its credential is deleted.`)) return;
-      await app.api.del(`connections/${connection.id}`);
-      app.toast(`${connection.name} removed.`);
-      rerender();
-    }, app));
-    const removeAction = async (action) => {
-      // eslint-disable-next-line no-alert
-      if (!window.confirm(`Delete the action ${action.name}?`)) return;
-      Object.assign(connection, await app.api.del(`connections/${connection.id}/actions/${encodeURIComponent(action.name)}`));
-      render();
-    };
-    const actions = connection.actions || [];
-    setContent(
-      card,
-      h(
-        'header',
-        { class: 'fa-card-head' },
-        h('h3', {}, connection.name),
-        h(
-          'div',
-          { class: 'fa-badges' },
-          badge('REST', 'info', 'Custom REST connector'),
-          connection.preset ? badge('Preset', 'neutral', `Made from the ${connection.preset} preset`) : null,
-          connection.connected ? badge('Connected', 'positive') : badge('Not connected', 'negative'),
-          connection.mock ? badge('Mock', 'neutral', 'A local mock API, not a real account') : null,
-        ),
-      ),
-      connection.description ? h('p', { class: 'fa-muted' }, connection.description) : null,
-      definitionList([
-        ['Id', h('code', {}, connection.id)],
-        ['Base URL', h('code', {}, connection.baseUrl)],
-        ['Auth', authLabel(connection.auth)],
-        ['Credential', connection.credential ? h('code', { class: 'fa-masked' }, connection.credential.masked) : null],
-        ['Default headers', Object.keys(connection.defaultHeaders || {}).length ? Object.keys(connection.defaultHeaders).join(', ') : null],
-        ['Timeout', `${(connection.timeoutMs || 10000) / 1000} s`],
-        ['Connected by', connection.connectedBy],
-        ['Last test', connection.lastTest && `${connection.lastTest.tool}: ${connection.lastTest.ok ? `HTTP ${connection.lastTest.status}` : connection.lastTest.error || 'failed'} · ${formatDate(connection.lastTest.at)}`],
-      ]),
-      h('h4', {}, `Actions (${actions.length})`),
-      actions.length ? h('ul', { class: 'fa-action-list' }, actions.map((a) => h(
-        'li',
-        { dataset: { action: a.name } },
-        methodBadge(a.method),
-        h('code', { class: 'fa-action-path' }, a.path),
-        h('strong', {}, a.name),
-        a.description ? h('span', { class: 'fa-muted' }, a.description) : null,
-        h(
-          'span',
-          { class: 'fa-actions fa-action-buttons' },
-          button('Test', () => render('test', a.name)),
-          button('Edit', () => render('action', a)),
-          h('button', {
-            type: 'button', class: 'fa-icon-button', 'aria-label': `Delete ${a.name}`, onClick: () => removeAction(a),
-          }, '×'),
-        ),
-      ))) : h('p', { class: 'fa-muted' }, 'No actions yet. Add one by hand, or paste a cURL command from the API\'s docs (Import from cURL).'),
-      panel || h(
-        'div',
-        { class: 'fa-actions' },
-        button('+ Add action', () => render('action'), { kind: actions.length ? 'secondary' : 'primary' }),
-        button('Import from cURL', () => render('import')),
-        actions.length ? button('Test an action', () => render('test')) : null,
-        connection.auth?.type !== 'none' ? button(connection.connected ? 'Replace credential' : 'Connect', () => render('credential')) : null,
-        remove,
-      ),
-    );
+    if (mode === 'action' || mode === 'import') {
+      return actionEditor(app, connection, {
+        action: arg,
+        importing: mode === 'import',
+        examples: mode === 'import' ? ctx.examples || [] : [],
+        onSaved: () => ctx.refresh(),
+        onCancel: () => ctx.showPanel(null),
+      });
+    }
+    return null;
   };
-  if (openTest) render('test', openTest);
-  else if (openEditor) render(openEditor === 'import' ? 'import' : 'action');
-  else render();
-  return card;
+  const list = h(
+    'section',
+    { class: 'fa-sec', dataset: { sec: 'actions' } },
+    h('h3', { class: 'fa-sec-title' }, `Actions (${actions.length})`),
+    actions.length ? h('ul', { class: 'fa-tool-rows' }, actions.map((a) => h(
+      'li',
+      { class: 'fa-list-row', dataset: { action: a.name } },
+      methodBadge(a.method),
+      h(
+        'div',
+        { class: 'fa-grow' },
+        h('div', {}, h('strong', { class: 'fa-mono' }, a.name), ' ', h('code', { class: 'fa-action-path' }, a.path)),
+        a.description ? h('div', { class: 'fa-muted' }, a.description) : null,
+      ),
+      h(
+        'span',
+        { class: 'fa-actions fa-action-buttons' },
+        button('Test', () => ctx.showPanel('test', a.name), { kind: 'small' }),
+        button('Edit', () => ctx.showPanel('action', a), { kind: 'small' }),
+        h('button', {
+          type: 'button', class: 'fa-icon-button', 'aria-label': `Delete ${a.name}`, onClick: () => removeAction(a),
+        }, '×'),
+      ),
+    ))) : h('p', { class: 'fa-empty' }, 'No actions yet: Add action, or paste a cURL command from the API\'s docs.'),
+    h('p', { class: 'fa-help' }, 'Same input, same request. No AI.'),
+  );
+  return {
+    buttons: [
+      actions.length ? button('▷ Test action', () => ctx.showPanel('test'), { kind: 'primary' }) : null,
+      button('+ Add action', () => ctx.showPanel('action'), { kind: actions.length ? 'secondary' : 'primary' }),
+      button('Import from cURL', () => ctx.showPanel('import')),
+    ],
+    list,
+    facts: [
+      ['Id', h('code', {}, connection.id)],
+      ['Base URL', h('code', {}, connection.baseUrl)],
+      ['Sign-in', authLabel(connection.auth)],
+      ['Default headers', Object.keys(connection.defaultHeaders || {}).length ? Object.keys(connection.defaultHeaders).join(', ') : null],
+      ['Timeout', `${(connection.timeoutMs || 10000) / 1000} s`],
+      ['Preset', connection.preset ? `${connection.preset}${connection.migratedFrom ? ' (migrated from the app connection)' : ''}` : null],
+    ],
+    panel,
+  };
 }
