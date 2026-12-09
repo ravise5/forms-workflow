@@ -28,6 +28,12 @@
  *   {connection, action, input?: {<param>: expression}, onError?: fail|continue|human_review,
  *    escalateTo?}
  * Its output is the action's mapped response fields plus httpStatus.
+ *
+ * Placeholders: when a description names a service that isn't connected, generators still add
+ * its step (an `agent` with no tools, or a `call_action` with no connection) marked
+ * `needsConnection: {service, purpose?}`. Drafts with placeholders validate and can be saved; they
+ * are unmet, blocking requirements, so a workflow can't be tested or activated until every
+ * placeholder is bound to a connection (and the marker removed).
  */
 import {
   checkCondition, checkExpression, listExpressions,
@@ -91,6 +97,11 @@ export function walkSteps(steps, visit, depth = 0, path = 'steps') {
   });
 }
 
+/** A step a generator added for a service that isn't connected yet. */
+export function isPlaceholder(step) {
+  return Boolean(step?.needsConnection) && ['agent', 'call_action'].includes(step?.type);
+}
+
 /**
  * Lists what a definition depends on.
  * @returns {{agents: Array, connections: string[], inputs: string[]}}
@@ -98,11 +109,17 @@ export function walkSteps(steps, visit, depth = 0, path = 'steps') {
  */
 export function collectReferences(definition) {
   const connections = new Set();
+  // steps waiting for a connection: {stepId, name, service}
+  const placeholders = [];
   // MCP tools: {stepId, connection, filter: {mode, names}} for agent steps, {stepId, connection, tool} for review requests
   const tools = [];
   let agentSteps = 0;
   walkSteps(definition?.steps, (step) => {
     if (!step || typeof step !== 'object') return;
+    if (isPlaceholder(step)) {
+      placeholders.push({ stepId: step.id, name: step.name || step.id, service: step.needsConnection.service });
+      return;
+    }
     if (step.type === 'agent') {
       agentSteps += 1;
       (Array.isArray(step.tools) ? step.tools : []).forEach((t) => {
@@ -126,7 +143,7 @@ export function collectReferences(definition) {
     }
   });
   return {
-    connections: [...connections], tools, agentSteps, inputs: Object.keys(definition?.inputs || {}),
+    connections: [...connections], tools, agentSteps, placeholders, inputs: Object.keys(definition?.inputs || {}),
   };
 }
 
@@ -244,7 +261,15 @@ function checkStep(step, where, known) {
   const errors = [];
   const type = own(STEP_TYPES, step?.type);
   if (!type) return [`${where}: unknown step type "${step?.type}"`];
-  type.required.forEach((field) => {
+  if (step.needsConnection !== undefined) {
+    if (!['agent', 'call_action'].includes(step.type)) errors.push(`${where} (${step.id}): only agent and call_action steps can wait for a connection`);
+    else if (typeof step.needsConnection !== 'object' || step.needsConnection === null || typeof step.needsConnection.service !== 'string' || !step.needsConnection.service.trim()) {
+      errors.push(`${where} (${step.id}): needsConnection must be {"service": "<name>"}`);
+    }
+  }
+  // a placeholder has no connection yet
+  const required = isPlaceholder(step) && step.type === 'call_action' ? [] : type.required;
+  required.forEach((field) => {
     if (step[field] === undefined || step[field] === null || step[field] === '') errors.push(`${where} (${step.id}): "${field}" is required`);
   });
   const {
@@ -392,7 +417,14 @@ export function validateDefinition(definition) {
  */
 export function checkRequirements(definition, { connections = [], formFields, llm } = {}) {
   const refs = collectReferences(definition);
-  const requirements = [];
+  const requirements = refs.placeholders.map(({ stepId, name, service }) => ({
+    kind: 'placeholder',
+    id: `placeholder:${stepId}`,
+    stepId,
+    name: service,
+    ok: false,
+    message: `"${name}" needs a connection to ${service}: connect it with MCP or a custom REST connector`,
+  }));
   if (refs.agentSteps) {
     requirements.push({
       kind: 'llm',

@@ -275,7 +275,10 @@ async function appFlow(env, api, log) {
   });
   assert.equal(generated.services.find((x) => x.name === 'Acme Policy Admin').connected, false);
   assert.ok(generated.notes.some((n) => /HubSpot isn't connected/.test(n)), JSON.stringify(generated.notes));
-  assert.ok(!JSON.stringify(generated.definition).includes('hubspot'));
+  // not dropped: placeholder steps, which block testing until they're connected
+  const first = generated;
+  assert.deepEqual(first.definition.steps.filter((x) => x.needsConnection).map((x) => [x.id, x.needsConnection.service]), [['hubspot', 'HubSpot'], ['acme_policy_admin', 'Acme Policy Admin']]);
+  assert.deepEqual(first.requirements.filter((r) => r.kind === 'placeholder').map((r) => r.stepId), ['hubspot', 'acme_policy_admin']);
 
   let hubspot = await admin('POST', 'connections', {
     type: 'mcp', name: 'HubSpot', url: `${env.MOCKS_URL}/hubspot/mcp`, auth: { type: 'bearer' }, credential: env.MOCK_HUBSPOT_TOKEN,
@@ -283,6 +286,12 @@ async function appFlow(env, api, log) {
   assert.ok(!JSON.stringify(hubspot).includes(env.MOCK_HUBSPOT_TOKEN));
   hubspot = await admin('POST', `connections/${hubspot.id}/discover`);
   assert.deepEqual(hubspot.tools.map((t) => t.name).sort(), ['create_contact', 'search_contacts']);
+  const bound = await admin('POST', 'automations/bind', {
+    definition: first.definition, stepId: 'hubspot', connectionId: hubspot.id, form,
+  });
+  assert.deepEqual([bound.type, bound.definition.steps.find((x) => x.id === 'hubspot').tools[0].connection], ['agent', hubspot.id]);
+  assert.ok(bound.requirements.some((r) => r.kind === 'placeholder' && r.stepId === 'acme_policy_admin'), 'the other placeholder is still open');
+  log(`placeholder "Add the customer to HubSpot" connected in place: ${bound.summary}`);
 
   // the core system has no MCP server: add it as a custom REST connector, actions from its cURL docs
   const suggestion = session.suggestions.connections.find((x) => x.type === 'rest');

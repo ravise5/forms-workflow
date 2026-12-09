@@ -11,7 +11,9 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const NODE_W = 236;
 const NODE_H = 74;
 const AGENT_H = 104; // agent steps also show their tools
-const nodeHeight = (step) => (step?.type === 'agent' ? AGENT_H : NODE_H);
+// agent steps also show their tools; placeholders show how to connect them
+const nodeHeight = (step) => (step?.type === 'agent' || step?.needsConnection ? AGENT_H : NODE_H);
+const unbound = (step) => Boolean(step?.needsConnection) && ['agent', 'call_action'].includes(step?.type);
 const TERMINAL_W = 188;
 const TERMINAL_H = 50;
 const GAP_Y = 50; // between steps of a sequence
@@ -193,6 +195,7 @@ export function actionOf(step, connections = []) {
 
 export function summarize(step, { connections = [] } = {}) {
   const connectionName = (id) => connections.find((c) => c.id === id)?.name?.split(' (')[0] || id || '—';
+  if (unbound(step)) return `Not connected: needs ${step.needsConnection.service}`;
   switch (step.type) {
     case 'update_status': return `Sets ${String(step.status || '?').replace(/_/g, ' ').toLowerCase()}${step.publicMessage ? `: ${readable(step.publicMessage)}` : ''}`;
     case 'ai_assess': return humanize(step.task || 'assess');
@@ -507,6 +510,7 @@ function terminalContent(node, options) {
 }
 
 function chipFor(step, entry, options) {
+  if (unbound(step)) return { text: 'Not connected', kind: 'negative', title: `Needs a connection to ${step.needsConnection.service}` };
   if (step.type === 'ai_assess') {
     const source = entry?.source;
     if (source?.type === 'llm') return { text: `AI: ${source.model || 'LLM'}`, kind: 'ai', title: source.label };
@@ -636,7 +640,13 @@ export function createDiagram(options) {
         ? run.entry.detail
         : summarize(step, options);
       let extra = null;
-      if (step.type === 'call_action' && !(run?.entry?.detail && state !== 'pending')) {
+      if (unbound(step)) {
+        extra = h(
+          'span',
+          { class: 'fa-node-sub fa-node-needs' },
+          `Needs ${step.needsConnection.service}`,
+        );
+      } else if (step.type === 'call_action' && !(run?.entry?.detail && state !== 'pending')) {
         const action = actionOf(step, options.connections);
         const connection = (options.connections || []).find((c) => c.id === step.connection);
         extra = h(
@@ -646,7 +656,7 @@ export function createDiagram(options) {
           action ? ` ${action.path}` : `${step.action || '?'} · ${connection?.name || step.connection || 'no connection'}`,
         );
       }
-      if (step.type === 'agent') {
+      if (step.type === 'agent' && !unbound(step)) {
         const target = escalationTarget(definition, step);
         const onError = step.onError || 'human_review';
         const calls = run?.entry?.toolCalls?.length;
@@ -688,6 +698,7 @@ export function createDiagram(options) {
     const classes = [
       'fa-node',
       node.terminal ? `fa-node-terminal fa-node-${node.terminal}` : `fa-node-type-${step.type.replace(/_/g, '-')}`,
+      !node.terminal && unbound(step) ? 'fa-node-unbound' : '',
       state ? `fa-node-state-${state}` : '',
       errors ? 'fa-node-invalid' : '',
       changed ? `fa-node-changed fa-node-${changed}` : '',
@@ -809,7 +820,18 @@ export function createDiagram(options) {
       return button;
     }) : [];
     const nodes = model.nodes.map(renderNode);
-    canvas.replaceChildren(layer, ...labels, ...jumpLabels, ...nodes, ...inserts);
+    // "Connect with MCP / Add custom REST connector" on placeholder nodes (outside the node button)
+    const waiting = options.renderConnect && !overlay
+      ? model.nodes.filter((n) => !n.terminal && unbound(n.step)) : [];
+    const connects = waiting.map((n) => {
+      const content = options.renderConnect(n.step);
+      return content ? h('div', {
+        class: 'fa-node-connect',
+        style: `left:${n.x + 10}px;top:${n.y + n.h - 34}px;width:${n.w - 20}px`,
+        dataset: { connectStep: n.step.id },
+      }, content) : null;
+    }).filter(Boolean);
+    canvas.replaceChildren(layer, ...labels, ...jumpLabels, ...nodes, ...connects, ...inserts);
     applyZoom();
   }
 

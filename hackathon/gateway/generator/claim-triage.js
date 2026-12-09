@@ -2,8 +2,9 @@
  * Rule-based (no AI) generator for the "Claim triage" template.
  * Extracts slots from a plain-language description with keyword rules, reports which sentences
  * it understood, and builds a forms-workflow/v1 definition. It never invents steps it can't run:
- * anything it doesn't understand is reported back as "not handled", and services without a
- * connection are reported as not connected (no step is added for them).
+ * anything it doesn't understand is reported back as "not handled". A service without a
+ * connection still gets its step, as a placeholder (`needsConnection`) where the description puts
+ * it; the workflow can be saved but not tested or activated until the placeholder is connected.
  * Third parties reached through MCP connections get agent steps (an LLM with those tools). Custom
  * REST connectors give deterministic call_action steps when a sentence names one of their actions
  * (e.g. "add a note to the claim in Acme Policy Admin"); the policy check uses a REST connector's
@@ -162,7 +163,8 @@ export function extractSlots(prompt, { connections = [] } = {}) {
   const restPolicy = connections.filter((c) => c.type === 'rest' && c.connected)
     .map((c) => ({ connection: c, action: policyAction(c) })).find((x) => x.action);
   const addAgent = (agent) => {
-    if (slots.agents.some((a) => a.connection === agent.connection)) return false;
+    const key = (a) => a.connection || `placeholder:${squash(a.service)}`;
+    if (slots.agents.some((a) => key(a) === key(agent))) return false;
     slots.agents.push(agent);
     return true;
   };
@@ -185,9 +187,13 @@ export function extractSlots(prompt, { connections = [] } = {}) {
         } else if (label) matched.push(label);
       }
     });
-    const notConnected = (name) => {
+    // a placeholder step, so the workflow keeps its shape until the service is connected
+    const notConnected = (name, agent) => {
       if (!slots.missing.includes(name)) slots.missing.push(name);
-      unsupported.push(`${name} isn't connected: add it as an MCP connection or a custom REST connector, then generate again.`);
+      addAgent({
+        stepId: slug(name), name, sentence: text, ...agent, connection: null, names: null, placeholder: true, service: name,
+      });
+      unsupported.push(`${name} isn't connected: its step is a placeholder until you connect it with MCP or a custom REST connector.`);
     };
     // "Run Acme Fraud Check": an agent step with that MCP connection's tools
     const named = /\b(?:[Rr]un|[Cc]all|[Uu]se|[Aa]sk|[Cc]heck with)\s+(?:the\s+|our\s+)?((?:[A-Z][\w-]*\s?){1,4})/g;
@@ -196,7 +202,7 @@ export function extractSlots(prompt, { connections = [] } = {}) {
       if (NOT_AGENTS.has(name.toLowerCase()) || BUILT_IN.has(name.toLowerCase())) return;
       const connection = mcpNamed(name, connections);
       if (!connection) {
-        notConnected(name);
+        notConnected(name, { kind: 'check' });
         return;
       }
       const tools = toolsMatching(connection, /fraud|history|risk|check/i);
@@ -217,7 +223,7 @@ export function extractSlots(prompt, { connections = [] } = {}) {
     // "add the customer to HubSpot"
     if (/\bhub ?spot\b/.test(lower)) {
       const connection = mcpNamed('HubSpot', connections);
-      if (!connection) notConnected('HubSpot');
+      if (!connection) notConnected('HubSpot', { kind: 'crm', stepId: 'hubspot', name: 'Add the customer to HubSpot' });
       else if (addAgent({
         kind: 'crm', stepId: 'hubspot', name: 'Add the customer to HubSpot', connection: connection.id, names: toolsMatching(connection, /contact/i),
       })) matched.push(`Agent: HubSpot (MCP, ${toolsMatching(connection, /contact/i)?.join(', ') || 'all tools'})`);
@@ -228,7 +234,7 @@ export function extractSlots(prompt, { connections = [] } = {}) {
       .forEach((svc) => {
         const connection = mcpNamed(svc.name, connections);
         if (!connection) {
-          notConnected(svc.name);
+          notConnected(svc.name, { kind: 'task', name: text.replace(/[.!?]+$/, '').slice(0, 80) });
           return;
         }
         if (connection.type === 'rest') {
@@ -375,9 +381,12 @@ export function buildDefinition(slots, {
       id: 'policy', type: 'lookup', name: 'Policy lookup', table: 'policies', key: '{{ input.policyNumber }}',
     });
   }
-  const tools = (agent) => [{ connection: agent.connection, mode: agent.names ? 'selected' : 'all', ...(agent.names && { names: agent.names }) }];
+  const tools = (agent) => (agent.placeholder ? [] : [{ connection: agent.connection, mode: agent.names ? 'selected' : 'all', ...(agent.names && { names: agent.names }) }]);
+  // a step for a service that isn't connected yet: same shape, no tools, marked
+  const placeholder = (agent, step) => (agent.placeholder
+    ? { ...step, needsConnection: { service: agent.service, purpose: agent.sentence } } : step);
   agents.forEach((agent) => {
-    steps.push({
+    steps.push(placeholder(agent, {
       id: agent.stepId,
       type: 'agent',
       name: agent.name,
@@ -403,7 +412,7 @@ export function buildDefinition(slots, {
       timeoutSeconds: 120,
       // without a review step there's no one to hand the claim to: stop rather than guess
       onError: slots.review ? 'human_review' : 'fail',
-    });
+    }));
   });
 
   const payout = `{{ steps.damage.output.estimate | minus: ${deductible} | atLeast: 0 | usd }}`;
@@ -563,7 +572,7 @@ export function buildDefinition(slots, {
     // after the decision there's no one to hand a failure to: record it and finish the run
     onError: 'continue',
   }));
-  later.forEach((agent) => steps.push(agent.kind === 'crm' ? crmStep(agent, tools(agent)) : {
+  later.forEach((agent) => steps.push(placeholder(agent, agent.kind === 'crm' ? crmStep(agent, tools(agent)) : {
     id: agent.stepId,
     type: 'agent',
     name: agent.name,
@@ -575,7 +584,7 @@ export function buildDefinition(slots, {
     maxToolCalls: 6,
     timeoutSeconds: 120,
     onError: 'continue',
-  }));
+  })));
 
   return {
     schema: SCHEMA,

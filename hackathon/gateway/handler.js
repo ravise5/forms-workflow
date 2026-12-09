@@ -25,7 +25,9 @@ import { isWebhookSecret, signHeaders } from '../lib/webhooks.js';
 import { createAdminApi } from './admin.js';
 import { createAuthenticator } from './auth.js';
 import { createAutomations } from './automations.js';
-import { checkTargetUrl, isFormAllowed, normalizeFormPath } from './config.js';
+import {
+  checkResolvedHost, checkTargetUrl, isFormAllowed, normalizeFormPath,
+} from './config.js';
 import { createConnections, toolAllowed } from './connections.js';
 import { createEngineAdapter } from './engines/index.js';
 import { createGenerator } from './generator/index.js';
@@ -173,6 +175,8 @@ export async function createGateway({
   fetchImpl = (...args) => fetch(...args),
   engine,
   llm,
+  // async (hostname) => [address, ...]: checks REST and MCP targets after DNS (optional)
+  resolveHost,
   now = () => Date.now(),
   log = () => {},
   waitUntil = (promise) => {
@@ -192,6 +196,8 @@ export async function createGateway({
     timeoutMs: Number(env.DELIVERY_TIMEOUT_MS || 10000),
   };
   const checkUrl = (url) => checkTargetUrl(url, { allowLocal: settings.allowLocalTargets });
+  // what a host name resolves to, where the runtime can resolve names (Node: gateway/server.js)
+  const checkHost = (hostname) => (settings.allowLocalTargets ? null : checkResolvedHost(hostname, resolveHost));
   const secrets = await createSecretStore({ store, masterKey: env.SECRETS_MASTER_KEY, now });
   const automations = createAutomations({
     config, store, secrets, env,
@@ -203,7 +209,7 @@ export async function createGateway({
     }
   }));
   const connections = createConnections({
-    store, secrets, checkUrl, fetchImpl, now,
+    store, secrets, checkUrl, checkHost, fetchImpl, now,
   });
   const engineAdapter = engine || createEngineAdapter(env, { fetchImpl });
   const llmProvider = llm === undefined ? createLlm(env, { fetchImpl }) : llm;

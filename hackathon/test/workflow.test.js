@@ -12,6 +12,8 @@ import {
   DEMO_CONNECTIONS, DEMO_FORM, DEMO_PROMPT, HUBSPOT_CONNECTION,
 } from '../gateway/generator/demo.js';
 import { detectServices } from '../gateway/generator/services.js';
+import { bindPlaceholder } from '../gateway/generator/bind.js';
+import { checkGeneratedReferences } from '../gateway/generator/llm.js';
 
 const CONNECTIONS = [{ id: 'slack', type: 'slack' }, { id: 'email', type: 'email' }, { id: 'salesforce', type: 'salesforce' }];
 const claims = () => JSON.parse(readFileSync(new URL('../workflows/claims-triage.json', import.meta.url), 'utf8'));
@@ -86,10 +88,13 @@ test('the template reports what it did and did not understand', () => {
   assert.ok(notes.some((n) => n.includes('Not handled by this template: "Celebrate with cake."')));
   assert.ok(notes.some((n) => /Text messages aren't supported/.test(n)));
   assert.ok(notes.some((n) => /or a call fails, it uses a rule-based estimator \(no AI\)/.test(n)));
-  // no Acme connection: no agent step, and the sentence says so
+  // no Acme connection: a placeholder step where the check belongs, and the sentence says so
   assert.deepEqual(sentences[1].matched, []);
-  assert.deepEqual(sentences[1].unsupported, ["Acme Fraud Check isn't connected: add it as an MCP connection or a custom REST connector, then generate again."]);
-  assert.ok(!JSON.stringify(definition).includes('"type":"agent"'));
+  assert.deepEqual(sentences[1].unsupported, ["Acme Fraud Check isn't connected: its step is a placeholder until you connect it with MCP or a custom REST connector."]);
+  const placeholder = definition.steps.find((s) => s.type === 'agent');
+  assert.deepEqual([placeholder.id, placeholder.tools, placeholder.needsConnection], ['acme_fraud_check', [], { service: 'Acme Fraud Check', purpose: 'Run Acme Fraud Check.' }]);
+  assert.ok(definition.steps.indexOf(placeholder) < definition.steps.findIndex((s) => s.id === 'route'), 'before the decision');
+  assert.deepEqual(validateDefinition(definition), [], 'drafts with placeholders validate');
 });
 
 test('agent steps get the tools of the MCP connections the description names', () => {
@@ -97,7 +102,8 @@ test('agent steps get the tools of the MCP connections the description names', (
   const before = generateFromTemplate({
     prompt, form: DEMO_FORM, connections: DEMO_CONNECTIONS, reviewFormUrl: 'https://site.test/review',
   });
-  assert.equal(before.sentences.at(-1).unsupported[0], "HubSpot isn't connected: add it as an MCP connection or a custom REST connector, then generate again.");
+  assert.equal(before.sentences.at(-1).unsupported[0], "HubSpot isn't connected: its step is a placeholder until you connect it with MCP or a custom REST connector.");
+  assert.deepEqual(before.definition.steps.at(-1).needsConnection, { service: 'HubSpot', purpose: 'Add the customer to HubSpot.' });
   assert.deepEqual(detectServices(prompt, DEMO_CONNECTIONS).map((s) => [s.name, s.connected, s.mcp]), [
     ['Slack', true, false], ['Salesforce', true, false], ['HubSpot', false, false], ['Acme Fraud Check', true, true],
   ]);
@@ -234,3 +240,39 @@ function describeEdits() {
 }
 
 describeEdits();
+
+test('placeholders are connected in place: MCP tools, or a REST action as a call_action step', () => {
+  const policyAdmin = {
+    id: 'acme-policy-admin',
+    type: 'rest',
+    name: 'Acme Policy Admin',
+    connected: true,
+    actions: [
+      {
+        name: 'get_policy', method: 'GET', path: '/policies/{{policyNumber}}', params: [{ name: 'policyNumber', required: true }],
+      },
+      {
+        name: 'create_note', method: 'POST', path: '/claims/{{claimId}}/notes', params: [{ name: 'claimId', required: true }, { name: 'text', required: true }, { name: 'priority', required: true }],
+      },
+    ],
+  };
+  const { definition } = generateFromTemplate({
+    prompt: `${DEMO_PROMPT} Add the customer to HubSpot. Add a note to the claim in Acme Policy Admin.`, form: DEMO_FORM, connections: DEMO_CONNECTIONS, reviewFormUrl: 'https://site.test/review',
+  });
+  const before = JSON.stringify(definition);
+  const hubspot = bindPlaceholder(definition, 'hubspot', HUBSPOT_CONNECTION);
+  assert.equal(JSON.stringify(definition), before, 'pure');
+  assert.deepEqual([hubspot.step.type, hubspot.step.tools[0].connection, hubspot.step.needsConnection], ['agent', 'hubspot', undefined]);
+  assert.equal(hubspot.step.onError, 'continue', 'its settings are kept');
+  const note = bindPlaceholder(hubspot.definition, 'acme_policy_admin', policyAdmin);
+  assert.deepEqual([note.step.type, note.step.action, note.step.input.claimId, note.step.input.priority], ['call_action', 'create_note', '{{ submission.submissionId }}', '']);
+  assert.match(note.step.input.text, /review\.data\.decision/, 'after the review: the outcome');
+  assert.deepEqual(validateDefinition(note.definition), []);
+  const requirements = checkRequirements(note.definition, {
+    connections: [...DEMO_CONNECTIONS, { ...HUBSPOT_CONNECTION, discoveredAt: 'x' }, policyAdmin], llm: { configured: true, model: 'm' },
+  });
+  assert.deepEqual(requirements.filter((r) => !r.ok).map((r) => r.message), ['Map the inputs of create_note: priority'], 'only the input it couldn\'t map');
+  assert.throws(() => bindPlaceholder(note.definition, 'acme_policy_admin', policyAdmin), /already connected/);
+  // an LLM's placeholder isn't an unknown connection
+  assert.deepEqual(checkGeneratedReferences(definition, { connections: DEMO_CONNECTIONS, form: DEMO_FORM }), []);
+});

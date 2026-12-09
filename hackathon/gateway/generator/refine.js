@@ -116,19 +116,31 @@ const RULES = [
     // "add the customer to HubSpot": an agent step with the HubSpot MCP connection's contact tools
     test: (lower) => /\bhub ?spot\b/.test(lower) && !NEGATIVE.test(lower),
     apply(definition, match, { connections }) {
-      const hubspot = connections.find((c) => c.type === 'mcp' && c.connected && /hub-?spot/i.test(`${c.id} ${c.name}`));
-      if (!hubspot) return { note: "HubSpot isn't connected: add it as an MCP connection, then refine again." };
-      if (allSteps(definition).some((s) => s.type === 'agent' && (s.tools || []).some((t) => t.connection === hubspot.id))) {
+      const hubspot = connections.find((c) => ['mcp', 'rest'].includes(c.type) && c.connected && /hub-?spot/i.test(`${c.id} ${c.name}`));
+      const steps = allSteps(definition);
+      if (steps.some((s) => s.type === 'agent' && ((s.tools || []).some((t) => t.connection === hubspot?.id) || /hub ?spot/i.test(s.needsConnection?.service || '')))) {
         return { note: 'The workflow already uses HubSpot.' };
       }
+      const ids = new Set(steps.map((s) => s.id));
+      const stepId = ids.has('hubspot') ? `hubspot_${ids.size}` : 'hubspot';
+      if (!hubspot) {
+        // not connected: add the step as a placeholder, to connect in place
+        definition.steps.push({
+          ...crmStep({ stepId, name: 'Add the customer to HubSpot' }, []),
+          needsConnection: { service: 'HubSpot', purpose: 'Add the customer to HubSpot.' },
+        });
+        return {
+          matched: 'HubSpot contact (placeholder)',
+          note: "HubSpot isn't connected: the step is a placeholder until you connect it with MCP or a custom REST connector.",
+        };
+      }
       const names = (hubspot.tools || []).map((t) => t.name).filter((n) => /contact/i.test(n));
-      const ids = new Set(allSteps(definition).map((s) => s.id));
       const step = crmStep(
-        { stepId: ids.has('hubspot') ? `hubspot_${ids.size}` : 'hubspot', name: 'Add the customer to HubSpot' },
+        { stepId, name: 'Add the customer to HubSpot' },
         [{ connection: hubspot.id, mode: names.length ? 'selected' : 'all', ...(names.length && { names }) }],
       );
       definition.steps.push(step);
-      return { matched: 'HubSpot contact (agent step, MCP)' };
+      return { matched: `HubSpot contact (agent step, ${hubspot.type === 'rest' ? 'REST actions' : 'MCP'})` };
     },
   },
   {

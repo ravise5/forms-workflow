@@ -5,8 +5,9 @@ import {
   assessLabel, layout, runOverlay, summarize, toolSummary,
 } from '../../tools/form-automations/views/diagram.js';
 import {
-  allSteps, availablePaths, canMove, countSteps, createStep, escalationTarget, insertStep, locate,
-  moveStep, parseValue, removeStep, setPath, updateStep,
+  allSteps, availablePaths, canMove, connectionsForService, countSteps, createStep,
+  escalationTarget, insertStep, locate, moveStep, parseValue, placeholderSteps, removeStep, setPath,
+  updateStep,
 } from '../../tools/form-automations/views/workflow-edit.js';
 
 const claims = () => JSON.parse(readFileSync(new URL('../../hackathon/workflows/claims-triage.json', import.meta.url), 'utf8'));
@@ -86,6 +87,29 @@ describe('Form Automations workflow editing', () => {
       const definition = insertStep(claims(), { owner: null, key: 'steps' }, 1, step);
       const paths = availablePaths(definition, 'route', connections).map((p) => p.path);
       assert.ok(paths.includes('steps.get_policy.output.httpStatus') && paths.includes('steps.get_policy.output.status'));
+    });
+
+    it('should list placeholder steps and the connections that could fill them', () => {
+      const definition = claims();
+      definition.steps.push({
+        id: 'hubspot', type: 'agent', name: 'Add the customer to HubSpot', instructions: 'x', tools: [], needsConnection: { service: 'HubSpot' },
+      });
+      assert.deepEqual(placeholderSteps(definition).map((s) => s.id), ['hubspot']);
+      const connections = [
+        {
+          id: 'hubspot', type: 'mcp', name: 'HubSpot', connected: true,
+        },
+        {
+          id: 'hubspot-rest', type: 'rest', name: 'HubSpot REST', connected: false,
+        },
+        {
+          id: 'slack', type: 'slack', name: 'Slack', connected: true,
+        },
+      ];
+      assert.deepEqual(connectionsForService('HubSpot', connections).map((c) => c.id), ['hubspot'], 'connected MCP or REST only');
+      assert.equal(summarize(definition.steps.at(-1)), 'Not connected: needs HubSpot');
+      const model = layout(definition);
+      assert.ok(model.nodes.find((n) => n.key === 'hubspot').h > model.nodes.find((n) => n.key === 'case').h, 'room for the connect links');
     });
 
     it('should find the review an agent step hands the run to', () => {

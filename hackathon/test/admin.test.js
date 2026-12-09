@@ -273,15 +273,36 @@ test('activation is refused until requirements are met', async () => {
     prompt: `${DEMO_PROMPT} Add the customer to HubSpot.`, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review',
   });
   const missing = generated.requirements.filter((r) => !r.ok).map((r) => r.kind).sort();
-  assert.deepEqual(missing, ['connection', 'connection', 'connection']);
-  // services the description names that aren't connected: no steps, and the wizard offers to connect them
+  assert.deepEqual(missing, ['connection', 'connection', 'connection', 'placeholder', 'placeholder']);
+  // services the description names that aren't connected: placeholder steps, and the wizard offers to connect them
   assert.deepEqual(generated.services.filter((s) => !s.connected).map((s) => s.name), ['Slack', 'Salesforce', 'HubSpot', 'Acme Fraud Check']);
-  const { body: draft } = await call('POST', 'automations', {
+  assert.deepEqual(generated.requirements.filter((r) => r.kind === 'placeholder').map((r) => [r.stepId, r.name]), [['acme_fraud_check', 'Acme Fraud Check'], ['hubspot', 'HubSpot']]);
+  const { status: saved, body: draft } = await call('POST', 'automations', {
     name: 'Claims', form: DEMO_FORM, definition: generated.definition, generationId: generated.generationId,
   });
+  assert.equal(saved, 201, 'a draft with placeholders can be saved');
   const { status, body } = await call('POST', `automations/${draft.id}/activate`);
   assert.equal(status, 409);
-  assert.match(body.message, /doesn't exist/);
+  assert.match(body.message, /needs a connection to Acme Fraud Check/);
+  const form = new FormData();
+  form.append('data', JSON.stringify({ policyNumber: 'P-88231' }));
+  assert.equal((await call('POST', `automations/${draft.id}/test`, null, { form })).status, 409, 'nor tested');
+  // connected in place, once a connection exists (and has its credential)
+  assert.equal((await call('POST', 'automations/bind', { definition: generated.definition, stepId: 'acme_fraud_check', connectionId: 'acme-fraud-check' })).status, 404);
+  await call('POST', 'connections', {
+    type: 'mcp', id: 'acme-fraud-check', name: 'Acme Fraud Check', url: 'https://acme.test/mcp', auth: { type: 'bearer' },
+  });
+  assert.equal((await call('POST', 'automations/bind', { definition: generated.definition, stepId: 'acme_fraud_check', connectionId: 'acme-fraud-check' })).status, 409, 'no credential yet');
+  await call('PUT', 'connections/acme-fraud-check/credential', { value: ACME_KEY });
+  await call('POST', 'connections/acme-fraud-check/discover');
+  const { status: boundStatus, body: bound } = await call('POST', 'automations/bind', {
+    definition: generated.definition, stepId: 'acme_fraud_check', connectionId: 'acme-fraud-check', form: DEMO_FORM,
+  });
+  assert.equal(boundStatus, 200);
+  const check = bound.definition.steps.find((x) => x.id === 'acme_fraud_check');
+  assert.deepEqual([check.type, check.needsConnection, check.tools[0].connection, check.onError], ['agent', undefined, 'acme-fraud-check', 'human_review']);
+  assert.ok(bound.changes.steps.some((c) => c.stepId === 'acme_fraud_check'));
+  assert.deepEqual(bound.requirements.filter((r) => r.kind === 'placeholder').map((r) => r.stepId), ['hubspot']);
 });
 
 test('engines reach MCP tools only through the gateway, scoped to what the workflow uses', async () => {
@@ -512,14 +533,11 @@ test('refines a workflow, shows what changed and records who refined it', async 
 test('run details include the workflow definition for the diagram', async () => {
   const { call, gateway } = await setup();
   await connect(call);
+  await connectAcme(call);
   const { body: generated } = await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
   const { body: draft } = await call('POST', 'automations', {
     name: 'Claims', form: DEMO_FORM, definition: generated.definition, generationId: generated.generationId,
   });
-  await call('POST', 'agents', {
-    name: 'Acme Fraud Check', protocol: 'mcp', url: 'https://acme.test/mcp', auth: { type: 'bearer' }, credential: ACME_KEY,
-  });
-  await call('PATCH', `automations/${draft.id}`, { definition: draft.definition });
   const form = new FormData();
   form.append('data', JSON.stringify({ policyNumber: 'P-88231', description: 'bumper', email: 'm@e.test' }));
   const { body: testRun } = await call('POST', `automations/${draft.id}/test`, null, { form });

@@ -295,8 +295,16 @@ No AI generates or runs them.
     URL-encoded, and `.`/`..` values are refused;
   - action paths can't contain `?`, `#`, `//` or dot segments;
   - credentials can't be put in headers or query parameters (the auth setting adds them);
-  - the private-address check applies to the base URL and the token URL; redirects aren't
-    followed; responses are capped at 1 MB; requests time out;
+  - the private-address check applies to the base URL and the token URL: by name (including
+    IPv4-mapped IPv6 addresses and reserved ranges such as 100.64/10), and on Node also to the
+    addresses the name resolves to;
+  - redirects aren't followed (unless the action declares a 3xx code as success); responses are
+    capped at 1 MB; requests time out;
+  - credentials are kept out of settings: secret-looking default headers, action headers and
+    query parameters with fixed values are refused, and secret-looking query parameters from
+    cURL are left out; credentials can't contain line breaks or control characters. Shown
+    requests mask the key header, `Authorization` and secret-looking query parameters. Network
+    errors are reported without header values;
   - retries (network errors, 429, 502 to 504; up to 3 attempts) only for GET, PUT and DELETE, or
     when the action sends an idempotency header (`call_action` uses `<submissionId>:<stepId>`, so a
     redelivered step can be dropped by the API);
@@ -315,7 +323,8 @@ No AI generates or runs them.
     to use `call_action` for one specific operation and an agent step when judgment is needed. Its
     references and required inputs are checked.
 - **"X isn't connected"** offers **Connect with MCP** or **Add custom REST connector**, each opening
-  Connections with the form prefilled.
+  Connections with the form prefilled; the step stays in the workflow as a placeholder and is
+  connected in place ([below](#placeholders-for-services-that-arent-connected)).
 
 **In the app**
 
@@ -351,6 +360,51 @@ curl -s http://localhost:8792/policy-admin/v1/policies/P-88231 \
   -H "x-api-key: $(grep '^MOCK_POLICY_ADMIN_KEY=' .env | cut -d= -f2-)"
 # {"policyNumber":"P-88231","holder":"Maya Lopez","status":"active","deductible":500,…}
 ```
+
+### Placeholders for services that aren't connected
+
+When a description (or a refinement) names a service with no connection, generation never just
+leaves it out.
+
+**What it does**
+
+- **Both generators add the step as a placeholder**, where the description puts it: checks go
+  before the decision, updates after the review. A placeholder is an `agent` step with no tools,
+  or an LLM's `call_action` with no connection, marked
+  `needsConnection: {service, purpose}` (`purpose` is the sentence it came from). The rule-based
+  refiner does the same.
+- **Diagram**: a dashed red **Not connected** node ("Needs HubSpot"), with **Connect with MCP** and
+  **Add custom REST connector** on the node, in its side panel and in "Services in your
+  description". Each link opens Connections with the form prefilled with the service name.
+- **Connect in place**: after the connection is added, the app returns to the review and
+  `POST /admin/automations/bind` turns the placeholder into a real step. Binding is
+  deterministic, with no AI, and keeps the rest of the workflow, including edits; nothing is
+  regenerated:
+  - an MCP server gives an agent step with the tools whose names match what the step is for (all
+    of them when none match);
+  - a REST connector with one action matching the sentence ("note" → `create_note`) gives a
+    `call_action` step with inputs mapped by parameter name; otherwise it gives an agent step
+    with the actions as tools.
+  The step's settings open so you can check them; inputs that couldn't be mapped show as "Map the
+  inputs of …". If a matching connection already exists, the node offers **Connect "…" to <name>**
+  instead. **Generate again** stays available as the fallback.
+- **Validation**: placeholders are valid, so a draft can be saved. They are blocking requirements,
+  so Check, **Test** and **Activate** refuse until every placeholder is connected; the gateway
+  enforces this too. The requirement names the step ("Connect it" in Check), and the editor lists
+  them ("2 steps need a connection"). The engine refuses to run a placeholder.
+
+**Code**: `gateway/generator/bind.js`, `gateway/generator/claim-triage.js`,
+`gateway/generator/refine.js`, `gateway/generator/llm.js` (prompt rule, reference check),
+`gateway/admin.js` (`automations/bind`), `workflow/definition.js` (`isPlaceholder`,
+requirements), `engine/interpreter.js` (guard); app: `views/wizard.js` (bind in place),
+`views/diagram.js`, `views/step-editor.js`, `views/workflow-editor.js`, `views/workflow-edit.js`.
+Tests: `test/workflow.test.js`, `test/refine.test.js`, `test/admin.test.js`,
+`../test/unit/form-automations-editor.test.js`, `scripts/smoke.js`, `scripts/browser-smoke.js`.
+
+**Real or mocked**: real, and no AI in binding. The LLM generator's placeholders follow the
+prompt rule and were checked live (see the changelog).
+
+**Try it**: Act 1 steps 3 and 4 ([Demo walkthrough](#demo-walkthrough)).
 
 ### Workflow diagram, editor, refine and validation
 
@@ -551,6 +605,29 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Placeholders and connecting in place (checkpoint, 2026-12-09)
+
+- A service the description (or a refinement) names without a connection becomes a placeholder
+  step (`needsConnection`) where it belongs, from both generators and the rule-based refiner,
+  instead of being left out.
+- Placeholder nodes say **Not connected**, with **Connect with MCP** and **Add custom REST
+  connector** on the node, in the step panel and in the services list.
+- After the connection is added, the placeholder is connected in place (`automations/bind`,
+  deterministic): MCP tools for an agent step, or a matching REST action as a `call_action` step
+  with mapped inputs. Generate again is the fallback.
+- Drafts with placeholders can be saved; Check, Test and Activate are blocked until they're
+  connected, and the engine refuses to run one.
+- Review fixes for the REST connector:
+  - an API key sent as the whole `Authorization` header is fully masked;
+  - credentials with control characters are refused, and network errors no longer echo header
+    values;
+  - secret-looking query parameters are masked, left out of cURL imports and refused as fixed
+    settings, as are secret-looking default headers;
+  - a 3xx declared as a success code counts as success;
+  - JSON text for array and object inputs is parsed;
+  - the private-address check covers IPv4-mapped IPv6 and more reserved ranges, and checks DNS
+    results for REST and MCP targets on Node.
 
 ### Custom REST connectors (checkpoint, 2026-12-09)
 
@@ -800,30 +877,39 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
    Admin.* Pick the generator (with an LLM,
    "Automatic: AI"), **Generate workflow**. The banner says which generator produced the
    workflow (**Generated by AI** or **Generated by rules (no AI)**).
-3. **The HubSpot moment**: "Services in your description" lists Slack, Salesforce and Acme Fraud
-   Check ✓, and **✗ HubSpot isn't connected → Connect with MCP or Add custom REST connector**.
-   Click **Connect with MCP**: Connections opens
-   with the HubSpot form prefilled (URL `http://localhost:8792/hubspot/mcp`, Bearer). Paste
-   `MOCK_HUBSPOT_TOKEN` from `hackathon/.env` (`grep '^MOCK_HUBSPOT_TOKEN=' hackathon/.env`),
-   **Add and discover tools**: `search_contacts`, `create_contact`. The app returns to the
-   review: *HubSpot is connected now* → **Generate again**. A HubSpot agent step appears at the end
-   of the workflow.
+3. **Not connected, not dropped**: HubSpot and Acme Policy Admin have no connection yet, so their
+   steps are **placeholders**: dashed red nodes that say **Not connected** and *Needs HubSpot* /
+   *Needs Acme Policy Admin*, placed where the description puts them, after the review. Each node,
+   its side panel and "Services in your description" offer **Connect with MCP** or **Add custom
+   REST connector**. The editor says "2 steps need a connection". The draft can be saved, but
+   Check, Test and Activate wait until they're connected.
+   **The HubSpot moment**: on the *Add the customer to HubSpot* node, click **Connect with MCP**.
+   Connections opens with the HubSpot form prefilled (URL `http://localhost:8792/hubspot/mcp`,
+   Bearer). Paste `MOCK_HUBSPOT_TOKEN` from `hackathon/.env`
+   (`grep '^MOCK_HUBSPOT_TOKEN=' hackathon/.env`) and click **Add and discover tools**
+   (`search_contacts`, `create_contact`). The app returns to the review and **connects the
+   placeholder in place**: the node becomes an agent step with HubSpot's tools, its settings open,
+   and the rest of the workflow, including your edits, is kept. Nothing is regenerated.
 4. **The core-system moment** ("your policy system has no MCP server; add it as a custom REST
-   connector in a minute"): the review also says **✗ Acme Policy Admin isn't connected**. Click
-   **Add custom REST connector**. The form is prefilled from "Ready to connect": base URL
-   `http://localhost:8792/policy-admin/v1`, API key in header `x-api-key`. Paste
-   `MOCK_POLICY_ADMIN_KEY` (`grep '^MOCK_POLICY_ADMIN_KEY=' hackathon/.env`), then **Add
-   connector**. The action editor opens with **Import from cURL**. Open "API docs: sample cURL
-   commands" in the Ready to connect card, copy the first command, paste it and click
-   **Import**: `GET /policies/{{policyNumber}}`, parameter `policyNumber`, the API key header left
-   out. **Add action**. Do the same with the second command (**+ Add action**): `POST
-   /claims/{{claimId}}/notes`. On *get_policy*, click **Test** → **Send test request**: `HTTP
-   200`, the request with `x-api-key: ••••`, Maya's policy in the response, and the output later
-   steps get. Click **Back to the automation** → *Acme Policy Admin is connected now* →
-   **Generate again**. *Policy lookup* is now a **REST action** on Acme Policy Admin (`GET
-   /policies/{{policyNumber}}`, **no AI**) instead of the mock table, and *Create note in Acme
-   Policy Admin* runs after the review. Click it to see the input mapping (`claimId` ← the
-   submission id, `text` ← the outcome).
+   connector in a minute"): on the *Add a note to the claim in Acme Policy Admin* node, click **Add
+   custom REST connector**.
+   - The form is prefilled from "Ready to connect": base URL
+     `http://localhost:8792/policy-admin/v1`, API key in header `x-api-key`. Paste
+     `MOCK_POLICY_ADMIN_KEY` (`grep '^MOCK_POLICY_ADMIN_KEY=' hackathon/.env`), then click **Add
+     connector**.
+   - The action editor opens with **Import from cURL**. In the Ready to connect card, open "API
+     docs: sample cURL commands" and copy the first command. Paste it and click **Import**: you
+     get `GET /policies/{{policyNumber}}` with parameter `policyNumber`, and the API key header is
+     left out. Click **Add action**.
+   - Do the same with the second command (**+ Add action**): `POST /claims/{{claimId}}/notes`.
+   - On *get_policy*, click **Test** → **Send test request**: `HTTP 200`, the request with
+     `x-api-key: ••••`, Maya's policy in the response, and the output later steps get.
+   - Click **Back to the automation**. The placeholder is connected in place as a **REST action**
+     (`POST /claims/{{claimId}}/notes`, **no AI**), with its inputs mapped: `claimId` ← the
+     submission id, `text` ← the outcome. Empty required inputs are flagged on the node and in
+     Check.
+   - *Policy lookup* still uses the mock table. **Generate again** (the fallback) would also use
+     Acme Policy Admin's `get_policy` for it.
 5. **Review the diagram**: *Acme Fraud Check* is an agent step with `AI: <model>` (or **needs an
    LLM**), the chip `Acme Fraud Check · 2 tools` and "⤳ Adjuster review if it needs a person or
    fails"; the decision branches are labeled *Auto-approve* / *Needs adjuster*. Click the agent
@@ -954,6 +1040,12 @@ header; if the mocks were started before that key existed, restart `npm start`. 
 request line with the API docs. The path is appended to the base URL, so don't repeat
 `/policy-admin/v1` in it. "the request would leave …" means the path or a parameter value tried to
 leave the base URL; that's refused on purpose.
+
+**Test or Activate says a step "needs a connection".** It's a placeholder for a service that
+isn't connected (a dashed red **Not connected** node). Click **Connect with MCP** or **Add custom
+REST connector** on it, add the connection, and come back: it's connected in place. If you added
+the connection from the Connections screen directly, click **Connect "…" to <name>** on the node
+or in "Services in your description".
 
 **A tool call fails with 403 `connection_not_allowed` or `tool_not_allowed`.** The gateway only
 lets an automation use the connections and tools its definition lists. Add the tool to the agent
@@ -1129,7 +1221,8 @@ App-created automations and the pre-configured one are `forms-workflow/v1` JSON 
 | `update_status` | Sets the submission's status and public message (and outputs) |
 | `ai_assess` | Runs a task with the LLM provider; without one, or when the call fails, the task's rule-based logic (labeled) |
 | `lookup` | Reads a row from a data table (mock `policies`) |
-| `call_action` | Runs one action of a custom REST connector with `input` values, no LLM; output: the mapped response fields plus `httpStatus`. `onError`: `fail` (default), `continue` or `human_review` |
+| `call_action` | Runs one action of a custom REST connector with `input` values, no LLM; output: the mapped response fields plus `httpStatus`. `onError`: `fail` (default), `continue` or `human_review`. Text inputs for `array`/`object` parameters are read as JSON |
+| placeholders | An `agent` or `call_action` step with `needsConnection: {service, purpose}` and no connection: a service the description names that isn't connected yet. Valid in a draft; blocks test and activation until bound (`automations/bind`) |
 | `agent` | LLM tool-use loop over the tools of the MCP connections in `tools` (filter: all, selected, all except); returns the agent task contract result plus `output.fields`. `needs_human` / `request_more_info`, or a failure with `onError: human_review` (default), hands the run to the review step (`escalateTo`, or the first `human_review` after it), skipping the steps in between |
 | `decision` | `when` condition → `then` / `else` steps; records the reasons a condition failed |
 | `human_review` | Creates a prefilled resume link, notifies a reviewer (app connection, or a direct MCP tool call with `notify: {connection, tool, arguments}`), waits; continues with `on[<decision>]`, then the steps after it |
@@ -1201,6 +1294,7 @@ masked values only.
 | POST | `automations/generate` | `{prompt, form, reviewFormUrl, generator}` → definition, `generatedBy`, requirements, `services` |
 | POST | `automations/refine` | `{definition, instruction, form, generator}` → definition, `changes`, `refinedBy`, `refinementId`, `services` |
 | POST | `automations/validate` | `{definition, form}` → `{valid, errors: [{message, stepId}], requirements}` |
+| POST | `automations/bind` | `{definition, stepId, connectionId, form}` → the placeholder connected in place: `{definition, stepId, type, summary, changes, requirements}`; 404 for an unknown connection, 409 without a credential |
 | GET, POST | `automations` | List, or create `{name, form, prompt, definition, generationId, refinementIds}` |
 | GET, PATCH | `automations/{id}` | Detail; update `{name, definition, refinementIds, generationId?}` (validated; a live automation is redeployed first). With `generationId` (the wizard's **Generate again** on a saved draft), the prompt and generator labels come from that generation |
 | POST | `automations/{id}/test` | Sample submission (multipart or JSON) → test run |
@@ -1309,7 +1403,9 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
 - No captcha, rate limiting or per-tenant caps; CORS allows any origin by default.
 - Only the `full` payload mode; no attachment URL re-issue endpoint, no DLQ replay.
 - Resume tokens are random, stored hashed, not tied to the user.
-- The SSRF check is name-based and doesn't resolve DNS.
+- The SSRF check is name-based for engine webhooks and app connections. For REST connectors (base
+  URL and OAuth token URL) and MCP servers, the gateway also checks what the host name resolves to
+  (on Node), but the address can change between the check and the request.
 - Admin auth is a single dev token locally; IMS validation (`gateway/auth.js`) is unverified, needs
   `ADMIN_ALLOWED_EMAIL_DOMAINS`, and there are no per-user permissions.
 - One generator template (claim triage). The step language has no loops or parallel branches.
@@ -1319,6 +1415,8 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
   steps.
 - Service detection for "X isn't connected" is keyword-based (a fixed list of SaaS names plus
   "Run/Use/Check with/Add … to <Name>" and "in/with/from <Two Or More Words>").
+- Binding a placeholder is keyword-based (tool and action names against the step's sentence);
+  check the step it opens.
 - REST connectors: JSON bodies only (no form-encoded or multipart bodies), no pagination, no
   OAuth authorization-code flow (client credentials only), responses up to 1 MB. The OAuth token
   cache is per gateway process. The template's REST matching is keyword-based.

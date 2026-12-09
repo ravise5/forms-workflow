@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkTargetUrl } from '../gateway/config.js';
+import { checkResolvedHost, checkTargetUrl } from '../gateway/config.js';
 import {
   actionTool, buildRequest, createTokenCache, executeAction, parseCurl, readAction, readRestConfig,
 } from '../gateway/rest.js';
@@ -197,4 +197,70 @@ test('imports an action from a cURL command, without the credential', () => {
   const get = parseCurl('curl https://api.acme.test/v1/policies/:policyNumber -u user:pass', { baseUrl: 'https://api.acme.test/v1' });
   assert.deepEqual([get.action.name, get.action.method, get.action.path], ['get_policy', 'GET', '/policies/{{policyNumber}}']);
   assert.ok(get.notes.some((n) => /Basic auth/.test(n)));
+});
+
+test('review fixes: credentials never leak through masking, errors, imports or settings', async () => {
+  // an API key sent as the whole Authorization header is masked entirely
+  const raw = connection({ auth: { type: 'api_key', in: 'header', name: 'Authorization' } });
+  const { fetchImpl } = fakeFetch(() => Response.json({}));
+  const sent = await executeAction({
+    connection: raw, action: getPolicy, input: { policyNumber: 'P-1' }, secret: 'sk_live_SUPERSECRET123', checkUrl, fetchImpl,
+  });
+  assert.equal(sent.request.headers.authorization, '••••');
+  assert.ok(!JSON.stringify(sent).includes('SUPERSECRET'));
+  // a fetch error naming a header value doesn't carry the value
+  const broken = await executeAction({
+    connection: connection(),
+    action: getPolicy,
+    input: { policyNumber: 'P-1' },
+    secret: 'sk_live_SECRET',
+    checkUrl,
+    fetchImpl: async () => { throw new TypeError('Headers.append: "sk_live_SECRET\nX" is an invalid header value.'); },
+    wait: async () => {},
+  });
+  assert.equal(broken.error, 'invalid request header (check the credential and the headers)');
+  assert.ok(!JSON.stringify(broken).includes('SECRET'));
+  // credentials in a cURL query string, or typed into settings, are refused or left out
+  const { action, notes } = parseCurl('curl "https://api.acme.test/v1/items?access_token=sk_live_abc&limit=5"', { baseUrl: 'https://api.acme.test/v1' });
+  assert.deepEqual(action.query, { limit: '5' });
+  assert.ok(notes.some((n) => /"access_token" looks like a credential/.test(n)));
+  assert.throws(() => readAction({
+    name: 'a', path: '/a', query: { api_key: 'abc' }, params: [],
+  }), /looks like a credential/);
+  assert.throws(() => readRestConfig({ baseUrl: 'https://api.test', defaultHeaders: { 'X-Api-Key': 'abc' } }), /looks like a credential/);
+  // secret-looking query parameters are masked when shown
+  const tokenQuery = readAction({
+    name: 'search', path: '/search', query: { token: '{{token}}' }, params: [{ name: 'token' }],
+  });
+  const shown = await executeAction({
+    connection: connection({ auth: { type: 'none' } }), action: tokenQuery, input: { token: 'tok-123' }, secret: null, checkUrl, fetchImpl,
+  });
+  assert.match(shown.request.url, /token=••••/);
+});
+
+test('review fixes: 3xx success codes, JSON inputs, private addresses after DNS', async () => {
+  const seeOther = fakeFetch(() => new Response(null, { status: 303, headers: { location: '/claims/1' } }));
+  const create = readAction({
+    name: 'create', method: 'POST', path: '/claims', body: '{"tags": "{{tags}}"}', params: [{ name: 'tags', type: 'array' }], successStatus: [303],
+  });
+  const created = await executeAction({
+    connection: connection(), action: create, input: { tags: '["water","urgent"]' }, secret: 'k', checkUrl, fetchImpl: seeOther.fetchImpl,
+  });
+  assert.deepEqual([created.ok, created.status], [true, 303], 'a declared 303 is a success');
+  assert.deepEqual(JSON.parse(seeOther.calls[0].body), { tags: ['water', 'urgent'] }, 'JSON text for an array parameter');
+  ['https://[::ffff:127.0.0.1]/v1', 'https://[::ffff:7f00:1]/', 'https://100.64.0.1/', 'https://[fe80::1]/'].forEach((url) => {
+    assert.match(checkTargetUrl(url), /private address/, url);
+  });
+  assert.equal(checkTargetUrl('https://[::ffff:8.8.8.8]/'), null);
+  const rebound = await executeAction({
+    connection: connection(), action: getPolicy, input: { policyNumber: 'P-1' }, secret: 'k', checkUrl, checkHost: async () => 'target resolves to a private address', fetchImpl: seeOther.fetchImpl,
+  }).catch((e) => e);
+  assert.match(rebound.message, /private address/);
+});
+
+test('host names are checked after DNS', async () => {
+  assert.equal(await checkResolvedHost('api.acme.test', async () => ['93.184.216.34']), null);
+  assert.match(await checkResolvedHost('rebind.test', async () => ['93.184.216.34', '10.0.0.7']), /private address/);
+  assert.match(await checkResolvedHost('nowhere.test', async () => { throw new Error('ENOTFOUND'); }), /can't resolve/);
+  assert.equal(await checkResolvedHost('api.acme.test', undefined), null, 'no resolver: name checks only');
 });

@@ -19,6 +19,7 @@
  *   POST   automations/generate          {prompt, form, reviewFormUrl, generator}
  *   POST   automations/refine            {definition, instruction, form, generator} → new definition + changes
  *   POST   automations/validate          {definition, form} → errors by step, requirements
+ *   POST   automations/bind              {definition, stepId, connectionId, form} → the placeholder connected in place
  *   GET    automations   POST automations {name, form, prompt, definition, generationId, refinementIds}
  *   GET|PATCH automations/{id}            PATCH {name, definition, refinementIds, generationId?}
  *   POST   automations/{id}/test         sample submission (multipart or JSON) → test run
@@ -33,6 +34,7 @@ import {
 } from '../workflow/definition.js';
 import { diffDefinitions } from '../workflow/diff.js';
 import { normalizeFormPath } from './config.js';
+import { bindPlaceholder } from './generator/bind.js';
 import { detectServices } from './generator/services.js';
 import { describeTypes } from './connections.js';
 import { describeEngines } from './engines/index.js';
@@ -357,6 +359,27 @@ export function createAdminApi({
     });
   }
 
+  /** Connects a placeholder step to a connection added since the workflow was generated (no AI). */
+  async function bind(request) {
+    const body = await readJson(request);
+    const form = readFormOptional(body.form);
+    const errors = validateDefinition(body.definition);
+    if (errors.length) throw new HttpError(400, 'invalid_definition', `Fix the workflow first: ${errors.slice(0, 3).join('; ')}`, { errors });
+    const available = await availability();
+    const connection = forGenerator(available.connections).find((c) => c.id === body.connectionId);
+    if (!connection) throw new HttpError(404, 'connection_not_found', `Connection "${body.connectionId}" not found`);
+    if (!connection.connected) throw new HttpError(409, 'not_connected', `"${connection.name}" has no credential yet`);
+    const result = bindPlaceholder(body.definition, body.stepId, connection);
+    return json(200, {
+      definition: result.definition,
+      stepId: result.step.id,
+      type: result.step.type,
+      summary: result.summary,
+      changes: diffDefinitions(body.definition, result.definition),
+      requirements: checkRequirements(result.definition, { ...available, formFields: form.fields.map((f) => f.name) }),
+    });
+  }
+
   /** Refinements applied before saving, as recorded by the gateway (labels are never client-set). */
   async function readRefinements(ids) {
     if (ids === undefined) return [];
@@ -639,6 +662,7 @@ export function createAdminApi({
       if (is('POST', 2) && id === 'generate') return generate(request);
       if (is('POST', 2) && id === 'refine') return refine(request);
       if (is('POST', 2) && id === 'validate') return validate(request);
+      if (is('POST', 2) && id === 'bind') return bind(request);
       if (is('POST', 1)) return createAutomation(request, user);
       if (is('GET', 2)) {
         const record = await automations.getRecord(id);

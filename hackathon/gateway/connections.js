@@ -198,6 +198,9 @@ function readRestCredential(auth, value) {
     return { ...spec, value: JSON.stringify({ clientId: values.clientId.trim(), clientSecret: values.clientSecret }) };
   }
   if (typeof value !== 'string' || !value.trim()) throw new HttpError(400, 'invalid_secret', `Paste the ${spec.label.toLowerCase()}`);
+  // it's sent as a header or query value: no line breaks or other control characters
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(value.trim())) throw new HttpError(400, 'invalid_secret', `The ${spec.label.toLowerCase()} can't contain line breaks or control characters`);
   return { ...spec, value: value.trim() };
 }
 
@@ -208,7 +211,7 @@ function readRestCredential(auth, value) {
  * @param {Function} options.checkUrl - Returns an error message for URLs that must not be called
  */
 export function createConnections({
-  store, secrets, checkUrl, fetchImpl = (...args) => fetch(...args), now = () => Date.now(),
+  store, secrets, checkUrl, checkHost = async () => null, fetchImpl = (...args) => fetch(...args), now = () => Date.now(),
   tokens = createTokenCache({ now }),
 }) {
   const key = (id) => `connection:${id}`;
@@ -347,6 +350,7 @@ export function createConnections({
       secret,
       secretVersion: credential?.updatedAt || '',
       checkUrl,
+      checkHost,
       fetchImpl,
       tokens,
       idempotencyKey,
@@ -417,7 +421,7 @@ export function createConnections({
   }
 
   async function mcpSession(record) {
-    const blocked = checkUrl(record.url);
+    const blocked = checkUrl(record.url) || await checkHost(new URL(record.url).hostname);
     if (blocked) throw new HttpError(400, 'blocked_target', `MCP server URL refused: ${blocked}`);
     let headers = {};
     if (record.auth?.type !== 'none') {

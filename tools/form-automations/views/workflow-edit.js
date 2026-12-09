@@ -111,6 +111,21 @@ export function allSteps(definition) {
   return out;
 }
 
+/** Steps a generator added for services that aren't connected yet. */
+export function placeholderSteps(definition) {
+  return allSteps(definition).filter((s) => s?.needsConnection && ['agent', 'call_action'].includes(s.type));
+}
+
+const squash = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/** Connected MCP servers and REST connectors that look like they're for a service. */
+export function connectionsForService(service, connections = []) {
+  const key = squash(service);
+  return connections.filter((c) => ['mcp', 'rest'].includes(c.type) && c.connected
+    && [squash(c.name), squash(c.id)]
+      .some((n) => n && (n.includes(key) || (key.length > 4 && key.includes(n)))));
+}
+
 /** Number of steps in a step, including nested ones. */
 export function countSteps(step) {
   return 1 + childKeys(step).reduce((sum, k) => sum + (branchList(step, k, false) || [])

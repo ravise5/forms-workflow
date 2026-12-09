@@ -1,4 +1,5 @@
 // Runs the workflow gateway locally on Node. The gateway itself (handler.js) is runtime-neutral.
+import { lookup } from 'node:dns/promises';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createGateway } from './handler.js';
@@ -25,6 +26,7 @@ const gateway = await createGateway({
   store: new FileStore(resolve(HACKATHON_DIR, process.env.GATEWAY_DATA_DIR || '.data')),
   env: process.env,
   log,
+  resolveHost: async (hostname) => (await lookup(hostname, { all: true })).map((a) => a.address),
   waitUntil: (promise) => promise.catch((e) => log('background task failed', { message: e.message })),
 });
 

@@ -9,7 +9,7 @@ import {
 import { createDiagram, humanize, readable } from './diagram.js';
 import { renderInsertMenu, renderStepEditor } from './step-editor.js';
 import {
-  allSteps, createStep, insertStep, listAt, locate,
+  allSteps, createStep, insertStep, listAt, locate, placeholderSteps,
 } from './workflow-edit.js';
 
 const MAX_HISTORY = 60;
@@ -83,9 +83,10 @@ function changeList(changes, before, after) {
  * @param {Array} options.connections
  * @param {Object} options.form - {path, title, fields}
  * @param {Function} options.onChange - ({valid, pending, errors}) => void
+ * @param {Function} [options.renderConnect] - (step) => element: how to connect a placeholder
  */
 export function createWorkflowEditor({
-  app, state, connections, form, onChange = () => {},
+  app, state, connections, form, onChange = () => {}, renderConnect,
 }) {
   state.history = state.history || [];
   state.refinementIds = state.refinementIds || [];
@@ -111,6 +112,7 @@ export function createWorkflowEditor({
   const ctx = {
     get definition() { return state.definition; },
     connections,
+    renderConnect,
     llm: app.session.llm,
     ruleTasks: app.session.assess?.ruleTasks,
     get errors() { return validation.errors; },
@@ -180,9 +182,22 @@ export function createWorkflowEditor({
     else if (validation.failed) summary = h('span', { class: 'fa-validation-pending' }, `Couldn't check the workflow now (${validation.failed}); it's checked again when you save.`);
     else if (validation.valid) summary = h('span', { class: 'fa-validation-ok' }, '✓ Valid forms-workflow/v1');
     else summary = h('span', { class: 'fa-validation-bad' }, `✗ ${count} problem${count === 1 ? '' : 's'} to fix before saving`);
+    // placeholders: the draft can be saved, but not tested or activated
+    const waiting = placeholderSteps(state.definition);
+    const goTo = (id) => (e) => {
+      e.preventDefault();
+      select(id);
+    };
     setContent(
       status,
       summary,
+      waiting.length ? h(
+        'p',
+        { class: 'fa-validation-placeholders', dataset: { placeholders: String(waiting.length) } },
+        `⚠ ${waiting.length} step${waiting.length === 1 ? ' needs' : 's need'} a connection: `,
+        waiting.map((s, i) => [i ? ', ' : '', h('a', { href: '', onClick: goTo(s.id) }, `${s.name || s.id} (${s.needsConnection.service})`)]),
+        '. You can save the draft; testing and activating wait until they\'re connected.',
+      ) : null,
       !validation.pending && items.length ? h('ul', { class: 'fa-validation-list' }, items.slice(0, 8).map((item) => h(
         'li',
         {},
@@ -320,6 +335,7 @@ export function createWorkflowEditor({
     llm: app.session.llm,
     ruleTasks: app.session.assess?.ruleTasks,
     connections,
+    renderConnect,
     formTitle: form.title,
     onSelect: (id) => select(state.selected === id && !inserting ? null : id),
     onInsert: (position) => {
@@ -441,6 +457,7 @@ export function createWorkflowEditor({
   return {
     el,
     apply,
+    select: (id) => select(id),
     get valid() { return validation.valid && !validation.pending; },
     flush: async () => {
       clearTimeout(validateTimer);

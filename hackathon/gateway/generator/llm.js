@@ -5,7 +5,7 @@
  * against what's actually registered; anything invalid is rejected, not repaired silently.
  */
 import { LlmError } from '../../lib/llm.js';
-import { validateDefinition, walkSteps } from '../../workflow/definition.js';
+import { isPlaceholder, validateDefinition, walkSteps } from '../../workflow/definition.js';
 import { generateFromTemplate } from './claim-triage.js';
 import { DEMO_CONNECTIONS, DEMO_FORM, DEMO_PROMPT } from './demo.js';
 
@@ -37,6 +37,9 @@ Every step has "id" (letters, digits, _; unique), "type" and "name". Types:
   fields (listed under "returns") and httpStatus, as steps.<id>.output.<field>. Prefer call_action over an agent step
   when the description asks for one specific operation whose inputs are known (e.g. "look up the policy in X",
   "add a note in X"); use an agent step when the work needs judgment or several calls.
+- Placeholder for a service that isn't connected: an agent step with "needsConnection": {"service": "<name as the user
+  wrote it>", "purpose": "<the sentence it comes from>"}, "tools": [] and instructions saying what to do with it. Put it
+  where the description implies (checks before the decision, updates after the review). The user connects it later.
 - decision: {"when": condition, "then": [steps], "else": [steps]}. Output: result, reasons.
 - human_review: {"form": "<review form page URL>", "prefill": object, "assignee": string, "publicMessage": string,
   "notify": {"connection": "<connection id>", "to": string, "subject": string, "text": string, "linkText": string},
@@ -73,6 +76,8 @@ export function checkGeneratedReferences(definition, { connections, form }) {
   });
   walkSteps(definition.steps, (step) => {
     if (!step || typeof step !== 'object') return;
+    // placeholders name a service that isn't connected yet
+    if (isPlaceholder(step)) return;
     const connection = step.type === 'human_review' ? step.notify?.connection : step.connection;
     if (connection && !connections.some((c) => c.id === connection)) errors.push(`step ${step.id}: unknown connection "${connection}"`);
     if (step.type === 'call_action') {
@@ -139,8 +144,9 @@ Rules:
   the tools a step needs ("selected") from the connection's tool list. REST connectors (type rest) are used by
   call_action steps (one action, no LLM) or as agent tools. App connections (slack, email, salesforce types) are used by
   notify, create_record and human_review steps.
-- If the description needs a service that isn't listed (for example HubSpot when no HubSpot connection exists), don't
-  add a step for it; say in "notes" that it isn't connected.
+- If the description needs a service that isn't listed (for example HubSpot when no HubSpot connection exists), still
+  add its step as a placeholder (see "Placeholder" above), never leave it out, and say in "notes" that it isn't
+  connected yet.
 - Map inputs to the form's field names listed below; use null when no field fits.
 - Don't invent capabilities. List anything you couldn't express in "notes".
 - Respond with a JSON object: {"definition": <definition>, "notes": [string]}.
@@ -184,7 +190,8 @@ ${SCHEMA_GUIDE}
 Apply the user's instruction to the current definition and change nothing else. Keep step ids of unchanged steps.
 Use only the connections listed below; third-party tools are reached through agent steps with MCP connections, and REST
 connectors through call_action steps (or as agent tools). If the
-instruction needs a service that isn't listed, don't add a step for it; say in "notes" that it isn't connected.
+instruction needs a service that isn't listed, add its step as a placeholder (see "Placeholder" above) and say in
+"notes" that it isn't connected yet. Keep existing placeholders unless the instruction removes them.
 Don't invent capabilities; list anything you couldn't do in "notes".
 Respond with a JSON object: {"definition": <the complete updated definition>, "notes": [string]}.
 

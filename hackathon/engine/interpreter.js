@@ -24,7 +24,8 @@
 import { evaluateCondition, render } from '../lib/expressions.js';
 import { own } from '../lib/own.js';
 import {
-  ACTION_DEFAULTS, AGENT_DEFAULTS, continuationAfter, ESCALATING_ACTIONS, escalationTarget, walkSteps,
+  ACTION_DEFAULTS, AGENT_DEFAULTS, continuationAfter, ESCALATING_ACTIONS, escalationTarget, isPlaceholder,
+  walkSteps,
 } from '../workflow/definition.js';
 
 const clean = (value) => Object.fromEntries(Object.entries(value)
@@ -351,6 +352,8 @@ async function executeStep(step, ctx) {
   try {
     const execute = own(EXECUTORS, step.type);
     if (!execute) throw new Error(`Unknown step type "${step.type}"`);
+    // the gateway refuses to test or activate these; never run one by accident
+    if (isPlaceholder(step)) throw new Error(`"${step.name || step.id}" isn't connected to ${step.needsConnection.service} yet`);
     outcome = await execute(step, ctx, entry);
   } catch (e) {
     Object.assign(entry, {

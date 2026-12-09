@@ -81,3 +81,13 @@ test('the rule-based refiner says what it did not understand and changes nothing
   const noThreshold = refineWithRules({ ...claims(), steps: claims().steps.slice(0, 1) }, 'Auto-approve under $900.', { connections: CONNECTIONS });
   assert.deepEqual(noThreshold.sentences[0].unsupported, ['There is no amount threshold in this workflow to change.']);
 });
+
+test('a service that isn\'t connected becomes a placeholder step, not a dropped step', () => {
+  const { definition, sentences } = refineWithRules(claims(), 'Add the customer to HubSpot.', { connections: CONNECTIONS });
+  const hubspot = definition.steps.at(-1);
+  assert.deepEqual([hubspot.id, hubspot.type, hubspot.tools, hubspot.needsConnection.service], ['hubspot', 'agent', [], 'HubSpot']);
+  assert.match(sentences[0].unsupported[0], /placeholder until you connect it/);
+  assert.deepEqual(validateDefinition(definition), []);
+  const again = refineWithRules(definition, 'Add the customer to HubSpot.', { connections: CONNECTIONS });
+  assert.equal(again.definition.steps.length, definition.steps.length, 'not added twice');
+});

@@ -2303,6 +2303,69 @@ button.fa-node-selected:hover {
     white-space: nowrap;
 }
 
+/* placeholders: steps for services that aren't connected yet */
+.fa-node-unbound {
+    --fa-node-accent: var(--fa-negative);
+
+    background: repeating-linear-gradient(-45deg, #fff, #fff 8px, #fdf4f4 8px, #fdf4f4 16px);
+    border: 1.5px dashed var(--fa-negative);
+}
+
+.fa-node-needs {
+    font-weight: 600;
+    color: var(--fa-negative);
+}
+
+.fa-node-connect {
+    position: absolute;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    height: 26px;
+    overflow: hidden;
+    font-size: 11px;
+    line-height: 14px;
+    white-space: nowrap;
+}
+
+.fa-node-connect .fa-connect-links {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.fa-node-connect .fa-button {
+    max-width: 100%;
+    overflow: hidden;
+    padding: 0 8px;
+    font-size: 11px;
+    line-height: 20px;
+    text-overflow: ellipsis;
+}
+
+.fa-placeholder-notice {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    background: var(--fa-negative-bg);
+    border-left: 3px solid var(--fa-negative);
+    border-radius: 6px;
+}
+
+.fa-placeholder-notice strong {
+    color: var(--fa-negative);
+}
+
+.fa-validation-placeholders {
+    margin: 4px 0 0;
+    color: var(--fa-notice);
+}
+
+.fa-connect-choices {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+}
+
 @media (width <= 800px) {
     .fa-columns {
         grid-template-columns: 1fr;

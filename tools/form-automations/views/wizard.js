@@ -3,6 +3,7 @@ import {
   badge, busy, button, definitionList, empty, field, generatorBadge, h, setContent,
 } from '../dom.js';
 import { createRunView } from './runs.js';
+import { connectionsForService, locate, placeholderSteps } from './workflow-edit.js';
 import { createWorkflowEditor, refinedBadge } from './workflow-editor.js';
 
 export const DEMO_PROMPT = 'When a claim comes in, use AI to assess the damage photos and check the policy. '
@@ -150,8 +151,11 @@ function connectionsFor(name, connections) {
     .some((n) => n && (n.includes(key) || (key.length > 4 && key.includes(n)))));
 }
 
-/** "Connect with MCP" and "Add custom REST connector" links, prefilled with the service name. */
-export function connectLinks(name, suggestions = [], { bind } = {}) {
+/**
+ * "Connect with MCP" and "Add custom REST connector" links, prefilled with the service name.
+ * onClick runs before navigating (the wizard remembers which placeholder to connect).
+ */
+export function connectLinks(name, suggestions = [], { bind, onClick } = {}) {
   const link = (kind, label) => {
     const suggestion = suggestions.find((sg) => (sg.type || 'mcp') === kind
       && (squash(sg.name).includes(squash(name)) || squash(sg.id).includes(squash(name))));
@@ -159,7 +163,7 @@ export function connectLinks(name, suggestions = [], { bind } = {}) {
       add: suggestion?.id || '', kind, name, from: 'new', ...(bind && { bind }),
     });
     return h('a', {
-      href: `#connections?${query}`, class: 'fa-link', dataset: { addConnection: name, kind },
+      href: `#connections?${query}`, class: 'fa-link', dataset: { addConnection: name, kind }, onClick,
     }, label);
   };
   return h(
@@ -172,7 +176,7 @@ export function connectLinks(name, suggestions = [], { bind } = {}) {
 }
 
 /** Services the description names, with links to connect the missing ones. */
-function servicesCard(app, state, connections, regenerate) {
+function servicesCard(app, state, connections, regenerate, { connectFor, bindButton }) {
   const services = state.generation?.services || [];
   if (!services.length) return null;
   const used = new Set(JSON.stringify(state.definition).match(/"connection":\s*"[^"]+"/g)
@@ -186,6 +190,8 @@ function servicesCard(app, state, connections, regenerate) {
     if (inUse || legacy) {
       return h('li', { class: 'ok', dataset: { service: service.name } }, '✓ ', h('strong', {}, service.name), legacy ? ' connected (app connection)' : ` used through ${usable.filter((c) => used.has(c.id)).map((c) => c.name).join(', ')}`);
     }
+    const waiting = placeholderSteps(state.definition)
+      .filter((s) => squash(s.needsConnection.service) === squash(service.name));
     if (usable.length) {
       return h(
         'li',
@@ -193,6 +199,8 @@ function servicesCard(app, state, connections, regenerate) {
         '! ',
         h('strong', {}, service.name),
         ` is connected now (${usable.map((c) => c.name).join(', ')}) but the workflow doesn't use it yet. `,
+        waiting.length ? waiting.map((s) => bindButton(s, usable[0])) : null,
+        waiting.length ? h('span', { class: 'fa-muted' }, ' or ') : null,
         regenerate,
       );
     }
@@ -201,8 +209,8 @@ function servicesCard(app, state, connections, regenerate) {
       { class: 'missing', dataset: { service: service.name } },
       '✗ ',
       h('strong', {}, service.name),
-      ' isn\'t connected → ',
-      connectLinks(service.name, suggestions),
+      waiting.length ? ` isn't connected: “${waiting[0].name || waiting[0].id}” is a placeholder → ` : ' isn\'t connected → ',
+      waiting.length ? connectFor(waiting[0]) : connectLinks(service.name, suggestions),
       h('span', { class: 'fa-muted' }, ', then generate again.'),
     );
   });
@@ -216,6 +224,41 @@ function servicesCard(app, state, connections, regenerate) {
 
 async function review(app, state, go) {
   const { connections } = await app.api.get('connections');
+  const suggestions = app.session.suggestions?.connections || [];
+  // eslint-disable-next-line prefer-const
+  let editor;
+  /** Connects a placeholder to a connection in place (the gateway picks tools or the action). */
+  const bind = async (stepId, connection) => {
+    const result = await app.api.post('automations/bind', {
+      definition: state.definition,
+      stepId,
+      connectionId: connection.id,
+      form: { path: state.form.path, title: state.form.title, fields: state.form.fields },
+    });
+    editor.apply(() => result.definition, { structural: true, select: result.stepId });
+    app.toast(`${result.summary}. Check its inputs.`);
+  };
+  const bindButton = (step, connection) => {
+    const b = button(`Connect “${step.name || step.id}” to ${connection.name}`, null, { kind: 'primary' });
+    b.dataset.bind = step.id;
+    b.addEventListener('click', busy(b, () => bind(step.id, connection), app));
+    return b;
+  };
+  const connectFor = (step) => connectLinks(step.needsConnection.service, suggestions, {
+    bind: step.id,
+    onClick: () => {
+      state.pendingBind = { stepId: step.id, service: step.needsConnection.service };
+    },
+  });
+  /** On a placeholder node and in its panel: use a matching connection, or add one. */
+  const renderConnect = (step) => {
+    const usable = connectionsForService(step.needsConnection.service, connections);
+    return h(
+      'div',
+      { class: 'fa-connect-choices' },
+      usable.length ? bindButton(step, usable[0]) : connectFor(step),
+    );
+  };
   const { generation, form } = state;
   if (!state.baseline) state.baseline = JSON.parse(JSON.stringify(state.definition));
   const generatedBy = state.automation?.generatedBy || generation?.generatedBy;
@@ -264,10 +307,11 @@ async function review(app, state, go) {
       return h('tr', {}, h('td', {}, spec.label || input, spec.required ? [' ', badge('required', 'neutral')] : null), h('td', {}, select));
     })));
   };
-  const editor = createWorkflowEditor({
+  editor = createWorkflowEditor({
     app,
     state,
     connections,
+    renderConnect,
     form,
     onChange: ({ valid, pending }) => {
       save.disabled = !valid || pending;
@@ -323,9 +367,22 @@ async function review(app, state, go) {
     await generateWorkflow(app, state);
     go('review');
   }, app));
+  // back from Connections after adding the connection a placeholder needed: connect it in place
+  const pending = state.pendingBind;
+  if (pending && locate(state.definition, pending.stepId)?.step?.needsConnection) {
+    const [match] = connectionsForService(pending.service, connections);
+    if (match) {
+      state.pendingBind = null;
+      try {
+        await bind(pending.stepId, match);
+      } catch (e) {
+        app.toast(e.message, 'negative');
+      }
+    }
+  }
   return [
     banner,
-    servicesCard(app, state, connections, regenerate),
+    servicesCard(app, state, connections, regenerate, { connectFor, bindButton }),
     sentenceReport(report),
     notes.length ? h('ul', { class: 'fa-notes' }, notes.map((n) => h('li', {}, n))) : null,
     h('h3', {}, 'Workflow'),
@@ -351,10 +408,20 @@ function check(app, state, go) {
     if (r.ok) return null;
     if (r.kind === 'connection' || r.kind === 'tool') return h('a', { href: '#connections' }, r.kind === 'tool' ? 'Check its tools' : 'Connect it');
     if (r.kind === 'llm') return h('a', { href: '#connections' }, 'LLM settings');
+    if (r.kind === 'placeholder') {
+      return h('a', {
+        href: '',
+        onClick: (e) => {
+          e.preventDefault();
+          state.selected = r.stepId;
+          go('review');
+        },
+      }, 'Connect it');
+    }
     return h('a', { href: '', onClick: (e) => { e.preventDefault(); go('review'); } }, 'Map it');
   };
   const KIND_LABELS = {
-    field: 'Field', connection: 'Connection', tool: 'Tool', llm: 'LLM',
+    field: 'Field', connection: 'Connection', tool: 'Tool', llm: 'LLM', placeholder: 'Not connected',
   };
   const mark = (r) => {
     if (r.ok) return { cls: 'ok', text: '✓ ' };

@@ -37,7 +37,9 @@ const RESERVED_HEADERS = new Set([
   'host', 'content-length', 'content-type', 'accept', 'authorization', 'proxy-authorization', 'cookie',
   'connection', 'transfer-encoding', 'x-adobe-forms-test',
 ]);
-const SECRETISH = /authorization|api[-_]?key|token|secret|password|cookie/i;
+const SECRETISH = /authorization|api[-_]?key|token|secret|password|cookie|^key$|^sig(nature)?$/i;
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f]/;
 export const TEST_HEADER = 'x-adobe-forms-test';
 
 const bad = (message) => new HttpError(400, 'invalid_body', message);
@@ -54,7 +56,9 @@ function readHeaders(headers, field, auth) {
     const key = name.trim().toLowerCase();
     if (!HEADER.test(key) || RESERVED_HEADERS.has(key)) throw bad(`${field}: "${name}" can't be set here`);
     if (auth?.type === 'api_key' && auth.in === 'header' && key === auth.name) throw bad(`${field}: "${name}" is the API key header; the connector adds it`);
-    if (typeof value !== 'string' || /[\r\n]/.test(value) || value.length > 1000) throw bad(`${field}: "${name}" must be a single line of text`);
+    if (typeof value !== 'string' || CONTROL.test(value) || value.length > 1000) throw bad(`${field}: "${name}" must be a single line of text`);
+    // a credential written into the settings would be stored and shown in clear
+    if (SECRETISH.test(key) && !/\{\{/.test(value)) throw bad(`${field}: "${name}" looks like a credential: set it under Authentication, where it's stored encrypted`);
     return [key, value];
   }));
 }
@@ -134,11 +138,12 @@ export function readAction(body, { auth } = {}) {
   if (/[?#\s\\]|:\/\/|\/\//.test(path)) throw bad(`${at}: put query parameters under "query"; the path can't contain ?, #, //, \\ or spaces`);
   if (path.split('/').some((segment) => segment === '.' || segment === '..')) throw bad(`${at}: the path can't contain . or .. segments`);
   const query = isPlainObject(body.query) ? body.query : {};
+  if (auth?.type === 'api_key' && auth.in === 'query' && Object.hasOwn(query, auth.name)) throw bad(`${at}: "${auth.name}" is the API key parameter; the connector adds it`);
   Object.entries(query).forEach(([key, value]) => {
     if (!QUERY_NAME.test(key)) throw bad(`${at}: "${key}" isn't a valid query parameter name`);
     if (typeof value !== 'string' || value.length > 1000) throw bad(`${at}: query "${key}" must be text`);
+    if (SECRETISH.test(key) && !/\{\{/.test(value)) throw bad(`${at}: query "${key}" looks like a credential: set it under Authentication, where it's stored encrypted`);
   });
-  if (auth?.type === 'api_key' && auth.in === 'query' && Object.hasOwn(query, auth.name)) throw bad(`${at}: "${auth.name}" is the API key parameter; the connector adds it`);
   const headers = readHeaders(body.headers, `${at}: headers`, auth);
   let requestBody = body.body;
   if (requestBody === '' || requestBody === null) requestBody = undefined;
@@ -233,6 +238,14 @@ export function readInput(action, input = {}) {
     }
     if ((type === 'number' || type === 'integer') && typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Number(value))) value = Number(value);
     if (type === 'boolean' && (value === 'true' || value === 'false')) value = value === 'true';
+    // lists and objects typed as text (e.g. in the step editor): JSON
+    if (['array', 'object'].includes(type) && typeof value === 'string') {
+      try {
+        value = JSON.parse(value);
+      } catch (e) {
+        // reported as the wrong type below
+      }
+    }
     const ok = {
       string: ['string', 'number', 'boolean'].includes(typeof value),
       number: typeof value === 'number' && Number.isFinite(value),
@@ -372,10 +385,14 @@ function parseBody(raw, contentType) {
 /** What to show of a request: credentials replaced with ••••. */
 function maskedRequest(request, auth) {
   const url = new URL(request.url);
-  if (auth.type === 'api_key' && auth.in === 'query' && url.searchParams.has(auth.name)) url.searchParams.set(auth.name, '••••');
+  [...new Set(url.searchParams.keys())].forEach((key) => {
+    if ((auth.type === 'api_key' && auth.in === 'query' && key === auth.name) || SECRETISH.test(key)) url.searchParams.set(key, '••••');
+  });
   const headers = Object.fromEntries(Object.entries(request.headers).map(([k, v]) => {
-    if (k === 'authorization') return [k, `${String(v).split(' ')[0]} ••••`];
-    if ((auth.type === 'api_key' && auth.in === 'header' && k === auth.name) || SECRETISH.test(k)) return [k, '••••'];
+    // the configured key header first: its value may have no scheme word to keep
+    if (auth.type === 'api_key' && auth.in === 'header' && k === auth.name) return [k, '••••'];
+    if (k === 'authorization' && ['bearer', 'basic', 'oauth2'].includes(auth.type)) return [k, `${String(v).split(' ')[0]} ••••`];
+    if (k === 'authorization' || SECRETISH.test(k)) return [k, '••••'];
     return [k, v];
   }));
   return {
@@ -383,18 +400,26 @@ function maskedRequest(request, auth) {
   };
 }
 
+/** A fetch failure, without the request's header values (which can carry the credential). */
+function networkError(e) {
+  if (e.name === 'TimeoutError' || e.name === 'AbortError') return 'no answer in time';
+  if (/header/i.test(e.message)) return 'invalid request header (check the credential and the headers)';
+  const code = e.cause?.code;
+  return code ? `network error (${code})` : 'network error';
+}
+
 /** Caches OAuth client-credentials tokens per connection and credential version. */
 export function createTokenCache({ now = () => Date.now() } = {}) {
   const tokens = new Map();
   return {
     async get({
-      connection, credential, version, fetchImpl, checkUrl,
+      connection, credential, version, fetchImpl, checkUrl, checkHost = async () => null,
     }) {
       const { auth } = connection;
       const key = `${connection.id}\n${version}\n${auth.tokenUrl}\n${auth.scope}`;
       const cached = tokens.get(key);
       if (cached && cached.expiresAt - 30000 > now()) return { token: cached.token, key, cached: true };
-      const blocked = checkUrl(auth.tokenUrl);
+      const blocked = checkUrl(auth.tokenUrl) || await checkHost(new URL(auth.tokenUrl).hostname);
       if (blocked) throw new HttpError(400, 'blocked_target', `Token URL refused: ${blocked}`);
       const form = new URLSearchParams({ grant_type: 'client_credentials' });
       if (auth.scope) form.set('scope', auth.scope);
@@ -411,12 +436,12 @@ export function createTokenCache({ now = () => Date.now() } = {}) {
           method: 'POST', headers, body: form.toString(), redirect: 'manual', signal: AbortSignal.timeout(connection.timeoutMs || 10000),
         });
       } catch (e) {
-        throw new HttpError(502, 'oauth_failed', `The token request failed: ${e.message}`);
+        throw new HttpError(502, 'oauth_failed', `The token request failed: ${networkError(e)}`);
       }
       const raw = await readLimited(response, 64 * 1024).catch(() => '');
       if (!response.ok) throw new HttpError(502, 'oauth_failed', `The token request failed: HTTP ${response.status}`);
       const body = parseBody(raw, response.headers.get('content-type'));
-      if (!isPlainObject(body) || typeof body.access_token !== 'string' || !body.access_token) {
+      if (!isPlainObject(body) || typeof body.access_token !== 'string' || !body.access_token || CONTROL.test(body.access_token)) {
         throw new HttpError(502, 'oauth_failed', 'The token response has no access_token');
       }
       const ttl = Number(body.expires_in) > 0 ? Number(body.expires_in) * 1000 : 300000;
@@ -450,12 +475,13 @@ function backoff(attempt, response) {
  * @returns {Promise<{ok, status, output, error, request, response, durationMs, attempts}>}
  */
 export async function executeAction({
-  connection, action, input, secret, secretVersion = '', checkUrl, fetchImpl = (...args) => fetch(...args),
-  tokens = createTokenCache(), idempotencyKey, test = false, now = () => Date.now(), wait = sleep,
+  connection, action, input, secret, secretVersion = '', checkUrl, checkHost = async () => null,
+  fetchImpl = (...args) => fetch(...args), tokens = createTokenCache(), idempotencyKey, test = false,
+  now = () => Date.now(), wait = sleep,
 }) {
   const started = now();
   const request = buildRequest(connection, action, input);
-  const blocked = checkUrl(request.url.href);
+  const blocked = checkUrl(request.url.href) || await checkHost(request.url.hostname);
   if (blocked) throw new HttpError(400, 'blocked_target', `Request refused: ${blocked}`);
   const { auth } = connection;
   if (auth.type !== 'none' && !secret) throw new HttpError(409, 'not_connected', `Connection "${connection.name}" has no credential`);
@@ -470,7 +496,7 @@ export async function executeAction({
     }
     if (auth.type === 'oauth2') {
       const got = await tokens.get({
-        connection, credential: JSON.parse(secret), version: secretVersion, fetchImpl, checkUrl,
+        connection, credential: JSON.parse(secret), version: secretVersion, fetchImpl, checkUrl, checkHost,
       });
       tokenKey = got.key;
       request.headers.authorization = `Bearer ${got.token}`;
@@ -505,7 +531,7 @@ export async function executeAction({
         failure = e.message;
         break;
       }
-      failure = e.name === 'TimeoutError' || e.name === 'AbortError' ? `no answer within ${connection.timeoutMs / 1000} s` : e.message;
+      failure = e.name === 'TimeoutError' || e.name === 'AbortError' ? `no answer within ${connection.timeoutMs / 1000} s` : networkError(e);
       response = null;
     }
     if (response?.status === 401 && auth.type === 'oauth2' && !refreshed) {
@@ -548,8 +574,7 @@ export async function executeAction({
     ? action.successStatus.includes(response.status)
     : response.status >= 200 && response.status < 300;
   let error = null;
-  if (redirected) error = `HTTP ${response.status}: redirects aren't followed`;
-  else if (!success) error = `HTTP ${response.status}`;
+  if (!success) error = redirected ? `HTTP ${response.status}: redirects aren't followed` : `HTTP ${response.status}`;
   return {
     ok: !error,
     status: response.status,
@@ -711,6 +736,10 @@ export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
   url.searchParams.forEach((v, k) => {
     if (auth.type === 'api_key' && auth.in === 'query' && k === auth.name) {
       notes.push(`The API key parameter "${k}" was left out: the connector adds it.`);
+      return;
+    }
+    if (SECRETISH.test(k) && !/__p\d+__/.test(v)) {
+      notes.push(`The query parameter "${k}" looks like a credential and was left out: set it under the connector's Authentication.`);
       return;
     }
     query[unmark(k)] = unmark(v);
