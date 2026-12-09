@@ -136,6 +136,13 @@ test('failures carry a short reason: timeout, invalid JSON, output limit, networ
   const tooLong = await cut.completeJson({ system: 's', user: 'u' }).catch((e) => e);
   assert.deepEqual([tooLong.reason, /LLM_MAX_TOKENS/.test(tooLong.message)], ['output too long', true]);
 
+  const controller = new AbortController();
+  const cancelling = timeout.completeJson({
+    system: 's', user: 'u', signal: controller.signal, timeoutMs: 5000,
+  }).catch((e) => e);
+  controller.abort();
+  assert.equal((await cancelling).reason, 'cancelled', 'the caller\'s signal stops the request');
+
   const down = createLlm({ ...BASE, LLM_BASE_URL: 'https://llm.test/v1' }, { fetchImpl: async () => { throw new TypeError('fetch failed'); } });
   assert.equal((await down.completeJson({ system: 's', user: 'u' }).catch((e) => e)).reason, 'network error');
 });

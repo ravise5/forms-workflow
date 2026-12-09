@@ -135,7 +135,7 @@ function describeConnections(connections) {
 }
 
 export async function generateWithLlm(llm, {
-  prompt, form = {}, connections = [], reviewFormUrl,
+  prompt, form = {}, connections = [], reviewFormUrl, signal, onPhase = () => {}, expectedMs,
 }) {
   const system = `You turn a plain-language description of what should happen after an AEM form is submitted into a workflow definition.
 ${SCHEMA_GUIDE}
@@ -159,7 +159,11 @@ Review form page URL: ${reviewFormUrl || '(none; omit human_review if you can)'}
 Example definition for "${DEMO_PROMPT}":
 ${JSON.stringify(exampleDefinition())}`;
 
-  const result = await llm.completeJson({ system, user: prompt });
+  onPhase({
+    id: 'llm', label: 'Understanding your description and choosing steps and connections', detail: `${llm.model} is writing the workflow`, ai: true, expectedMs,
+  });
+  const result = await llm.completeJson({ system, user: prompt, signal });
+  onPhase({ id: 'validate', label: 'Validating the workflow', detail: 'forms-workflow/v1, step references, connections and tools' });
   const { definition } = result;
   const errors = [
     ...validateDefinition(definition),
@@ -183,7 +187,7 @@ ${JSON.stringify(exampleDefinition())}`;
  * validated and reference-checked like a generated one.
  */
 export async function refineWithLlm(llm, {
-  definition, instruction, form = {}, connections = [],
+  definition, instruction, form = {}, connections = [], signal, onPhase = () => {}, expectedMs,
 }) {
   const system = `You edit workflow definitions that run after an AEM form is submitted.
 ${SCHEMA_GUIDE}
@@ -202,7 +206,11 @@ Form fields: ${JSON.stringify((form.fields || []).map((f) => ({ name: f.name, la
 Current definition:
 ${JSON.stringify(definition)}`;
 
-  const result = await llm.completeJson({ system, user: instruction });
+  onPhase({
+    id: 'llm', label: 'Applying your change', detail: `${llm.model} is editing the workflow`, ai: true, expectedMs,
+  });
+  const result = await llm.completeJson({ system, user: instruction, signal });
+  onPhase({ id: 'validate', label: 'Validating the workflow', detail: 'forms-workflow/v1, step references, connections and tools' });
   const next = result.definition;
   const errors = [
     ...validateDefinition(next),

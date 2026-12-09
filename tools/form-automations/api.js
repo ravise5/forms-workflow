@@ -15,6 +15,16 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Splits NDJSON text into complete lines (parsed) and the unfinished rest.
+ * @returns {{events: Array, rest: string}}
+ */
+export function splitLines(buffer) {
+  const lines = buffer.split('\n');
+  const rest = lines.pop();
+  return { events: lines.filter((line) => line.trim()).map((line) => JSON.parse(line)), rest };
+}
+
 export function createApi(base, getToken) {
   async function request(method, path, { json, form } = {}) {
     const headers = { authorization: `Bearer ${getToken()}` };
@@ -35,8 +45,49 @@ export function createApi(base, getToken) {
     if (!response.ok) throw new ApiError(response.status, data);
     return data;
   }
+  /**
+   * POST that reports progress: the gateway streams {phase} lines, then {result} or {error}.
+   * Falls back to a plain JSON answer. An aborted signal rejects with an AbortError.
+   */
+  async function stream(path, json, { signal, onPhase = () => {} } = {}) {
+    let response;
+    try {
+      response = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${getToken()}`, 'content-type': 'application/json', accept: 'application/x-ndjson',
+        },
+        body: JSON.stringify(json),
+        signal,
+      });
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      throw new ApiError(0, { message: `The workflow gateway is unreachable (${base})` });
+    }
+    if (!(response.headers.get('content-type') || '').includes('ndjson')) {
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new ApiError(response.status, data);
+      return data;
+    }
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    let outcome = null;
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop
+      const { value, done } = await reader.read();
+      if (done) break;
+      const { events, rest } = splitLines(buffer + value);
+      buffer = rest;
+      events.filter((event) => event.phase).forEach((event) => onPhase(event.phase));
+      outcome = events.find((event) => !event.phase) || outcome;
+    }
+    if (outcome?.error) throw new ApiError(outcome.error.status, outcome.error);
+    if (!outcome) throw new ApiError(0, { message: 'The gateway closed the connection before answering' });
+    return outcome.result;
+  }
   return {
     base,
+    stream,
     get: (path) => request('GET', path),
     post: (path, json = {}) => request('POST', path, { json }),
     put: (path, json) => request('PUT', path, { json }),

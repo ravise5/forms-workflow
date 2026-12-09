@@ -30,7 +30,8 @@
  * blocks, code fences and prose around the object.
  *
  * Two calls:
- *   completeJson({system, user})           one turn, returns the JSON object in the reply
+ *   completeJson({system, user, signal?})  one turn, returns the JSON object in the reply
+ *                                          (an aborted signal fails it with reason "cancelled")
  *   chat({system, messages, tools})        one turn of a tool-using conversation (native tool
  *                                          calling of each API), returns {text, toolCalls, stop}
  * chat() takes messages in one format for every API:
@@ -336,18 +337,20 @@ export function createLlm(env, { fetchImpl = (...args) => fetch(...args) } = {})
   // optional parameters still sent; dropped for good once the provider rejected them
   const optional = new Set(status.api === 'openai-chat' ? ['temperature', 'response_format'] : ['temperature']);
 
-  async function send(body, timeoutMs) {
+  async function send(body, timeoutMs, signal) {
     let response;
     try {
       response = await fetchImpl(url, {
         method: 'POST',
         redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
+        // the caller's signal (e.g. the user cancelled) stops the request too
+        signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs),
         headers: { 'content-type': 'application/json', ...authHeaders, ...api.headers?.(env) },
         body: JSON.stringify(body),
       });
       return { response, text: await response.text() };
     } catch (e) {
+      if (signal?.aborted) throw new LlmError('LLM request cancelled', { reason: 'cancelled' });
       if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
         throw new LlmError(`LLM request timed out after ${timeoutMs} ms`, { reason: 'timeout' });
       }
@@ -357,7 +360,7 @@ export function createLlm(env, { fetchImpl = (...args) => fetch(...args) } = {})
 
   /** Sends a request and returns the parsed turn: {text, toolCalls, stop}. */
   async function turn({
-    system, messages, tools, temperature = 0, timeoutMs = defaultTimeoutMs,
+    system, messages, tools, temperature = 0, timeoutMs = defaultTimeoutMs, signal,
   }) {
     const request = (params) => send(api.body({
       model: env.LLM_MODEL,
@@ -367,7 +370,7 @@ export function createLlm(env, { fetchImpl = (...args) => fetch(...args) } = {})
       maxTokens,
       temperature: params.has('temperature') ? temperature : undefined,
       jsonMode: params.has('response_format'),
-    }), timeoutMs);
+    }), timeoutMs, signal);
     // a 400 may be an unsupported optional parameter: retry without the ones the error names
     // (all if it names none), at most once per parameter, and remember what worked
     const params = new Set(optional);
@@ -421,10 +424,10 @@ export function createLlm(env, { fetchImpl = (...args) => fetch(...args) } = {})
      * @returns {Promise<Object>} Parsed JSON object
      */
     async completeJson({
-      system, user, temperature = 0, timeoutMs,
+      system, user, temperature = 0, timeoutMs, signal,
     }) {
       const { text } = await turn({
-        system, messages: [{ role: 'user', content: user }], temperature, timeoutMs,
+        system, messages: [{ role: 'user', content: user }], temperature, timeoutMs, signal,
       });
       const parsed = extractJsonObject(text);
       if (!parsed) throw new LlmError('LLM reply had no JSON object', { reason: 'invalid JSON' });
@@ -440,10 +443,10 @@ export function createLlm(env, { fetchImpl = (...args) => fetch(...args) } = {})
      * @returns {Promise<{text: string, toolCalls: Array<{id, name, arguments}>, stop: string}>}
      */
     chat({
-      system, messages, tools = [], temperature = 0, timeoutMs,
+      system, messages, tools = [], temperature = 0, timeoutMs, signal,
     }) {
       return turn({
-        system, messages, tools, temperature, timeoutMs,
+        system, messages, tools, temperature, timeoutMs, signal,
       });
     },
   };

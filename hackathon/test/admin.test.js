@@ -618,3 +618,78 @@ test('generation and refinement fall back to rules when the LLM call fails, and 
   const invalid = await post('automations/refine', { definition: generated.definition, instruction: 'Auto-approve under $900.', form: DEMO_FORM });
   assert.equal(invalid.refinedBy.label, 'LLM failed (invalid workflow) → Rule-based refiner (no AI)');
 });
+
+test('generate and refine stream the phases that happen as NDJSON; closing the request cancels the LLM call', async () => {
+  let respond;
+  const llm = {
+    model: 'model-x', host: 'llm.test', api: 'anthropic-messages', completeJson: async (request) => respond(request),
+  };
+  const gateway = await createGateway({
+    config: CONFIG, store: new MemoryStore(), env: ENV, fetchImpl: fakeFetch([]), engine: fakeEngine(), llm,
+  });
+  const request = (path, body, { accept = 'application/x-ndjson', signal } = {}) => gateway.handle(new Request(`https://gw.test/adobe/forms/af/admin/${path}`, {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer dev-token', 'content-type': 'application/json', accept, origin: 'https://app.test',
+    },
+    body: JSON.stringify(body),
+    signal,
+  }));
+  const lines = async (response) => (await response.text()).trim().split('\n').map((line) => JSON.parse(line));
+  const phases = (events) => events.filter((e) => e.phase).map((e) => e.phase.id);
+  await connect(async (method, path, body) => (await request(path, body, { accept: 'application/json' })).json());
+  const prompt = { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' };
+
+  // without the LLM: the rules, reported as such
+  const rulesResponse = await request('automations/generate', { ...prompt, generator: 'template' });
+  assert.equal(rulesResponse.headers.get('content-type'), 'application/x-ndjson; charset=utf-8');
+  assert.equal(rulesResponse.headers.get('access-control-allow-origin'), '*');
+  const rules = await lines(rulesResponse);
+  assert.deepEqual(phases(rules), ['form', 'connections', 'rules', 'checks']);
+  assert.deepEqual(rules[0].phase, { id: 'form', label: 'Reading your form\'s fields', detail: '6 fields in Report a car claim' });
+  assert.equal(rules[1].phase.detail, '0 MCP servers, 0 REST connectors, 3 app connections');
+  assert.equal(rules[2].phase.label, 'Reading your description with keyword rules (no AI)');
+  const { definition } = rules.at(-1).result;
+  assert.equal(rules.at(-1).result.generatedBy.type, 'template');
+
+  // the LLM: its phase says which model, with the expected time (measured once it has run)
+  respond = async () => ({ definition, notes: [] });
+  const ai = await lines(await request('automations/generate', prompt));
+  assert.deepEqual(phases(ai), ['form', 'connections', 'llm', 'validate', 'checks']);
+  const llmPhase = ai.find((e) => e.phase?.id === 'llm').phase;
+  assert.deepEqual([llmPhase.detail, llmPhase.ai, llmPhase.expectedMs], ['model-x is writing the workflow', true, 30000]);
+  assert.equal(ai.at(-1).result.generatedBy.type, 'llm');
+  const again = await lines(await request('automations/generate', prompt));
+  assert.ok(again.find((e) => e.phase?.id === 'llm').phase.expectedMs < 30000, 'measured');
+
+  // a failed LLM call: the fallback is a phase too
+  respond = async () => { throw new LlmError('LLM request failed: HTTP 400', { reason: 'HTTP 400', status: 400 }); };
+  const fallback = await lines(await request('automations/refine', { definition, instruction: 'Auto-approve under $1,500 instead.', form: DEMO_FORM }));
+  assert.deepEqual(phases(fallback), ['current', 'connections', 'llm', 'fallback', 'rules', 'changes']);
+  assert.equal(fallback.find((e) => e.phase?.id === 'fallback').phase.label, 'The LLM failed (HTTP 400): using the rule-based logic (no AI)');
+  assert.equal(fallback.at(-1).result.refinedBy.type, 'rules');
+
+  // errors arrive in the stream
+  const bad = await lines(await request('automations/generate', { ...prompt, prompt: '' }));
+  assert.deepEqual(bad.at(-1).error, { status: 400, error: 'invalid_body', message: 'Describe the workflow (at most 4000 characters)' });
+
+  // cancelled: the LLM call is stopped and there's no fallback
+  let aborted = false;
+  let started;
+  const calling = new Promise((resolve) => { started = resolve; });
+  respond = ({ signal }) => new Promise((resolve, reject) => {
+    started();
+    signal.addEventListener('abort', () => {
+      aborted = true;
+      reject(new LlmError('LLM request cancelled', { reason: 'cancelled' }));
+    });
+  });
+  const controller = new AbortController();
+  const response = await request('automations/generate', prompt, { signal: controller.signal });
+  await calling;
+  controller.abort();
+  const cancelled = await lines(response);
+  assert.equal(aborted, true);
+  assert.deepEqual(cancelled.at(-1).error, { status: 499, error: 'cancelled', message: 'Cancelled' });
+  assert.ok(!phases(cancelled).includes('fallback'));
+});

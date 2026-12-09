@@ -7,12 +7,21 @@ import {
   badge, button, details, h, jsonBlock, setContent,
 } from '../dom.js';
 import { createDiagram, humanize, readable } from './diagram.js';
+import { runWithProgress } from './progress.js';
 import { renderInsertMenu, renderStepEditor } from './step-editor.js';
 import {
   allSteps, createStep, insertStep, listAt, locate, placeholderSteps,
 } from './workflow-edit.js';
 
 const MAX_HISTORY = 60;
+
+// tips while an instruction is applied: true statements, not progress claims
+const REFINE_PHRASES = [
+  'Only what you asked for changes; the rest of the workflow is kept.',
+  'Changed steps are highlighted in the diagram, and Undo reverts them.',
+  'The result is validated before it replaces your workflow.',
+  'Your instruction is checked against the connections you have.',
+];
 
 // "steps[3].then[0] (approve_auto): uses step …" → "uses step …"; the step is named separately
 function shortMessage(message) {
@@ -351,15 +360,8 @@ export function createWorkflowEditor({
     type: 'text', class: 'fa-refine-input', placeholder: 'e.g. Auto-approve under $1,500 instead', 'aria-label': 'Follow-up instruction',
   });
   const refine = button('Refine', null, { kind: 'secondary' });
-  const runRefine = async () => {
-    if (!instruction.value.trim()) throw new Error('Say what to change');
-    const before = state.definition;
-    const result = await app.api.post('automations/refine', {
-      definition: before,
-      instruction: instruction.value,
-      form: { path: form.path, title: form.title, fields: form.fields },
-      generator: state.generator || 'auto',
-    });
+  const refineProgress = h('div', { class: 'fa-progress-slot' });
+  const runRefine = async (result, before) => {
     if (!same(state.definition, before)) {
       throw new Error('The workflow changed while refining. '
         + 'Refine again to apply the instruction to the current version.');
@@ -402,18 +404,38 @@ export function createWorkflowEditor({
     );
     if (applied) instruction.value = '';
   };
-  refine.addEventListener('click', async () => {
-    refine.disabled = true;
-    refine.textContent = 'Refining…';
-    try {
-      await runRefine();
-    } catch (e) {
-      app.toast(e.message, 'negative');
-    } finally {
-      refine.disabled = false;
-      refine.textContent = 'Refine';
+  const startRefine = async () => {
+    if (!instruction.value.trim()) {
+      app.toast('Say what to change', 'negative');
+      return;
     }
-  });
+    const before = state.definition;
+    const ai = llm.configured && (state.generator || 'auto') !== 'template';
+    refine.disabled = true;
+    el.classList.add('fa-editor-pending');
+    const outcome = await runWithProgress(refineProgress, {
+      title: 'Applying your change',
+      kind: 'refine',
+      phrases: REFINE_PHRASES,
+      expectedMs: ai ? 20000 : 1500,
+      retry: startRefine,
+      cancelledText: 'Cancelled. Your workflow wasn\'t changed.',
+    }, async ({ signal, phase }) => {
+      phase({ id: 'send', label: 'Sending your instruction and the workflow to the gateway' });
+      const result = await app.api.stream('automations/refine', {
+        definition: before,
+        instruction: instruction.value,
+        form: { path: form.path, title: form.title, fields: form.fields },
+        generator: state.generator || 'auto',
+      }, { signal, onPhase: phase });
+      phase({ id: 'draw', label: 'Updating the diagram' });
+      await runRefine(result, before);
+    });
+    el.classList.remove('fa-editor-pending');
+    refine.disabled = false;
+    if (outcome.ok) refineProgress.replaceChildren();
+  };
+  refine.addEventListener('click', () => startRefine());
   instruction.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -445,6 +467,7 @@ export function createWorkflowEditor({
         ? `Uses ${llm.label}, with the rule-based refiner (no AI) as fallback. Changes are shown below and in the diagram.`
         : 'No LLM is configured, so a rule-based refiner (no AI) applies changes it recognizes, such as amount thresholds, the review channel or the Salesforce case, and says what it did not understand.'),
     ),
+    refineProgress,
     refineResult,
     h('div', { class: 'fa-editor-bar' }, status, h('div', { class: 'fa-actions' }, undoButton, reset)),
     h('div', { class: 'fa-diagram-layout' }, diagram.el, panel),

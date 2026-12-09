@@ -2,6 +2,10 @@
 import {
   badge, busy, button, definitionList, empty, field, generatorBadge, h, setContent,
 } from '../dom.js';
+import { runOverlay } from './diagram.js';
+import {
+  createProgress, nextFrame, runFraction, runWithProgress,
+} from './progress.js';
 import { createRunView } from './runs.js';
 import { connectionsForService, locate, placeholderSteps } from './workflow-edit.js';
 import { createWorkflowEditor, refinedBadge } from './workflow-editor.js';
@@ -27,6 +31,50 @@ const SAMPLE_VALUES = {
   description: 'Rear-ended at a traffic light. The rear bumper is dented and the tail light is cracked.',
 };
 const SAMPLE_PHOTOS = ['bumper-1.svg', 'bumper-2.svg'];
+
+// tips shown while waiting: true statements about the product, not claims about progress
+const GENERATE_PHRASES = [
+  'Every workflow is checked against forms-workflow/v1 before you see it.',
+  'You can change any step, branch or threshold in the diagram afterwards.',
+  'Services you haven\'t connected yet become placeholders, not gaps.',
+  'Agent steps only get the MCP tools and REST actions you allow them.',
+  'Credentials stay on the gateway; the workflow only names connections.',
+  'Steps without AI say "no AI", so reviewers know what decided.',
+  'A follow-up like "auto-approve under $1,500 instead" refines it in place.',
+];
+const TEST_PHRASES = [
+  'Agent steps really run on the LLM and call their MCP tools.',
+  'Test calls are flagged, and the mock apps mark them [TEST].',
+  'A test run stops when it reaches a person\'s review.',
+  'The diagram below lights up as each step finishes.',
+];
+
+/** Runs generateWorkflow with the progress panel in `slot`; true when it finished. */
+async function generateWithProgress(app, state, slot, retry) {
+  const ai = app.session.llm.configured && state.generator !== 'template';
+  const outcome = await runWithProgress(slot, {
+    title: 'Generating your workflow',
+    kind: 'generate',
+    phrases: GENERATE_PHRASES,
+    expectedMs: ai ? 30000 : 2000,
+    skeleton: true,
+    linger: 0,
+    retry,
+    cancelledText: 'Cancelled. Nothing was changed.',
+  }, async ({ signal, phase }) => {
+    phase({ id: 'send', label: 'Sending your description to the gateway' });
+    // eslint-disable-next-line no-use-before-define
+    const result = await generateWorkflow(app, state, { signal, onPhase: phase });
+    phase({ id: 'draw', label: 'Drawing the diagram' });
+    await nextFrame();
+    return result;
+  });
+  // the user may have moved on (leaving the view cancels the request): only apply it here
+  if (!outcome.ok || !slot.isConnected) return false;
+  // eslint-disable-next-line no-use-before-define
+  applyGeneration(state, outcome.result);
+  return true;
+}
 
 function progress(current) {
   const index = STEPS.findIndex(([id]) => id === current);
@@ -65,16 +113,20 @@ async function chooseForm(app, state, go) {
   ];
 }
 
-/** Generates the workflow from state.prompt; a saved draft keeps its id and is updated on save. */
-async function generateWorkflow(app, state) {
-  const draftId = state.automation?.id || state.draftId || null;
+/** Generates the workflow from state.prompt (the state isn't changed: see applyGeneration). */
+function generateWorkflow(app, state, { signal, onPhase } = {}) {
   const { form } = state;
-  const result = await app.api.post('automations/generate', {
+  return app.api.stream('automations/generate', {
     prompt: state.prompt,
     form: { path: form.path, title: form.title, fields: form.fields },
     reviewFormUrl: state.reviewFormUrl || undefined,
     generator: state.generator,
-  });
+  }, { signal, onPhase });
+}
+
+/** Makes a generated workflow the current one; a saved draft keeps its id (updated on save). */
+function applyGeneration(state, result) {
+  const draftId = state.automation?.id || state.draftId || null;
   Object.assign(state, {
     generation: result,
     definition: result.definition,
@@ -103,14 +155,21 @@ function describe(app, state, go) {
   );
   const reviewUrl = h('input', { type: 'url', value: state.reviewFormUrl || '' });
   const generate = button('Generate workflow', null, { kind: 'primary' });
-  generate.addEventListener('click', busy(generate, async () => {
-    if (!prompt.value.trim()) throw new Error('Describe what should happen');
+  const slot = h('div', { class: 'fa-progress-slot' });
+  const run = async () => {
+    if (!prompt.value.trim()) {
+      app.toast('Describe what should happen', 'negative');
+      return;
+    }
     Object.assign(state, {
       prompt: prompt.value, generator: generator.value, reviewFormUrl: reviewUrl.value,
     });
-    await generateWorkflow(app, state);
-    go('review');
-  }, app));
+    generate.disabled = true;
+    const done = await generateWithProgress(app, state, slot, run);
+    generate.disabled = false;
+    if (done) go('review');
+  };
+  generate.addEventListener('click', run);
   return [
     h('p', { class: 'fa-lead' }, `What should happen when "${state.form.title}" is submitted?`),
     field('Describe the workflow in plain language', prompt),
@@ -120,6 +179,7 @@ function describe(app, state, go) {
       : 'No LLM provider is configured, so the rule-based template reads your description with keyword rules and reports which sentences it understood. Nothing is labeled as AI.'),
     field('Review form page', reviewUrl, 'Where reviewers decide. The workflow sends them a prefilled link to this page.'),
     h('div', { class: 'fa-actions' }, button('Back', () => go('form')), generate),
+    slot,
   ];
 }
 
@@ -362,14 +422,19 @@ async function review(app, state, go) {
   const shown = new Set((report?.sentences || []).flatMap((s) => s.unsupported));
   const notes = (report?.notes || []).filter((n) => !shown.has(n));
   const regenerate = button('Generate again', null, { kind: 'primary' });
-  regenerate.addEventListener('click', busy(regenerate, async () => {
+  const progressSlot = h('div', { class: 'fa-progress-slot' });
+  const runAgain = async (confirmed = false) => {
     const edited = JSON.stringify(state.definition) !== JSON.stringify(state.baseline);
     // eslint-disable-next-line no-alert
-    if (edited && !window.confirm('Generating again replaces your edits to this workflow. Continue?')) return;
-    // eslint-disable-next-line no-use-before-define
-    await generateWorkflow(app, state);
-    go('review');
-  }, app));
+    if (!confirmed && edited && !window.confirm('Generating again replaces your edits to this workflow. Continue?')) return;
+    regenerate.disabled = true;
+    save.disabled = true;
+    const done = await generateWithProgress(app, state, progressSlot, () => runAgain(true));
+    regenerate.disabled = false;
+    save.disabled = !editor.valid;
+    if (done) go('review');
+  };
+  regenerate.addEventListener('click', () => runAgain());
   // back from Connections after adding the connection a placeholder needed: connect it in place
   const pending = state.pendingBind;
   if (pending && locate(state.definition, pending.stepId)?.step?.needsConnection) {
@@ -385,6 +450,7 @@ async function review(app, state, go) {
   }
   return [
     banner,
+    progressSlot,
     servicesCard(app, state, connections, regenerate, { connectFor, bindButton }),
     sentenceReport(report),
     notes.length ? h('ul', { class: 'fa-notes' }, notes.map((n) => h('li', {}, n))) : null,
@@ -464,15 +530,50 @@ function test(app, state, go) {
   data.value = state.sample || JSON.stringify(sample, null, 2);
   const photos = h('input', { type: 'checkbox', checked: Boolean(photosField) });
   const result = h('div', { class: 'fa-test-run' });
+  const progressSlot = h('div', { class: 'fa-progress-slot' });
   let view = null;
-  const showRun = async (submissionId) => {
-    const run = await app.api.get(`runs/${submissionId}`);
+  // the run being shown: an earlier run's polls stop once another test starts
+  let current = null;
+  // the panel follows the run: the step running now, finished steps, where it stopped
+  const follow = (token, run) => {
+    const { panel } = token;
+    const { engineRun } = run;
+    if (!panel || !engineRun) return;
+    const overlay = runOverlay(run.definition || automation.definition, engineRun);
+    panel.setFraction(runFraction(overlay));
+    const states = Object.entries(overlay.states);
+    const nameOf = (id) => locate(run.definition || automation.definition, id)?.step?.name || id;
+    const count = (...kinds) => states.filter(([, x]) => kinds.includes(x.state)).length;
+    const finished = `${count('done', 'failed', 'escalated', 'warning')} of ${states.length} steps ran, ${count('skipped')} skipped`;
+    const running = states.find(([, x]) => x.state === 'running');
+    if (engineRun.status === 'running') {
+      panel.phase({ id: 'steps', label: running ? `Running "${nameOf(running[0])}"` : 'Running the steps', detail: finished });
+      return;
+    }
+    panel.phase({ id: 'steps', label: 'Ran the steps', detail: finished });
+    token.panel = null;
+    if (engineRun.status === 'failed') {
+      panel.fail(engineRun.error || 'The test run failed. The diagram below shows where.');
+      return;
+    }
+    panel.phase({
+      id: 'end',
+      label: engineRun.status === 'waiting' ? `Waiting at "${engineRun.waitingFor?.name || 'a review'}"` : 'Completed',
+      detail: engineRun.status === 'waiting' ? 'A person decides here, so the test stops' : null,
+    });
+    panel.succeed();
+  };
+  const showRun = async (token) => {
+    if (token !== current) return;
+    const run = await app.api.get(`runs/${token.submissionId}`);
+    if (token !== current) return;
     if (!view) {
       view = createRunView(app);
       result.replaceChildren(view.el);
     }
     view.update(run);
-    if (!run.engineRun || run.engineRun.status === 'running') app.later(() => showRun(submissionId), 1000);
+    follow(token, run);
+    if (!run.engineRun || run.engineRun.status === 'running') app.later(() => showRun(token), 1000);
   };
   const next = button(state.test ? 'Continue to activate' : 'Skip to activate', () => go('activate'), { kind: state.test ? 'primary' : 'secondary' });
   const run = button('Run test', null, { kind: 'primary' });
@@ -497,18 +598,47 @@ function test(app, state, go) {
     body.append('submitMetadata', JSON.stringify({ lang: 'en' }));
     files.forEach((f) => body.append(`/${photosField}/${f.name}`, f, f.name));
     view = null;
-    result.replaceChildren(h('p', { class: 'fa-muted' }, 'Running…'));
-    const outcome = await app.api.postForm(`automations/${automation.id}/test`, body);
+    result.replaceChildren();
+    const agents = JSON.stringify(automation.definition).includes('"type":"agent"');
+    current?.panel?.stop();
+    const token = {};
+    current = token;
+    token.panel = createProgress({
+      title: 'Running the test',
+      kind: 'test',
+      phrases: TEST_PHRASES,
+      expectedMs: agents && app.session.llm.configured ? 25000 : 4000,
+      cancelLabel: 'Stop watching',
+      cancelNote: 'Stop watching hides this panel; the test run itself keeps going in the engine (see Runs).',
+      onCancel: () => {
+        token.panel?.cancelled('Stopped watching. The test run keeps going in the engine; Runs shows it.');
+        token.panel = null;
+      },
+    }).start();
+    progressSlot.replaceChildren(token.panel.el);
+    token.panel.phase({ id: 'upload', label: `Sending the sample${files.length ? ` and ${files.length} photos` : ''} to the gateway` });
+    let outcome;
+    try {
+      outcome = await app.api.postForm(`automations/${automation.id}/test`, body);
+    } catch (e) {
+      token.panel?.fail(e.message, { onRetry: () => run.click() });
+      token.panel = null;
+      return;
+    }
+    if (token !== current) return;
     state.test = outcome;
     next.textContent = 'Continue to activate';
     next.className = 'fa-button fa-button-primary';
-    await showRun(outcome.submissionId);
+    token.panel?.phase({ id: 'started', label: 'The engine started the run', detail: outcome.submissionId });
+    token.submissionId = outcome.submissionId;
+    await showRun(token);
   }, app));
   return [
     h('p', { class: 'fa-lead' }, 'Runs the workflow once in the engine with sample data, before it goes live. Agent steps really run on the LLM and call MCP tools; the tool calls are marked as a test, and the mock apps show them as [TEST].'),
     field('Sample submission', data),
     photosField ? h('label', { class: 'fa-check' }, photos, ' Attach the sample damage photos') : null,
     h('div', { class: 'fa-actions' }, button('Back', () => go('check')), run, next),
+    progressSlot,
     result,
   ];
 }

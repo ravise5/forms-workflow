@@ -21,6 +21,9 @@
  *                                        (then POST connections {type: 'rest', …, actions, curl: {command, storeCredential}})
  *   POST   automations/generate          {prompt, form, reviewFormUrl, generator}
  *   POST   automations/refine            {definition, instruction, form, generator} → new definition + changes
+ *     generate and refine with "Accept: application/x-ndjson" stream what is happening, one JSON
+ *     object per line: {phase: {id, label, detail?, expectedMs?, ai?, tone?}}…, then {result} or
+ *     {error: {status, error, message}}. Closing the request cancels the LLM call.
  *   POST   automations/validate          {definition, form} → errors by step, requirements
  *   POST   automations/bind              {definition, stepId, connectionId, form} → the placeholder connected in place
  *   GET    automations   POST automations {name, form, prompt, definition, generationId, refinementIds}
@@ -280,18 +283,76 @@ export function createAdminApi({
     if (by?.fallback) log(`${what}: LLM failed (${by.fallback.reason}), used the rule-based logic`, { error: by.fallbackReason });
   }
 
-  async function generate(request) {
+  /**
+   * Answers with JSON, or with NDJSON progress when the client asks for it: the phases are
+   * reported as they happen, so the app's progress panel only shows what is really going on.
+   */
+  async function progressive(request, work) {
+    if (!(request.headers.get('accept') || '').includes('application/x-ndjson')) {
+      return json(200, await work(() => {}));
+    }
     const body = await readJson(request);
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      async start(controller) {
+        const send = (message) => {
+          try {
+            controller.enqueue(encoder.encode(`${JSON.stringify(message)}\n`));
+          } catch (e) {
+            // the client went away
+          }
+        };
+        try {
+          send({ result: await work((phase) => send({ phase }), body) });
+        } catch (e) {
+          if (!(e instanceof HttpError)) log('unexpected error', { message: e.message });
+          send({
+            error: e instanceof HttpError
+              ? { status: e.status, error: e.code, message: e.message }
+              : { status: 500, error: 'internal_error', message: 'Unexpected error' },
+          });
+        }
+        try {
+          controller.close();
+        } catch (e) {
+          // already closed
+        }
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' },
+    });
+  }
+
+  const countOf = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const connectionsPhase = (list) => ({
+    id: 'connections',
+    label: 'Looking up your connections',
+    detail: [
+      countOf(list.filter((c) => c.type === 'mcp').length, 'MCP server'),
+      countOf(list.filter((c) => c.type === 'rest').length, 'REST connector'),
+      countOf(list.filter((c) => !['mcp', 'rest'].includes(c.type)).length, 'app connection'),
+    ].join(', '),
+  });
+
+  async function generate(request, onPhase = () => {}, parsed = undefined) {
+    const body = parsed || await readJson(request);
     const form = readForm(body.form);
+    onPhase({ id: 'form', label: 'Reading your form\'s fields', detail: `${countOf(form.fields.length, 'field')} in ${form.title || form.path}` });
     const available = await availability();
+    onPhase(connectionsPhase(available.connections));
     const result = await generator.generate({
       prompt: body.prompt,
       form,
       connections: forGenerator(available.connections),
       reviewFormUrl: readUrl(body.reviewFormUrl, 'reviewFormUrl'),
       generator: body.generator,
+      signal: request.signal,
+      onPhase,
     });
     logFallback('generate', result.generatedBy);
+    onPhase({ id: 'checks', label: 'Checking services, connections and required inputs' });
     const services = detectServices(body.prompt, available.connections);
     const generationId = randomId('gen', 12);
     await store.put(`generation:${generationId}`, {
@@ -303,12 +364,12 @@ export function createAdminApi({
       definitionHash: await hashDefinition(result.definition),
       createdAt: iso(now()),
     });
-    return json(200, {
+    return {
       generationId,
       ...result,
       services,
       requirements: checkRequirements(result.definition, { ...available, formFields: form.fields.map((f) => f.name) }),
-    });
+    };
   }
 
   function readFormOptional(form) {
@@ -327,22 +388,27 @@ export function createAdminApi({
     });
   }
 
-  async function refine(request) {
-    const body = await readJson(request);
+  async function refine(request, onPhase = () => {}, parsed = undefined) {
+    const body = parsed || await readJson(request);
     const form = readFormOptional(body.form);
+    onPhase({ id: 'current', label: 'Checking the current workflow' });
     const errors = validateDefinition(body.definition);
     if (errors.length) {
       throw new HttpError(400, 'invalid_definition', `Fix the workflow before refining it: ${errors.slice(0, 3).join('; ')}`, { errors });
     }
     const available = await availability();
+    onPhase(connectionsPhase(available.connections));
     const result = await generator.refine({
       definition: body.definition,
       instruction: body.instruction,
       generator: body.generator,
       form,
       connections: forGenerator(available.connections),
+      signal: request.signal,
+      onPhase,
     });
     logFallback('refine', result.refinedBy);
+    onPhase({ id: 'changes', label: 'Comparing with your version' });
     const changes = diffDefinitions(body.definition, result.definition);
     const refinementId = randomId('ref', 12);
     await store.put(`refinement:${refinementId}`, {
@@ -353,13 +419,13 @@ export function createAdminApi({
       definitionHash: await hashDefinition(result.definition),
       createdAt: iso(now()),
     });
-    return json(200, {
+    return {
       refinementId,
       ...result,
       changes,
       services: detectServices(body.instruction, available.connections),
       requirements: checkRequirements(result.definition, { ...available, formFields: form.fields.map((f) => f.name) }),
-    });
+    };
   }
 
   /** Connects a placeholder step to a connection added since the workflow was generated (no AI). */
@@ -666,8 +732,8 @@ export function createAdminApi({
         const [records, stats] = await Promise.all([automations.list(), runStats()]);
         return json(200, { automations: records.map((r) => summarize(r, stats)) });
       }
-      if (is('POST', 2) && id === 'generate') return generate(request);
-      if (is('POST', 2) && id === 'refine') return refine(request);
+      if (is('POST', 2) && id === 'generate') return progressive(request, (onPhase, body) => generate(request, onPhase, body));
+      if (is('POST', 2) && id === 'refine') return progressive(request, (onPhase, body) => refine(request, onPhase, body));
       if (is('POST', 2) && id === 'validate') return validate(request);
       if (is('POST', 2) && id === 'bind') return bind(request);
       if (is('POST', 1)) return createAutomation(request, user);

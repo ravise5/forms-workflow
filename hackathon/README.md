@@ -556,6 +556,63 @@ see validation, click *Damage assessment* and press **↓ Move down** three time
 its estimate are flagged ("uses step "damage" before it runs") and Save is disabled; **Undo** three
 times fixes it.
 
+### Progress while generating, refining and testing
+
+Generating with Claude on Bedrock takes 25 to 40 s, so **Generate workflow**, **Generate again**,
+**Refine** and **Run test** show a progress panel instead of a disabled button.
+
+**What it does**
+
+- **Real phases only.** The gateway streams what it's doing as it happens (NDJSON, see the
+  [Admin API](#admin-api)), and the panel lists each phase with ✓ when it's done:
+  - Generate: *Sending your description to the gateway* (the app), *Reading your form's fields*
+    (6 fields in …), *Looking up your connections* (counts), then either *Understanding your
+    description and choosing steps and connections* (**AI**, "<model> is writing the
+    workflow") and *Validating the workflow*, or *Reading your description with keyword rules
+    (no AI)*; then *Checking services, connections and required inputs*, and *Drawing the
+    diagram* (the app).
+  - A failed LLM call shows as its own phase, *The LLM failed (HTTP 400): using the rule-based
+    logic (no AI)*, before the rules phase.
+  - Refine: *Checking the current workflow*, connections, *Applying your change* (AI) or
+    *Matching your instruction with keyword rules (no AI)*, validation, *Comparing with your
+    version*, *Updating the diagram*.
+  - Test: *Sending the sample and 2 photos*, *The engine started the run*, *Running "<step>"*
+    with "N of M steps ran, K skipped" (from the run itself), then *Waiting at "Adjuster
+    review"* or *Completed*.
+- **Bar**: eases toward completion over the expected time and fills when the answer arrives
+  (it never reaches 100% before). The expected time is the average of the last LLM calls in this
+  gateway process, or 30 s (generate) and 20 s (refine) before any; it's shown as "usually about
+  N s". For a test run, the bar follows the steps that finished.
+- **Elapsed time** (m:ss), **rotating tips** (true statements about the product, such as "Services
+  you haven't connected yet become placeholders, not gaps", never claims about progress), and a
+  **skeleton diagram** while generating. While refining, the diagram is dimmed.
+- **Cancel** stops the request, and the gateway aborts the LLM call (no fallback to rules, nothing
+  changes). Leaving the page does the same; a result is only applied to the screen it was asked
+  from, and Save waits while Generate again runs. For a test run the button is **Stop watching**:
+  the run keeps going in the engine, and the panel says so. Starting another test run stops
+  following the previous one.
+- **On error**: the message and **Retry** (and Dismiss).
+- **Fast answers** (the rule-based generator, under 0.4 s) finish before the panel would appear,
+  so nothing flashes.
+- `prefers-reduced-motion`: no shimmer, sweep, pulse or fades; the bar jumps instead of
+  gliding.
+
+**Code**: `gateway/admin.js` (`progressive`: JSON or NDJSON), `gateway/generator/index.js`
+(phases, expected time, cancellation), `gateway/generator/llm.js`, `lib/llm.js` (`signal`),
+`lib/node.js` (`serveHandler` streams NDJSON and aborts `request.signal` when the client goes
+away); app: `api.js` (`stream`), `views/progress.js`, `views/wizard.js`,
+`views/workflow-editor.js`, `form-automations.css`. Tests: `test/admin.test.js`,
+`test/llm.test.js`, `test/node.test.js`, `../test/unit/form-automations-progress.test.js`,
+`scripts/browser-smoke.js`.
+
+**Real or mocked**: real. Measured on Bedrock (Claude Opus 5.5, demo description, demo
+connections): the phases arrive as listed and the answer after about 35 s; cancelling after 4 s
+ended the LLM call at 4 s.
+
+**Try it**: Act 1 step 2 with an LLM configured. Without an LLM the rules answer instantly and no
+panel shows; to see it anyway, throttle the network in the browser's dev tools (Network → Slow
+3G).
+
 ### Secrets
 
 **What it does**
@@ -695,6 +752,19 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Progress for Generate, Refine and Test (checkpoint, 2026-12-09)
+
+- Generate workflow, Generate again, Refine and Run test show a progress panel: the phases that
+  are really happening (streamed by the gateway as NDJSON, or reported by the app for its own
+  work), a bar that eases toward completion over the expected time (measured per gateway
+  process), the elapsed time, rotating tips, a skeleton diagram while generating, Cancel (Stop
+  watching for test runs), and Retry on error. Fast rule-based answers show no panel;
+  `prefers-reduced-motion` turns the animations off.
+- Cancelling aborts the LLM call on the gateway (`request.signal` → `lib/llm.js`); a cancelled
+  call doesn't fall back to the rules.
+- `serveHandler` streams NDJSON responses and aborts the request's signal when the client goes
+  away.
 
 ### Import from cURL (checkpoint, 2026-12-09)
 
@@ -969,11 +1039,11 @@ longer validate.
 
 | Command | Where | What it covers | Needs |
 |---|---|---|---|
-| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): gateway, webhooks, secrets, admin API, generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), fraud agent | Node only |
+| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): gateway, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
-| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
+| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/` | Root `npm install` |
-| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) and cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), plus the rest of the boilerplate | Root `npm install` |
+| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`) and the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
 
@@ -997,7 +1067,9 @@ Start with `npm start` ([Getting started](#getting-started)) and open the printe
 2. **Automations → New automation → Report a car claim → Use the demo description**, and add two
    sentences at the end: *Add the customer to HubSpot. Add a note to the claim in Acme Policy
    Admin.* Pick the generator (with an LLM,
-   "Automatic: AI"), **Generate workflow**. The banner says which generator produced the
+   "Automatic: AI"), **Generate workflow**. With an LLM, a [progress
+   panel](#progress-while-generating-refining-and-testing) shows what's happening (about 30 s
+   with Claude on Bedrock; **Cancel** stops it). The banner says which generator produced the
    workflow (**Generated by AI** or **Generated by rules (no AI)**).
 3. **Not connected, not dropped**: HubSpot and Acme Policy Admin have no connection yet, so their
    steps are **placeholders**: dashed red nodes that say **Not connected** and *Needs HubSpot* /
@@ -1139,6 +1211,12 @@ lsof -nP -iTCP:3001,8787,8790,8791,8792 -sTCP:LISTEN   # PIDs of the listening s
 ps -o command= -p <PID>                                # check it's hackathon/…
 kill <PID>
 ```
+
+**Generate takes long, or the progress panel stays at the AI phase.** That phase is one call to
+the LLM; with Claude on Bedrock it usually takes 25 to 40 s. **Cancel** stops it (the gateway
+aborts the call). After `LLM_TIMEOUT_MS` (default 120 s) the call fails and, in Automatic mode, the
+rules are used and the panel says so. If the panel only ever shows *Sending your description to
+the gateway* and no later phases, the gateway is older than the app: restart `npm start`.
 
 **Where's the dev token and the app link?** `npm start` prints the app link with the token
 (`…/tools/form-automations.html#token=…`); scroll up to "Demo ready". The token is
@@ -1447,6 +1525,7 @@ masked values only.
 | POST | `connections/{id}/discover` | MCP: list and remember the server's tools |
 | POST | `connections/{id}/test` | MCP: `{tool, arguments}` → `{isError, result, durationMs}` (sent with the test flag). REST: `{tool: <action>, arguments}` → the masked request, response, output and duration |
 | POST | `automations/generate` | `{prompt, form, reviewFormUrl, generator}` → definition, `generatedBy`, requirements, `services` |
+| POST | `automations/generate`, `automations/refine` with `Accept: application/x-ndjson` | The same, streamed: one JSON object per line, `{"phase": {id, label, detail?, ai?, expectedMs?, tone?}}` as each phase starts, then `{"result": …}` or `{"error": {status, error, message}}`. Closing the request cancels the LLM call (`499 cancelled`, no fallback) |
 | POST | `automations/refine` | `{definition, instruction, form, generator}` → definition, `changes`, `refinedBy`, `refinementId`, `services` |
 | POST | `automations/validate` | `{definition, form}` → `{valid, errors: [{message, stepId}], requirements}` |
 | POST | `automations/bind` | `{definition, stepId, connectionId, form}` → the placeholder connected in place: `{definition, stepId, type, summary, changes, requirements}`; 404 for an unknown connection, 409 without a credential |

@@ -62,12 +62,17 @@ export function createLogger(name) {
 }
 
 /**
- * Serves a Web-standard handler (Request → Response) with node:http.
+ * Serves a Web-standard handler (Request → Response) with node:http. NDJSON and event-stream
+ * responses are streamed as they're produced; request.signal aborts when the client goes away.
  */
 export function serveHandler(handle, {
   port, log, maxBodyBytes = 25 * 1024 * 1024, onListen,
 }) {
   return http.createServer(async (req, res) => {
+    const gone = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) gone.abort();
+    });
     try {
       const body = ['GET', 'HEAD', 'OPTIONS'].includes(req.method) ? undefined : await readBody(req, maxBodyBytes);
       const headers = new Headers();
@@ -75,10 +80,25 @@ export function serveHandler(handle, {
         if (typeof value === 'string') headers.set(name, value);
       });
       const request = new Request(new URL(req.url, `http://${req.headers.host || 'localhost'}`), {
-        method: req.method, headers, body,
+        method: req.method, headers, body, signal: gone.signal,
       });
       const response = await handle(request);
       res.writeHead(response.status, Object.fromEntries(response.headers));
+      if (response.body && /ndjson|event-stream/.test(response.headers.get('content-type') || '')) {
+        const reader = response.body.getReader();
+        for (;;) {
+          // eslint-disable-next-line no-await-in-loop
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (gone.signal.aborted) {
+            reader.cancel().catch(() => {});
+            break;
+          }
+          res.write(value);
+        }
+        res.end();
+        return;
+      }
       res.end(Buffer.from(await response.arrayBuffer()));
     } catch (e) {
       if (e.status !== 413) log('request failed', { message: e.message });

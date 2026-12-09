@@ -3,6 +3,8 @@
  * otherwise the rule-based template and refiner. The result always says which one produced it
  * (`generatedBy`, `refinedBy`). In automatic mode a failed LLM call (HTTP error, timeout, invalid
  * output) falls back to the rules, and the label says so: "LLM failed (HTTP 400) → …".
+ * Requests may carry `onPhase(phase)`, told what is actually happening (for the app's progress
+ * panel), and `signal`: a cancelled request stops the LLM call and doesn't fall back.
  */
 import { llmFailureReason } from '../../lib/llm.js';
 import { HttpError } from '../http.js';
@@ -25,7 +27,30 @@ function markFallback(by, llm, error) {
   };
 }
 
-export function createGenerator({ llm }) {
+// how long LLM calls usually take before any were measured (Claude on Bedrock: 20-40 s)
+const DEFAULT_EXPECTED_MS = { generate: 30000, refine: 20000 };
+
+const cancelled = () => new HttpError(499, 'cancelled', 'Cancelled');
+
+export function createGenerator({ llm, now = () => Date.now() }) {
+  // recent successful LLM call durations in this process, for the progress bar's estimate
+  const timings = { generate: [], refine: [] };
+  const expected = (kind) => {
+    const recent = timings[kind];
+    return recent.length ? Math.round(recent.reduce((a, b) => a + b, 0) / recent.length) : DEFAULT_EXPECTED_MS[kind];
+  };
+  const timed = async (kind, work) => {
+    const started = now();
+    const result = await work();
+    timings[kind] = [...timings[kind], now() - started].slice(-5);
+    return result;
+  };
+  const failed = (request, error) => {
+    if (request.signal?.aborted) throw cancelled();
+    request.onPhase?.({
+      id: 'fallback', label: `The LLM failed (${llmFailureReason(error)}): using the rule-based logic (no AI)`, tone: 'notice',
+    });
+  };
   return {
     describe() {
       return {
@@ -50,17 +75,22 @@ export function createGenerator({ llm }) {
       if (generator === 'llm' && !llm) {
         throw new HttpError(400, 'llm_not_configured', 'No LLM provider is configured on the gateway (set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL)');
       }
+      const phase = request.onPhase || (() => {});
       if (generator === 'llm' || (generator === 'auto' && llm)) {
         try {
-          return await generateWithLlm(llm, request);
+          return await timed('generate', () => generateWithLlm(llm, { ...request, onPhase: phase, expectedMs: expected('generate') }));
         } catch (e) {
+          if (request.signal?.aborted) throw cancelled();
           if (generator === 'llm') throw new HttpError(502, 'llm_failed', `The LLM couldn't generate a valid workflow: ${e.message}`);
+          failed(request, e);
+          phase({ id: 'rules', label: 'Reading your description with keyword rules (no AI)' });
           const result = generateFromTemplate(request);
           result.generatedBy = markFallback(result.generatedBy, llm, e);
           result.notes.unshift(`The LLM couldn't generate a valid workflow (${e.message}), so the rule-based template was used.`);
           return result;
         }
       }
+      phase({ id: 'rules', label: 'Reading your description with keyword rules (no AI)' });
       return generateFromTemplate(request);
     },
 
@@ -77,12 +107,18 @@ export function createGenerator({ llm }) {
       if (generator === 'llm' && !llm) {
         throw new HttpError(400, 'llm_not_configured', 'No LLM provider is configured on the gateway (set LLM_BASE_URL, LLM_API_KEY and LLM_MODEL)');
       }
-      const rules = () => refineWithRules(request.definition, request.instruction, request);
+      const phase = request.onPhase || (() => {});
+      const rules = () => {
+        phase({ id: 'rules', label: 'Matching your instruction with keyword rules (no AI)' });
+        return refineWithRules(request.definition, request.instruction, request);
+      };
       if (generator === 'llm' || (generator === 'auto' && llm)) {
         try {
-          return await refineWithLlm(llm, request);
+          return await timed('refine', () => refineWithLlm(llm, { ...request, onPhase: phase, expectedMs: expected('refine') }));
         } catch (e) {
+          if (request.signal?.aborted) throw cancelled();
           if (generator === 'llm') throw new HttpError(502, 'llm_failed', `The LLM couldn't apply the change: ${e.message}`);
+          failed(request, e);
           const result = rules();
           result.refinedBy = markFallback(result.refinedBy, llm, e);
           result.notes.unshift(`The LLM couldn't apply the change (${e.message}), so the rule-based refiner was used.`);

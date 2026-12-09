@@ -2457,6 +2457,279 @@ button.fa-node-selected:hover {
     }
 }
 
+/* Progress panel: Generate, Refine, Test */
+.fa-progress-panel {
+    margin: 16px 0;
+    padding: 14px 16px;
+    background: var(--fa-surface);
+    border: 1px solid #d7e3f7;
+    border-radius: 10px;
+    box-shadow: 0 1px 3px rgb(20 115 230 / 8%);
+}
+
+.fa-progress-panel[hidden] {
+    display: none;
+}
+
+.fa-progress-head {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+}
+
+.fa-progress-head strong {
+    font-size: 15px;
+}
+
+.fa-main .fa-progress-head .fa-spinner {
+    flex: none;
+    border-color: #cfe0f8;
+    border-top-color: var(--fa-blue);
+}
+
+.fa-progress-panel[data-state="done"] .fa-spinner,
+.fa-progress-panel[data-state="failed"] .fa-spinner,
+.fa-progress-panel[data-state="cancelled"] .fa-spinner {
+    display: none;
+}
+
+.fa-progress-time {
+    margin-left: auto;
+    font-variant-numeric: tabular-nums;
+    color: var(--fa-muted);
+    font-size: 13px;
+}
+
+.fa-progress-track {
+    position: relative;
+    height: 6px;
+    margin: 12px 0 10px;
+    overflow: hidden;
+    background: #e8eef7;
+    border-radius: 999px;
+}
+
+.fa-progress-fill {
+    position: relative;
+    width: 0;
+    height: 100%;
+    overflow: hidden;
+    background: linear-gradient(90deg, var(--fa-blue), #5b9cf0);
+    border-radius: inherit;
+    transition: width 0.4s ease-out;
+}
+
+.fa-progress-fill::after {
+    position: absolute;
+    inset: 0;
+    content: "";
+    background: linear-gradient(90deg, transparent, rgb(255 255 255 / 45%), transparent);
+    animation: fa-sweep 1.6s ease-in-out infinite;
+}
+
+.fa-progress-panel[data-state="done"] .fa-progress-fill {
+    background: var(--fa-positive);
+}
+
+.fa-progress-panel[data-state="failed"] .fa-progress-fill {
+    background: var(--fa-negative);
+}
+
+.fa-progress-panel:not([data-state="running"]) .fa-progress-fill::after {
+    animation: none;
+}
+
+.fa-phase-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 13px;
+}
+
+.fa-phase-list li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: baseline;
+    color: var(--fa-muted);
+}
+
+.fa-phase-list li.current {
+    color: var(--fa-text);
+    font-weight: 600;
+}
+
+.fa-phase-mark {
+    flex: none;
+    width: 14px;
+    text-align: center;
+}
+
+.fa-phase-list li.done .fa-phase-mark::before {
+    color: var(--fa-positive);
+    content: "✓";
+}
+
+.fa-phase-list li.current .fa-phase-mark::before {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    content: "";
+    background: var(--fa-blue);
+    border-radius: 50%;
+    animation: fa-pulse-dot 1.2s ease-in-out infinite;
+}
+
+.fa-phase-list li.notice {
+    color: var(--fa-notice);
+}
+
+.fa-phase-list li.notice .fa-phase-mark::before {
+    content: "!";
+}
+
+.fa-phase-list li.failed .fa-phase-mark::before {
+    color: var(--fa-negative);
+    content: "✗";
+}
+
+.fa-phase-list li.cancelled .fa-phase-mark::before {
+    content: "–";
+}
+
+.fa-phase-detail {
+    font-weight: 400;
+    color: var(--fa-muted);
+}
+
+.fa-phase-detail::before {
+    content: "· ";
+}
+
+.fa-progress-phrase {
+    min-height: 1.4em;
+    margin: 10px 0 0;
+    font-style: italic;
+    color: #4b5563;
+}
+
+.fa-phrase-in {
+    animation: fa-fade-in 0.5s ease-out;
+}
+
+.fa-progress-message:not(:empty) {
+    margin-top: 10px;
+}
+
+/* skeleton diagram while a workflow is generated */
+.fa-skeleton {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    margin-top: 16px;
+    padding: 16px;
+    background: #fafbfd;
+    border: 1px dashed var(--fa-border);
+    border-radius: 8px;
+}
+
+.fa-skel-node {
+    width: 180px;
+    height: 38px;
+    background: linear-gradient(90deg, #eef1f6 25%, #f8f9fc 50%, #eef1f6 75%);
+    background-size: 200% 100%;
+    border-radius: 8px;
+    animation: fa-shimmer 1.4s linear infinite;
+}
+
+.fa-skel-decision {
+    width: 120px;
+    border-radius: 18px;
+}
+
+.fa-skel-wide {
+    width: 150px;
+}
+
+.fa-skel-edge {
+    width: 2px;
+    height: 16px;
+    background: #dde3ec;
+}
+
+.fa-skel-branches {
+    display: flex;
+    gap: 40px;
+}
+
+.fa-skel-branch {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+}
+
+.fa-skel-branch .fa-skel-node {
+    width: 140px;
+}
+
+/* the diagram while a change is applied */
+.fa-editor-pending .fa-diagram {
+    opacity: 0.55;
+    transition: opacity 0.3s;
+}
+
+@keyframes fa-sweep {
+    from {
+        transform: translateX(-100%);
+    }
+
+    to {
+        transform: translateX(100%);
+    }
+}
+
+@keyframes fa-shimmer {
+    from {
+        background-position: 200% 0;
+    }
+
+    to {
+        background-position: -200% 0;
+    }
+}
+
+@keyframes fa-pulse-dot {
+    50% {
+        opacity: 0.35;
+        transform: scale(0.8);
+    }
+}
+
+@keyframes fa-fade-in {
+    from {
+        opacity: 0;
+        transform: translateY(3px);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .fa-progress-fill,
+    .fa-editor-pending .fa-diagram {
+        transition: none;
+    }
+
+    .fa-progress-fill::after,
+    .fa-skel-node,
+    .fa-phase-list li.current .fa-phase-mark::before,
+    .fa-phrase-in,
+    .fa-main .fa-progress-head .fa-spinner {
+        animation: none;
+    }
+}
+
 @media (width <= 800px) {
     .fa-columns {
         grid-template-columns: 1fr;
