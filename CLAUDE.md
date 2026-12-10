@@ -26,7 +26,7 @@ blocks/form/
 ├── util.js                           — DOM creation helpers (createLabel, createInput, etc.)
 ├── constant.js                       — Shared constants (LOG_LEVEL, defaultErrorMessages, etc.)
 ├── submit.js                         — Form submission handlers
-├── workflow.js                       — `workflow` submit action: gateway routing, resume prefill, status tracker
+├── workflow.js                       — `workflow` submit action: gateway or FSS mode, resume prefill, status tracker
 ├── transform.js                      — Document-based form transformer
 ├── rules/
 │   ├── index.js                      — Controller: worker init, sync logic

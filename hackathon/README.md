@@ -17,14 +17,154 @@ the demo), and agent steps use their tools. APIs with no MCP server (the insurer
 Everything runs locally with mock data. No secrets are committed; `.env` is generated locally.
 Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-labeling).
 
-**Contents**: [Overview: architecture, decisions, AWS status](#overview-architecture-decisions-and-aws-status) · [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Local end-to-end with Verdaccio](#local-end-to-end-with-verdaccio-per-create-submission-processor) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
+**Contents**: [Ways to run](#ways-to-run) · [Overview: architecture, decisions, AWS status](#overview-architecture-decisions-and-aws-status) · [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Test the full flow locally](#test-the-full-flow-locally) · [Local end-to-end with Verdaccio](#local-end-to-end-with-verdaccio-per-create-submission-processor) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
 
 **Quick start**: `cd hackathon && npm start` (Node 22+), open the printed app link and follow the
-[Demo walkthrough](#demo-walkthrough).
+[Demo walkthrough](#demo-walkthrough). On the Forms dev account: `npm run local:aws -- --seed` and
+[Test the full flow locally](#test-the-full-flow-locally).
 
 > **Keeping this README current.** Every change on this branch updates this file in the same commit: the
 > feature under [Features](#features) (what it does, code, real or mocked, how to try it), the steps to
 > run it, and an entry in the [Changelog](#changelog).
+
+## Ways to run
+
+The same form block, app and workflow definitions run in three setups. Every step of the demo
+works in the first two; the third is the target and isn't deployed yet.
+
+| | 1. Laptop demo | 2. Local + dev AWS | 3. Target: all in AWS |
+|---|---|---|---|
+| **Start** | `npm start` | `npm run local:aws` ([walkthrough](#test-the-full-flow-locally)) | Deploys, not done yet ([status](#aws-deployment-status)) |
+| **Needs** | Node 22+ | Node 22+, KLAM credentials for the Forms dev account, a patched collector checkout | The FSS team's release with `workflow`, the IAM roles, the deploys |
+| **Form submit** | Form block → gateway `:8787` | Form block in **FSS mode** → local edge `:3100` → collector `:3106` → dev SNS → dev SQS | Form block → Fastly → collector Lambda → SNS → SQS |
+| **Runs the workflow** | Engine `:8790`, notified by a signed webhook | `forms-workflow-service` (the Lambda's code, dev server `:3101`), **polling** the queue | `forms-workflow-service` Lambda, SQS event source mapping |
+| **App backend, tracker, review prefill** | Gateway `:8787` | `forms-workflow-api` (the Lambda's code, `:3103`) | `forms-workflow-api` Lambda, Function URL |
+| **Definitions, runs, review links** | JSON files in `.data/` | Dev DynamoDB (three tables) | Same |
+| **Photos** | `.data/blobs/` | Dev S3 bucket | Same |
+| **Connection credentials** | `.data/`, encrypted with `SECRETS_MASTER_KEY` | Dev Secrets Manager, one secret per connection | Same |
+| **LLM** | Bedrock, with the key in `.env` (rules without one) | Bedrock, with the key in the dev service and API secrets | Same |
+| **Mock apps, Acme Fraud Check** | `:8792`, `:8791` | `:3104`, `:3105` | [Demo services Lambdas](#aws-demo-services-mocks-and-acme-fraud-check) |
+| **Forms** | `localhost:3001/hackathon/demo/…`, or the DA forms in gateway mode | The DA forms on aem.page in FSS mode | The DA forms on aem.page and aem.live |
+| **App** | `localhost:3001`, or Experience Workspace `?ref=local` | Experience Workspace `?ref=local` or `localhost:3107`, pointed at `:3103` | Experience Workspace, pointed at the API Lambda |
+| **Checked by** | `npm run smoke`, `smoke:browser`, `smoke:ew` | `npm run smoke:local-aws` | Not yet |
+
+### 1. Laptop demo: `npm start`
+
+Everything on the laptop, no AWS account. The gateway stands in for FSS and the API, and the engine
+for the runtime Lambda. What runs where: [Today](#today-what-runs-where). Steps:
+[Getting started](#getting-started) and [Demo walkthrough](#demo-walkthrough).
+
+```mermaid
+flowchart LR
+  subgraph Browser
+    APP[Form Automations app]
+    FORM[Demo or DA forms<br/>gateway mode]
+  end
+  subgraph Laptop["Laptop: npm start"]
+    GW[Gateway :8787<br/>intake, status, resume,<br/>admin API, credential broker]
+    ENG[Engine :8790]
+    MOCKS[Mock apps :8792<br/>Acme Fraud Check :8791]
+    DATA[(.data/ files)]
+  end
+  FORM -->|submit, status, resume| GW
+  APP -->|admin API| GW
+  GW -->|signed CloudEvent| ENG
+  ENG -->|tool calls| GW
+  GW -->|credentials injected| MOCKS
+  GW --> DATA
+  ENG --> DATA
+  ENG -.->|LLM, optional| BR[Amazon Bedrock]
+```
+
+### 2. Local + dev AWS: `npm run local:aws`
+
+The real FSS path and the two Lambdas' code, running on the laptop against the **Forms dev
+account** (ap-south-1). Use it to test the whole flow in a browser before anything is deployed.
+
+```mermaid
+flowchart LR
+  subgraph Browser["Browser (Chrome)"]
+    APP[Form Automations app<br/>EW ?ref=local or :3107]
+    FORM[DA claim and review forms<br/>on aem.page, FSS mode]
+  end
+  subgraph Laptop["Laptop: npm run local:aws"]
+    EDGE[Local edge :3100<br/>stand-in for Fastly]
+    COLL[FSS collector :3106<br/>garage-week branch + patch]
+    SVC[forms-workflow-service :3101<br/>+ polling loop]
+    API[forms-workflow-api :3103]
+    MOCKS[Mock apps :3104<br/>Acme Fraud Check :3105]
+  end
+  subgraph AWS["Forms dev account, ap-south-1"]
+    SNS[(SNS form-submission.fifo)]
+    Q[(SQS form-submission-workflow.fifo)]
+    DDB[(DynamoDB: workflow tables<br/>+ FSS form cache)]
+    S3[(S3 attachments)]
+    SM[(Secrets Manager)]
+    BR[Amazon Bedrock]
+  end
+  FORM -->|"POST submit/{base64 path}"| EDGE --> COLL
+  COLL -->|publish| SNS
+  SNS -->|submit-route = workflow| Q
+  COLL --> S3
+  COLL --> DDB
+  SVC -->|receive, long poll| Q
+  SVC --> DDB
+  SVC --> S3
+  SVC --> SM
+  SVC -->|LLM| BR
+  SVC -->|tools| MOCKS
+  FORM -->|status, review prefill| API
+  APP -->|admin API| API
+  API --> DDB
+  API --> SM
+  APP -->|Activate: fd:submit| DA[(DA content)]
+```
+
+| Piece | Where | What it does here |
+|---|---|---|
+| Form block, **FSS mode** | Browser: the DA forms on `agentic-forms--forms-workflow--ravise5.aem.page` | Page metadata `workflow-submit=fss`, `workflow-collector` and `workflow-gateway` (`npm run da:seed -- --mode fss`). Posts like any FSS form; the tracker reads the API ([details](#form-block-workflow-submit-status-tracker-resume)) |
+| Local edge `:3100` | Laptop, in process | Stands in for the Forms Fastly service with the `workflow` change: decodes the base64 path, takes the host from `x-adobe-form-hostname` (else Referer), answers CORS and Private Network Access preflights for da.live, `*.aem.page`, `*.aem.live` and localhost, exposes `x-message-id`. It also drops the form's FSS cache entry, so a form Activate just bound is read again (FSS caches it for 4 hours) |
+| Collector `:3106` | Laptop, its dev server | `aem-forms-collector`, garage-week branch plus the attachments patch, with the shared library `1.7.0-workflow.1`. Reads the form on a cache miss, stores files in S3, publishes to SNS |
+| Workflow service `:3101` | Laptop, the consumer template's dev server | The runtime Lambda's code. A loop posts `{"source":"aws.events"}` continuously (one message per call, 10-second long poll, back-off on errors) in place of the event source mapping |
+| Workflow API `:3103` | Laptop, in process | The API Lambda's code: the app's admin API (IMS sign-in, or the dev token), status and review prefill. Test runs go to `:3101` over HTTP instead of a Lambda invocation |
+| Mock apps `:3104`, Acme Fraud Check `:3105` | Laptop | What the workflow's tools call. Localhost targets are allowed on these dev servers only |
+| SNS, SQS and DLQ, DynamoDB (three workflow tables, the FSS form cache), S3, Secrets Manager | Forms dev account | The existing dev resources ([list](#aws-deployment-status)). Nothing is created, except one secret per connection you add |
+| LLM | Amazon Bedrock | The key from `/helix-deploy/vega/forms-workflow-service` and `/helix-deploy/vega/forms-workflow-api` |
+| App | da.live `?ref=local` (`localhost:3000`), or `localhost:3107` | **Platform ▾ › Gateway** points it at `:3103` |
+
+**How the laptop reaches AWS.** Each local service uses the AWS SDK's default credential chain:
+the KLAM session in `~/.aws/credentials`, region ap-south-1. Every call goes out from the laptop:
+SNS publish, SQS receive and delete, DynamoDB, S3 (uploads and presigned links), Secrets Manager,
+Bedrock. AWS can't call the laptop, so nothing is pushed to it: the workflow service polls the
+queue, where the deployed Lambda would be triggered by it. The browser reaches the laptop through
+localhost, so Chrome asks once whether aem.page may access devices on your local network. The SDK
+reads credentials when a service starts: restart `local:aws` after renewing KLAM.
+
+**What Verdaccio is for.** The collector and the workflow service depend on
+`@aemformssubmission/aem-forms-submissionconfig-reader` with the `workflow` submit type. That's our
+patch, not yet released by the FSS team, and we can't publish to Artifactory. Verdaccio is a local
+npm registry (`:4873`) that serves the patched build `1.7.0-workflow.1` to `npm install`. It's
+**install-time only**: nothing calls it at run time, and `local:aws` starts it only when a package
+is missing, then stops it. Once the FSS team publishes a build with `workflow`, pin that and
+Verdaccio isn't needed ([details](#local-end-to-end-with-verdaccio-per-create-submission-processor)).
+
+### 3. Target: all in AWS
+
+The same code deployed: the form block posts to FSS (`forms.adobe.com`), the queue triggers the
+runtime Lambda, and the app and tracker call the API Lambda. Detailed diagram, and how each laptop
+piece maps to AWS: [Target: AWS](#target-aws).
+
+```mermaid
+flowchart LR
+  FORM[Form block] -->|submit| FSS[Fastly → collector Lambda] --> SNS[(SNS)] -->|workflow| Q[(SQS)]
+  Q -->|event source mapping| RT[forms-workflow-service Lambda]
+  APP[App in Experience Workspace] --> API[forms-workflow-api Lambda]
+  FORM -->|status, review prefill| API
+  RT --> STORES[(DynamoDB, S3, Secrets Manager)]
+  API --> STORES
+  RT --> BR[Amazon Bedrock]
+  RT --> TOOLS[MCP servers, REST APIs, demo services Lambdas]
+```
 
 ## Overview: architecture, decisions and AWS status
 
@@ -222,10 +362,11 @@ create roles):
    - the app and form block pointing at AWS (the form posts to FSS; the tracker and review form use the API).
 7. End to end in dev:
    - DA claim form → FSS → runtime → agent and tools → review form → resume → Approved; done
-     locally on 2026-12-10 with the collector and the consumer on the laptop, the shared library
-     from a local Verdaccio and an LLM-and-review definition
-     ([how](#local-end-to-end-with-verdaccio-per-create-submission-processor)); the deployed
-     functions, the event source mapping and the demo's connections remain;
+     locally on 2026-12-10 in a browser with the full demo workflow (Bedrock, the Acme Fraud Check
+     agent, Slack, Email, Salesforce), the collector, the workflow service and the API on the
+     laptop, and the shared library from a local Verdaccio
+     ([how](#test-the-full-flow-locally)); the deployed functions and the event source mapping
+     remain;
    - confirmed in the downstream systems;
    - dashboards and alarms (failure rate, DLQ depth);
    - security review.
@@ -267,15 +408,25 @@ Paths are relative to `hackathon/`; paths starting with `../` are relative to th
   `GET {gateway}/resume/{token}`, fills the form and submits it as a resumed submission. Forms with
   `"resumeOnly": true` (the review form) refuse to open without a token. Invalid, used and expired
   links are explained to the user.
+- **FSS mode** (page metadata `workflow-submit=fss`): the form posts like any Forms Submission
+  Service form, to `{workflow-collector}submit/{base64(formPath)}` (default
+  `https://forms.adobe.com/adobe/forms/af/`), multipart with the files. FSS answers 201 with the
+  submission id in `x-message-id`; the tracker polls `{workflow-gateway}submissions/{id}/status?site=`
+  (the workflow API) and shows **Received** while the message is still on its way (404). A review
+  form adds its token to the data as a hidden `resumeToken` field, so the review travels the same
+  path as the claim. Gateway mode stays the default. For local testing, `?workflow-submit=fss`,
+  `?workflow-collector=` and `?gateway=` override the metadata, with localhost URLs only.
 
 **Code**: `../blocks/form/workflow.js`, `../blocks/form/form.js` (`setupForm`),
 `../blocks/form/submit.js`, `../blocks/form/constant.js`, `../blocks/form/form.css`. Tests:
 `../test/unit/workflow.test.js`.
 
 **Real or mocked**: real form block code. In production the gateway is the Forms Submission
-Service, whose `workflow` route doesn't exist yet; locally the hackathon gateway stands in.
+Service, whose `workflow` route doesn't exist yet; locally the hackathon gateway stands in (gateway
+mode), or the FSS collector run on the laptop (FSS mode, `npm run local:aws`).
 
-**Try it**: [Act 2 and Act 3](#demo-walkthrough). Opening
+**Try it**: [Act 2 and Act 3](#demo-walkthrough); FSS mode:
+[Test the full flow locally](#test-the-full-flow-locally). Opening
 http://localhost:3001/hackathon/demo/review.html without a token shows "This form can only be
 opened from a review link."
 
@@ -408,10 +559,13 @@ The app runs inside Experience Workspace at `https://da.live/app/{org}/{site}/to
   `shell.js`), so `npm start` also serves the site on port 3000 (`EW_APP_PORT`). With any other
   ref, it frames `https://{ref}--{site}--{org}.aem.live/…` (or `preview.da.live`).
 - **Gateway URL**: `?gateway=` (localhost only, so a link can't send your token elsewhere), the
-  URL saved on the "gateway unreachable" screen, the `workflow-gateway` meta tag the local server
-  adds, else `http://localhost:8787/adobe/forms/af/` (the hackathon default; production would be
-  the Forms Submission Service). The unreachable screen explains the usual causes and takes a
-  localhost or https URL (saved in `localStorage`), with **Retry**.
+  URL saved on the "gateway unreachable" screen or in **Platform ▾ › Gateway**, the
+  `workflow-gateway` meta tag the local server adds, else `http://localhost:8787/adobe/forms/af/`
+  (the hackathon default; production would be the Forms Submission Service). The unreachable
+  screen explains the usual causes and takes a localhost or https URL (saved in `localStorage`),
+  with **Retry**. **Platform ▾ › Gateway** shows the URL in use, **Change** saves another one
+  (e.g. the local workflow API of `npm run local:aws`, `:3103`) and **Use the default** forgets it;
+  both reload the app.
 - **Sign-in**: the gateway accepts the da.live IMS token ([how](#ims-sign-in)); a rejection shows
   the gateway's reasons (client, expiry, email domain, IMS answer, never the token) and offers the
   gateway's admin token instead, for that tab (DA calls keep the IMS token).
@@ -1195,6 +1349,45 @@ npm test          # both handlers through Function URL events
 npm run package   # the zip both functions deploy
 ```
 
+### Local + dev AWS: `npm run local:aws`
+
+**What it does**
+
+- One command runs the FSS path for workflow forms with the changed services on the laptop and
+  everything else in the Forms dev account ([architecture](#2-local--dev-aws-npm-run-localaws)):
+  - a local edge (`:3100`) in place of Fastly;
+  - the patched collector (`:3106`);
+  - the workflow service (`:3101`) with a polling loop in place of the event source mapping;
+  - the workflow API (`:3103`) on the dev stores;
+  - the mock apps (`:3104`) and Acme Fraud Check (`:3105`);
+  - the site and app code (`:3107`, and `:3000` for Experience Workspace when it's free).
+- Ports don't overlap `npm start`'s.
+- It installs the shared library from Verdaccio only when it's missing, and prints the URLs.
+- `--seed` adds the demo to the dev tables: the policy table, four connections (one secret each)
+  and `auto_claims_fnol`, activated. It skips what exists.
+- `--cleanup` lists, and `--cleanup --yes` deletes, everything of the site in the dev account.
+- The local services take their settings from the dev secrets (read once at start, never logged),
+  and the children don't inherit `hackathon/.env`'s LLM settings.
+- Test runs from the app go to the workflow service over HTTP (`WORKFLOW_SERVICE_URL`), as the
+  Lambda invocation would.
+- The DA forms switch with `npm run da:seed -- --mode fss|gateway`: only the page metadata changes;
+  the form definition and its bound automation stay.
+
+**Code**:
+- `scripts/local-aws.js`: the edge, the children, polling, seed and cleanup.
+- `aws/forms-workflow-api/scripts/local.js`: the API on the AWS stores, and tools for the dev
+  tables (FSS cache, seeding, cleanup).
+- `scripts/local-aws-smoke.js`, `scripts/da-seed.js` (`--mode`).
+- Tests: `test/local-aws.test.js`, `test/da-seed.test.js`.
+
+**Real or mocked**:
+- Real: the collector, the workflow service and the API (the Lambdas' code), and every AWS
+  service.
+- Local stand-ins: the edge for Fastly; the polling loop for the event source mapping; the mock
+  apps and Acme Fraud Check.
+
+**Try it**: [Test the full flow locally](#test-the-full-flow-locally).
+
 ### Engine and interpreter
 
 **What it does**
@@ -1301,6 +1494,30 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Local + dev AWS in the browser (checkpoint, 2026-12-10)
+
+- `npm run local:aws` ([Ways to run](#ways-to-run)): the local edge, the patched collector, the
+  workflow service with a polling loop, the workflow API on the dev stores, and the mocks.
+  - `--seed` adds the demo to the dev tables.
+  - `--cleanup` lists, and `--cleanup --yes` deletes, the site's items.
+- Form block FSS mode (`workflow-submit=fss`):
+  - posts to `{collector}submit/{base64 path}`;
+  - tracks `x-message-id` on the workflow API (Received until the message arrives);
+  - a review form sends its `resumeToken` as a hidden field.
+- App: **Platform ▾ › Gateway** (Change, Use the default).
+- `da:seed --mode fss|gateway` switches the DA forms' metadata and keeps their definitions.
+- Workflow API: test runs go to the local workflow service (`WORKFLOW_SERVICE_URL`).
+- Workflow service: af-core file references (`{name, size, mediaType}`) are linked to the stored
+  files.
+- Collector patch: af-core file parts (`/{field}/{fileName}`) map to their field.
+- Status without a token accepts any UUID-shaped id, since SNS FIFO message ids are version 5.
+- `npm run smoke:local-aws` checks it all in Chromium on the dev account:
+  - Generate, Test and Activate;
+  - Maya's claim and Ana's review on the real aem.page forms;
+  - Approved, and the run.
+- README: [Ways to run](#ways-to-run) (three setups, diagrams), what Verdaccio is for, and
+  [Test the full flow locally](#test-the-full-flow-locally).
 
 ### Local end-to-end with Verdaccio (checkpoint, 2026-12-10)
 
@@ -1761,7 +1978,8 @@ runs, so the app can show it as a (read-only) diagram.
 | 8792 | mock apps | http://localhost:8792/; MCP at `/hubspot/mcp`, `/slack/mcp`, `/email/mcp`, `/salesforce/mcp`; REST at `/policy-admin/v1` | Ana: mock Slack, email, Salesforce cases, HubSpot contacts and Acme Policy Admin calls; the gateway calls the APIs and MCP servers |
 
 The smoke tests use the same services on ports +10000 (13000, 13001, 18787, 18790, 18791, 18792;
-`smoke:ew` adds its Experience Workspace stand-in on 18794).
+`smoke:ew` adds its Experience Workspace stand-in on 18794). `npm run local:aws` uses 3100 to 3107
+(and 3000 when it's free): [Ways to run](#2-local--dev-aws-npm-run-localaws).
 
 ### Stopping and restarting
 
@@ -1797,7 +2015,7 @@ longer validate.
 
 | Command | Where | What it covers | Needs |
 |---|---|---|---|
-| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
+| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, `local:aws`'s edge and `da:seed`'s modes, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm test` | `hackathon/packages/workflow-runtime/` | The runtime package: DynamoDB, S3 and Secrets Manager stores against in-memory fakes of the AWS clients, the runtime on them (concurrent duplicate deliveries, resume and single-use links, expiry, interrupted runs), tool scope, the engine adapter | `npm install` there (AWS SDK from registry.npmjs.org) |
 | `npm test` | `hackathon/aws/forms-workflow-service/` | The AWS workflow Lambda: processor, Handler (SQS records, FIFO stop, rejections, test runs), routing, and SNS-wrapped records end to end through `main()` and the runtime on AWS fakes; then the coverage gate | `npm install` there, with the local Verdaccio registry ([how](#local-end-to-end-with-verdaccio-per-create-submission-processor)) |
 | `npm test` | `hackathon/aws/forms-workflow-demo-services/` | The demo services Lambdas: the Function URL adapter, the mock apps and Acme Fraud Check through Function URL events, settings from Secrets Manager (faked) | None (no dependencies) |
@@ -1805,6 +2023,7 @@ longer validate.
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s documents, IMS sign-in, the site in the header, DA forms in the wizard, Activate writing the automation id into the DA document and previewing it, the form block rendering the document as aem.page delivers it, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
+| `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; Maya's claim on the real DA form on aem.page through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link, prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--metadata`, `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
 | `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
@@ -2115,10 +2334,154 @@ documents live on the site and in DA.
 - The previewed `/forms/claim` renders on the `agentic-forms` branch and submits to the gateway.
 - The `apps` sheet rows show the app on the Apps page.
 
+## Test the full flow locally
+
+The whole demo in a browser on the [local + dev AWS setup](#2-local--dev-aws-npm-run-localaws):
+the real DA forms on aem.page, the FSS collector, the workflow service and API on your laptop, and
+SNS, SQS, DynamoDB, S3, Secrets Manager and Bedrock in the Forms dev account. Nothing is deployed.
+
+### Once
+
+1. **AWS credentials**: a KLAM session for the Forms dev account in `~/.aws/credentials` (check
+   with `aws sts get-caller-identity --query Arn`). The region is ap-south-1; `local:aws` sets it.
+2. **The patched collector**: a checkout of `aem-forms-collector` on `garageweek/2026-dec` with the
+   workflow attachments patch. The patch isn't in this public repository: ask the team. In
+   `hackathon/.env`, set `FSS_COLLECTOR_DIR=/path/to/aem-forms-collector`.
+3. **The shared library in Verdaccio**: `1.7.0-workflow.1` published once to the local registry
+   ([steps 1 and 2](#local-end-to-end-with-verdaccio-per-create-submission-processor)). `local:aws`
+   installs it into the collector and the workflow service when they don't have it.
+4. **The DA forms**: `/forms/claim` and `/forms/review` exist (`npm run da:seed -- --site
+   ravise5/forms-workflow`), and the branch aem.page serves (`agentic-forms`) has the form block's
+   FSS mode.
+
+### Steps
+
+1. **Start** (`npm start` can keep running: no port is shared):
+
+   ```bash
+   cd hackathon
+   npm run local:aws -- --seed     # later runs: npm run local:aws
+   ```
+
+   `--seed` adds what's missing for `ravise5/forms-workflow`: the policy table the claims workflow
+   looks up; the connections Slack, Email, Salesforce (REST presets on the mock apps) and Acme
+   Fraud Check (MCP), one Secrets Manager secret each; and the automation `auto_claims_fnol`, which
+   the DA claim form names, activated. The output ends with the URLs; keep it running.
+
+2. **Switch the DA forms to FSS mode** (once; asks for your IMS token from da.live, never stores it):
+
+   ```bash
+   npm run da:seed -- --site ravise5/forms-workflow --mode fss
+   ```
+
+   This sets the page metadata of `/forms/claim` and `/forms/review` (`workflow-submit=fss`,
+   `workflow-collector=http://localhost:3100/adobe/forms/af/`,
+   `workflow-gateway=http://localhost:3103/adobe/forms/af/`), keeps their form definitions and
+   previews them. It affects everyone who opens these pages; `--mode gateway` switches them back to
+   the laptop demo. To leave DA unchanged, append the query that `local:aws` prints to the form
+   URLs instead (the form block accepts it for localhost URLs only).
+
+3. **Open the app (Raj)** in Chrome:
+   `https://da.live/app/ravise5/forms-workflow/tools/form-automations?ref=local`, signed in with
+   your Adobe account. If `npm start` is running, it serves `localhost:3000`, and the app talks to
+   the laptop gateway. Open **Platform ▾ › Gateway › Change**, enter
+   `http://localhost:3103/adobe/forms/af/` and the app reloads (saved in this browser; **Use the
+   default** switches back). The Platform popover then names the AWS workflow Lambda as the engine.
+   The printed `http://localhost:3107/…#token=…` link opens the app without Experience Workspace,
+   with the dev token. It lists the laptop's demo forms instead of DA's, so bind DA forms in
+   Experience Workspace.
+
+4. **Connections.** The seeded Slack, Email, Salesforce and Acme Fraud Check tiles are there. Add
+   one: **HubSpot** under "Ready to connect" (the mock MCP server on `:3104`), with the token
+   `MOCK_HUBSPOT_TOKEN` from `hackathon/.env`. The API stores it as
+   `/helix-deploy/vega/forms-workflow/connections/ravise5/forms-workflow/hubspot` in the dev Secrets
+   Manager and lists the server's tools.
+
+5. **Generate and activate for `/forms/claim`.**
+   - **Automations › New automation**, pick **Report a car claim** (`/forms/claim`, from DA).
+   - Describe the workflow: the [Act 1](#demo-walkthrough) text, plus "Add the customer to HubSpot."
+   - **Generate**: Claude on Bedrock, about 30 to 40 seconds.
+   - Check the diagram, then **Test**: the workflow service runs it from the dev tables.
+   - **Activate**: stores the definition version in `forms-workflow-automations`, writes the
+     automation id into the claim form's `fd:submit` in DA (the FSS metadata stays) and previews
+     the page. The edge drops the form's FSS cache entry on each submit, so the next claim uses it.
+
+   You can skip this step: the seeded `auto_claims_fnol` is active and the claim form names it.
+
+6. **Submit a claim (Maya)** in a new tab:
+   `https://agentic-forms--forms-workflow--ravise5.aem.page/forms/claim`.
+   - Fill in the form, policy number `P-88231`, and a photo (e.g. `hackathon/demo/photos/bumper-1.svg`).
+   - Describe enough damage to reach $2,000, or the claim is approved without a review: "The rear
+     bumper is crushed, the trunk lid is dented and no longer closes, and both tail lights are
+     broken."
+   - **Submit**. Chrome may ask whether the page may access apps and services on this device:
+     allow it (the form posts to `localhost:3100`).
+   - The tracker shows **Received**, then the automated review, then **In review**. The `local:aws`
+     output shows the submit (`→ 201` and the SNS message id) and the queue message the workflow
+     service took.
+
+7. **Watch the run (Raj).** App › **Runs**: the run's diagram, the steps' results and the agent's
+   tool calls to Acme Fraud Check, waiting at the review step.
+
+8. **Review (Ana).**
+   - Open the mock inbox, `http://localhost:3104/`. The Slack message "Claim #… needs review" has
+     the review link.
+   - The link opens the DA review form with `?resume=…`, prefilled from the API: the claimant, the
+     AI estimate and a presigned link to the photo in S3.
+   - Choose **Approve**, add a note and submit. The review goes through the edge, collector, SNS and
+     the queue like the claim, and the workflow service resumes the run.
+
+9. **Approved.**
+   - Maya's tab moves to **Approved**, with the payout after the deductible.
+   - Runs shows the run succeeded.
+   - The mock inbox shows the approval email, the Salesforce case and, with step 5, the HubSpot
+     contact.
+
+10. **Clean up.**
+
+    ```bash
+    npm run local:aws -- --cleanup          # lists what belongs to the site in the dev account
+    npm run local:aws -- --cleanup --yes    # deletes it
+    npm run da:seed -- --site ravise5/forms-workflow --mode gateway   # DA forms back to the laptop demo
+    ```
+
+    This deletes automations, drafts, submissions, runs, review links, connections, the policy
+    table, the FSS cache entries and uploaded files. Connection secrets are scheduled for deletion
+    (recoverable for 7 days). Ctrl+C stops `local:aws`.
+
+**Automated**: with `npm run local:aws -- --seed` running, `npm run smoke:local-aws` runs steps
+3 to 9 in headless Chromium and deletes what it created:
+- the app in local mode with the dev token;
+- Generate with the rule-based template, Test and Activate over the API;
+- Maya, Ana and the Runs view on the real aem.page forms.
+
+Options:
+- `--metadata`: use the DA forms' metadata instead of the query;
+- `--local-code`: serve this checkout's `workflow.js` and `submit.js` to the pages;
+- `--keep`: keep what it created;
+- `--headed`: show the browser.
+
+**What only you can verify**:
+- IMS sign-in from the real da.live against the local API. The API checks your token with IMS;
+  tests use stand-ins.
+- Chrome's local network access prompt on aem.page. The test browser turns it off.
+- `da:seed --mode fss`, which needs your DA token.
+- The Platform › Gateway switch inside the real da.live frame.
+- Generate in the app's UI on the local API. It was checked over the API with Bedrock and in the
+  UI against the laptop gateway.
+
+**If something's off**:
+- "Can't read the service settings from Secrets Manager": the KLAM session expired. Renew it and
+  restart.
+- The tracker stays at **Received**: check that the `local:aws` output shows `queue: 1 message(s)`.
+- The form posts to `:8787`: the page is still in gateway mode. Run step 2, then hard-refresh.
+
 ## Local end-to-end with Verdaccio (per create-submission-processor)
 
 The real Forms Submission Service path, with the two changed services running on the laptop and
-everything else in the **Forms dev account** (ap-south-1). Verified on 2026-12-10:
+everything else in the **Forms dev account** (ap-south-1), step by step with scripts. For the
+browser flow, `npm run local:aws` runs steps 3 and 4 for you:
+[Test the full flow locally](#test-the-full-flow-locally). Verified on 2026-12-10:
 
 ```
 DA claim form (aem.page) ─► local collector :3100 ─► dev SNS form-submission.fifo
@@ -2137,7 +2500,7 @@ DA claim form (aem.page) ─► local collector :3100 ─► dev SNS form-submis
 | Damage estimate | Real: Bedrock (Claude), the key from the service secret |
 | Slack notification of the review link | **Stand-in**: a no-auth local inbox, so no connection secret is created |
 | Fastly | **Not used**: the collector gets the decoded form path, as Fastly forwards `/adobe/forms/af/submit/{base64 path}` |
-| Form block posting to FSS | **Not used**: `scripts/local-e2e.mjs` posts what the form would (the form block's `workflow` action still posts to the gateway) |
+| Form block posting to FSS | **Not used** here: `scripts/local-e2e.mjs` posts what the form would. The form block's FSS mode does it in the browser ([Test the full flow locally](#test-the-full-flow-locally)) |
 
 **Prerequisites**: Node 22+; AWS credentials for the Forms dev account in the default chain (KLAM
 in `~/.aws/credentials`), region ap-south-1; local clones of `aem-forms-shared` and

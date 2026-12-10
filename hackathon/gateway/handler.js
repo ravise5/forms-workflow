@@ -46,7 +46,8 @@ const ENGINE_STATUSES = ['PROCESSING', 'AWAITING_INPUT', 'IN_REVIEW', 'COMPLETED
 const MAX_RESUME_TTL_SECONDS = 7 * 24 * 3600;
 const MAX_FILES = 20;
 const MAX_AUDIT = 100;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// SNS message ids: UUID-shaped, not always v4 (FIFO topics give e.g. version 5)
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function transition(record, status, at, { onlyFrom } = {}) {
   if (onlyFrom && !onlyFrom.includes(record.status)) {

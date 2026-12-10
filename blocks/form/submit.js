@@ -1,7 +1,19 @@
 import { DEFAULT_THANK_YOU_MESSAGE, getSubmitBaseUrl, WORKFLOW_ACTION_TYPE } from './constant.js';
 
-function isWorkflowResponse(form, body) {
-  return form.dataset.submitType === WORKFLOW_ACTION_TYPE && typeof body?.statusUrl === 'string';
+/**
+ * The workflow submission a submit answer describes, or null: the gateway's {submissionId,
+ * statusUrl}, or (forms in FSS mode) the Forms Submission Service's 201 with the submission id in
+ * the x-message-id header.
+ */
+function workflowResponse(form, payload) {
+  if (form.dataset.submitType !== WORKFLOW_ACTION_TYPE) return null;
+  const body = payload?.body;
+  if (typeof body?.statusUrl === 'string') return body;
+  const headers = payload?.headers || {};
+  const id = typeof headers.get === 'function' ? headers.get('x-message-id') : headers['x-message-id'];
+  const template = form.dataset.workflowStatus;
+  if (form.dataset.workflowSubmit !== 'fss' || !id || !template) return null;
+  return { submissionId: id, statusUrl: template.replace('{id}', encodeURIComponent(id)), queued: true };
 }
 
 export function submitSuccess(e, form) {
@@ -21,10 +33,11 @@ export function submitSuccess(e, form) {
     if (thankYouMessage.scrollIntoView) {
       thankYouMessage.scrollIntoView({ behavior: 'smooth' });
     }
-    if (isWorkflowResponse(form, payload?.body)) {
+    const workflow = workflowResponse(form, payload);
+    if (workflow) {
       // keep the submitted form out of the way and track the workflow instead of resetting
       import('./workflow.js').then(({ showWorkflowStatus }) => {
-        showWorkflowStatus(form, payload.body, thankYouMessage);
+        showWorkflowStatus(form, workflow, thankYouMessage);
       });
     } else {
       form.reset();

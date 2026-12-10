@@ -228,7 +228,8 @@ describe('forms-workflow-api', () => {
       },
     });
     await runtime.definitions.setActive('auto_r', true);
-    const id = '6f1c1a2e-3b4d-4e5f-8a9b-0c1d2e3f4a5b';
+    // an SNS FIFO message id: UUID-shaped, version 5
+    const id = '02280555-a358-5362-a1cc-66c135e641dd';
     await runtime.submit({ submissionId: id, automationId: 'auto_r', data: { name: 'Maya' } });
     const status = await call('GET', `submissions/${id}/status`, null, { token: null });
     assert.deepEqual([status.status, status.body.status], [200, 'IN_REVIEW']);
@@ -270,6 +271,38 @@ describe('forms-workflow-api', () => {
     const test = await call('POST', `admin/automations/${created.body.id}/test`, { data: {} }, { env });
     assert.equal(test.status, 502);
     assert.match(test.body.error, /WORKFLOW_SERVICE_FUNCTION and WORKFLOW_TEST_KEY/);
+  });
+
+  it('locally, starts test runs on the workflow service\'s dev server instead of the Lambda', async () => {
+    const posted = [];
+    const clients = {
+      dynamodb: fakeDynamo(), s3: fakeS3(), secretsManager: fakeSecretsManager(), lambda: fakeLambda(),
+    };
+    const api = createWorkflowApi({
+      clients,
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).endsWith('/ims/profile/v1')) return Response.json({ email: 'raj@adobe.com', name: 'Raj' });
+        posted.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+        return new Response(null, { status: 202 });
+      },
+    });
+    const env = { ...ENV, WORKFLOW_SERVICE_FUNCTION: '', WORKFLOW_SERVICE_URL: 'http://localhost:3101/' };
+    const log = { info: sinon.stub(), error: sinon.stub() };
+    const call = async (method, path, body) => {
+      const response = await api.handle(new Request(`${BASE}/${path}`, {
+        method, headers: { 'x-forms-site': SITE, authorization: `Bearer ${IMS_TOKEN}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
+      }), { env, log });
+      return { status: response.status, body: await response.json() };
+    };
+    await call('POST', 'admin/connections', {
+      id: 'chat', type: 'rest', name: 'Chat', baseUrl: 'https://chat.example.com/api', auth: { type: 'none' }, actions: [{ name: 'post_message', method: 'POST', path: '/m' }],
+    });
+    const created = await call('POST', 'admin/automations', { name: 'N', definition: DEFINITION, form: { path: '/forms/contact', fields: [{ name: 'name' }] } });
+    const test = await call('POST', `admin/automations/${created.body.id}/test`, { data: { name: 'Maya' } });
+    assert.equal(test.status, 201, JSON.stringify(test.body));
+    assert.equal(clients.lambda.invoked.length, 0);
+    const [request] = posted;
+    assert.deepEqual([request.url, request.headers['x-workflow-test-key'], request.body.workflow], ['http://localhost:3101/', 'test-key-0123456789', { automationId: created.body.id }]);
   });
 
   it('builds the test-run event the workflow Lambda\'s adapter reads as a POST', () => {

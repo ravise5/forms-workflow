@@ -246,6 +246,18 @@ async function start(root, options) {
     api,
     session,
     context,
+    gateway: {
+      saved: Boolean(gatewayOverride || storage.get(GATEWAY_KEY)),
+      /** Saves another gateway URL (null: the default) and reloads; false if not acceptable. */
+      change(value) {
+        const url = value === null ? null : checkGatewayUrl(value, { typed: true });
+        if (value !== null && !url) return false;
+        gatewayOverride = url;
+        storage.set(GATEWAY_KEY, url);
+        window.location.reload();
+        return true;
+      },
+    },
     content: createContent({
       mode, getToken: contentToken, context, formsPath: new URLSearchParams(window.location.search).get('forms') || undefined,
     }),

@@ -14,23 +14,45 @@ import { ProcessingConfig } from '@aemformssubmission/aem-forms-submissionconfig
 import { SubmissionProcessor } from './SubmissionProcessor.js';
 import { getRuntime, siteOf } from '../runtime.js';
 
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+const refOf = (f) => ({
+  attachmentId: f.id, name: f.name || null, contentType: f.contentType || null, size: f.size ?? null,
+});
+
+// Replaces af-core file values ({name, size, mediaType, data}) with references to the stored
+// files, matched by name (and size), as the gateway does.
+function linkCoreFiles(value, files, used) {
+  if (Array.isArray(value)) return value.map((item) => linkCoreFiles(item, files, used));
+  if (!isObject(value)) return value;
+  if (typeof value.name === 'string' && 'mediaType' in value && 'size' in value) {
+    const unused = files.filter((f) => !used.has(f.id) && f.name === value.name);
+    const match = unused.find((f) => f.size === value.size) || unused[0];
+    if (match) {
+      used.add(match.id);
+      return refOf(match);
+    }
+    return { name: value.name, size: value.size, contentType: value.mediaType };
+  }
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, linkCoreFiles(item, files, used)]));
+}
+
 /**
  * The collector's file references ({field, name, contentType, size, s3Key}) as the runtime takes
- * them: each gets an id, and each file field of the form data references its files by id (as the
- * gateway does), so steps get them, with presigned URLs, as e.g. `input.photos`.
+ * them: each gets an id, and the form data references its files by id (as the gateway does), so
+ * steps get them, with presigned URLs, as e.g. `input.photos`. The form block's file values
+ * (af-core) are matched by name; a file whose field holds no such value is added to that field.
  * @returns {{data: Object, attachments: Array}}
  */
 export function linkFiles(data, attachments) {
   const files = (Array.isArray(attachments) ? attachments : [])
     .map((a, i) => ({ ...a, id: a.id || `att_${i + 1}` }));
-  const linked = { ...(data || {}) };
-  files.filter((f) => f.field).forEach((f) => {
-    const ref = {
-      attachmentId: f.id, name: f.name || null, contentType: f.contentType || null, size: f.size ?? null,
-    };
+  const used = new Set();
+  const linked = linkCoreFiles({ ...(isObject(data) ? data : {}) }, files, used);
+  files.filter((f) => f.field && !used.has(f.id)).forEach((f) => {
     const current = linked[f.field];
     const refs = Array.isArray(current) && current.every((r) => r?.attachmentId) ? current : [];
-    linked[f.field] = [...refs, ref];
+    linked[f.field] = [...refs, refOf(f)];
+    used.add(f.id);
   });
   return { data: linked, attachments: files };
 }

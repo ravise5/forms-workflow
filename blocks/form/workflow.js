@@ -1,7 +1,14 @@
 /*
- * Workflow submit action: hands a submission to an external workflow through the
- * workflow gateway (Forms Submission Service), tracks its status and supports
- * human-in-the-loop "resume" forms opened with `?resume=<token>`.
+ * Workflow submit action: hands a submission to an external workflow, tracks its status and
+ * supports human-in-the-loop "resume" forms opened with `?resume=<token>`.
+ *
+ * Two ways to submit (page metadata `workflow-submit`):
+ *  - `gateway` (default): to the workflow gateway (`workflow-gateway`), which answers with
+ *    {submissionId, statusUrl}; a resumed submission carries `?resume=<token>`.
+ *  - `fss`: like any Forms Submission Service form, to `{workflow-collector}submit/{base64 path}`
+ *    (default https://forms.adobe.com/adobe/forms/af/). FSS answers 201 with the submission id in
+ *    `x-message-id`; the tracker reads `{workflow-gateway}submissions/{id}/status` (the workflow
+ *    API). A review form puts its token in the data (`resumeToken`).
  *
  * Loaded on demand by form.js only for forms whose submit action is `workflow`.
  */
@@ -52,13 +59,20 @@ const workflowForms = new WeakMap();
 
 const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
+// Forms Submission Service: the submit route (also where the gateway default lives)
+export const FSS_SUBMIT_BASE = 'https://forms.adobe.com/adobe/forms/af/';
+
+const slash = (url) => (url.endsWith('/') ? url : `${url}/`);
+const query = (name) => new URLSearchParams(window.location.search).get(name);
+
 /**
- * Local development: `?gateway=http://localhost:8787/adobe/forms/af/` on the page. Only
- * loopback URLs are accepted, so a shared link can't send submissions to another server.
+ * Local development: a loopback URL in the page's query, e.g.
+ * `?gateway=http://localhost:8787/adobe/forms/af/`. Only loopback URLs are accepted, so a shared
+ * link can't send submissions to another server.
  */
-function gatewayFromQuery() {
+function loopbackFromQuery(name) {
   try {
-    const value = new URLSearchParams(window.location.search).get('gateway');
+    const value = query(name);
     const url = value ? new URL(value) : null;
     return url && ['http:', 'https:'].includes(url.protocol) && LOOPBACK_HOSTS.includes(url.hostname) ? url.href : '';
   } catch (e) {
@@ -67,8 +81,25 @@ function gatewayFromQuery() {
 }
 
 export function getGatewayUrl() {
-  const url = getWorkflowGatewayUrl() || gatewayFromQuery() || getMetadata('workflow-gateway') || WORKFLOW_GATEWAY_URL;
-  return url.endsWith('/') ? url : `${url}/`;
+  return slash(getWorkflowGatewayUrl() || loopbackFromQuery('gateway') || getMetadata('workflow-gateway') || WORKFLOW_GATEWAY_URL);
+}
+
+/** `fss` or `gateway`: page metadata `workflow-submit`, or `?workflow-submit=` (local testing). */
+export function getSubmitMode() {
+  const value = String(query('workflow-submit') || getMetadata('workflow-submit') || '').trim().toLowerCase();
+  return value === 'fss' ? 'fss' : 'gateway';
+}
+
+/** Where FSS-mode forms submit: a loopback ?workflow-collector=, else `workflow-collector`. */
+export function getCollectorUrl() {
+  const url = loopbackFromQuery('workflow-collector') || getMetadata('workflow-collector');
+  return slash(url || FSS_SUBMIT_BASE);
+}
+
+/** The site of an aem.page|live host ({ref}--{site}--{org}), for the workflow API's status. */
+function siteOfHost(hostname) {
+  const [, site, org] = /^[a-z0-9-]+?--([a-z0-9-]+)--([a-z0-9-]+)\.aem\.(?:page|live)$/i.exec(hostname || '') || [];
+  return site ? `${org}/${site}`.toLowerCase() : '';
 }
 
 export function getWorkflowConfig(formDef) {
@@ -87,6 +118,21 @@ async function fetchResume(url) {
   }
 }
 
+const TOKEN_FIELD = {
+  id: 'workflowResumeToken', name: 'resumeToken', fieldType: 'text-input', type: 'string', visible: false, readOnly: true,
+};
+
+/** Adds the hidden resumeToken field to a form definition (items, or :items/:itemsOrder). */
+function addTokenField(formDef) {
+  if (Array.isArray(formDef.items)) {
+    const present = formDef.items.some((item) => item?.name === TOKEN_FIELD.name);
+    if (!present) formDef.items.push({ ...TOKEN_FIELD });
+  } else if (formDef[':items'] && !formDef[':items'][TOKEN_FIELD.id]) {
+    formDef[':items'][TOKEN_FIELD.id] = { ...TOKEN_FIELD };
+    formDef[':itemsOrder'] = [...(formDef[':itemsOrder'] || []), TOKEN_FIELD.id];
+  }
+}
+
 /**
  * Points the form's action at the workflow gateway. With `?resume=<token>` the form is
  * prefilled from the gateway and submitted as a resumed submission. Forms configured with
@@ -100,13 +146,22 @@ async function fetchResume(url) {
  */
 export async function prepareWorkflowSubmission(formDef, { formPath, search = '' } = {}) {
   const gateway = getGatewayUrl();
-  const submitUrl = `${gateway}submit/${btoa(formPath)}`;
+  const fss = getSubmitMode() === 'fss';
+  const submitUrl = `${fss ? getCollectorUrl() : gateway}submit/${btoa(formPath)}`;
   const { automationId, resumeOnly } = getWorkflowConfig(formDef);
   const token = new URLSearchParams(search).get('resume');
   if (token) {
     const { resume, error } = await fetchResume(`${gateway}resume/${encodeURIComponent(token)}`);
     if (error) {
       return { error };
+    }
+    if (fss) {
+      // FSS knows the form, not the link: the token travels in the data, in a hidden field
+      // (data without a field isn't submitted)
+      formDef.data = { ...formDef.data, ...resume?.data, resumeToken: token };
+      addTokenField(formDef);
+      formDef.action = submitUrl;
+      return { resume };
     }
     formDef.data = { ...formDef.data, ...resume?.data };
     formDef.action = `${submitUrl}?resume=${encodeURIComponent(token)}`;
@@ -115,12 +170,19 @@ export async function prepareWorkflowSubmission(formDef, { formPath, search = ''
   if (resumeOnly) {
     return { error: RESUME_ERRORS.missing };
   }
-  formDef.action = automationId ? `${submitUrl}?automationId=${encodeURIComponent(automationId)}` : submitUrl;
+  // FSS reads the automation from the form's fd:submit itself
+  formDef.action = automationId && !fss ? `${submitUrl}?automationId=${encodeURIComponent(automationId)}` : submitUrl;
   return {};
 }
 
 export function registerWorkflowForm(form, formDef) {
   form.dataset.submitType = WORKFLOW_ACTION_TYPE;
+  if (getSubmitMode() === 'fss') {
+    // submit.js builds the status URL from the x-message-id of FSS's answer
+    form.dataset.workflowSubmit = 'fss';
+    const site = siteOfHost(window.location.hostname);
+    form.dataset.workflowStatus = `${getGatewayUrl()}submissions/{id}/status${site ? `?site=${encodeURIComponent(site)}` : ''}`;
+  }
   const { statusLabels } = getWorkflowConfig(formDef);
   workflowForms.set(form, { labels: { ...DEFAULT_STATUS_LABELS, ...statusLabels } });
 }
@@ -183,6 +245,8 @@ function createStep(step, label) {
  * @param {Object} [options.labels] - Step labels, see DEFAULT_STATUS_LABELS
  * @param {number} [options.pollInterval] - Poll interval in ms
  * @param {number} [options.maxPollInterval] - Upper bound for back-off after errors, in ms
+ * @param {boolean} [options.queued] - A 404 means "received, not picked up yet" (FSS: the
+ *   submission is stored once the workflow service takes it from the queue)
  * @returns {HTMLElement}
  */
 export function createStatusTracker({
@@ -191,6 +255,7 @@ export function createStatusTracker({
   labels = DEFAULT_STATUS_LABELS,
   pollInterval = 3000,
   maxPollInterval = 30000,
+  queued = false,
 }) {
   const tracker = document.createElement('div');
   tracker.className = 'workflow-status';
@@ -231,10 +296,19 @@ export function createStatusTracker({
   };
 
   let delay = pollInterval;
+  let found = false;
   const poll = async () => {
     try {
       const response = await fetch(statusUrl, { headers: { Accept: 'application/json' }, cache: 'no-store' });
+      if (queued && response.status === 404 && !found) {
+        if (!tracker.isConnected) return;
+        update({ status: 'QUEUED' });
+        delay = pollInterval;
+        setTimeout(poll, delay);
+        return;
+      }
       if (!response.ok) throw new Error(`status ${response.status}`);
+      found = true;
       const state = await response.json();
       if (!tracker.isConnected) return;
       update(state);
@@ -263,6 +337,7 @@ export function showWorkflowStatus(form, body, anchor) {
     statusUrl: body.statusUrl,
     reference: body.resumeOf || body.submissionId,
     labels,
+    queued: Boolean(body.queued),
   });
   anchor.after(tracker);
   form.dataset.workflowState = 'submitted';

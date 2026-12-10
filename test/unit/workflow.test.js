@@ -73,7 +73,7 @@ describe('Workflow submit action', () => {
     // jsdom-global's btoa recurses into itself; use a real encoder
     btoaStub = sinon.stub(global, 'btoa').callsFake(toBase64);
     document.body.innerHTML = '';
-    document.head.querySelectorAll('meta[name="workflow-gateway"]').forEach((m) => m.remove());
+    document.head.querySelectorAll('meta[name^="workflow-"]').forEach((m) => m.remove());
     setWorkflowGatewayUrl(GATEWAY);
   });
 
@@ -173,6 +173,96 @@ describe('Workflow submit action', () => {
       assert.equal(tracker.querySelector('[data-step="completed"] .workflow-status-label').textContent, 'Approved');
       assert.equal(tracker.querySelector('.workflow-status-message').textContent, 'Your claim is approved.');
       assert.equal(tracker.querySelector('.workflow-status-reference').textContent, 'Reference: sub_1');
+    });
+  });
+
+  describe('FSS mode', () => {
+    const COLLECTOR = 'http://collector.test/adobe/forms/af/';
+    const addMeta = (name, content) => {
+      const meta = document.createElement('meta');
+      meta.name = name;
+      meta.content = content;
+      document.head.append(meta);
+    };
+
+    beforeEach(() => {
+      addMeta('workflow-submit', 'fss');
+      addMeta('workflow-collector', COLLECTOR);
+    });
+
+    afterEach(() => {
+      document.head.querySelectorAll('meta[name^="workflow-"]').forEach((m) => m.remove());
+    });
+
+    it('should submit to the collector like any FSS form; FSS reads the automation itself', async () => {
+      const block = await renderBlock(claimForm(workflowSubmit));
+      const form = block.querySelector('form');
+      assert.equal(form.dataset.action, `${COLLECTOR}submit/${FORM_REF}`);
+      assert.equal(form.dataset.workflowSubmit, 'fss');
+      assert.equal(form.dataset.workflowStatus, `${GATEWAY}submissions/{id}/status`);
+    });
+
+    it('should track the submission named by x-message-id, received until the workflow takes it', async () => {
+      const status = '/adobe/forms/af/submissions/msg-1/status';
+      nock('http://collector.test').post(`/adobe/forms/af/submit/${FORM_REF}`).reply(201, '', { 'x-message-id': 'msg-1' });
+      const scope = nock('http://gateway.test')
+        .get(status)
+        .reply(404, { error: 'submission_not_found' })
+        .get(status)
+        .reply(200, { status: 'IN_REVIEW', publicMessage: 'An adjuster is reviewing your claim.' })
+        .get(status)
+        .reply(200, { status: 'COMPLETED', history: [{ status: 'IN_REVIEW' }] });
+      const block = await renderBlock(claimForm(workflowSubmit));
+      block.querySelector('#submit').click();
+      const tracker = await waitFor(() => block.querySelector('.workflow-status[data-status="QUEUED"]'));
+      assert.deepStrictEqual(stepStates(tracker), ['current', 'pending', 'pending', 'pending']);
+      assert.equal(tracker.querySelector('.workflow-status-reference').textContent, 'Reference: msg-1');
+      await waitFor(() => tracker.dataset.status === 'COMPLETED', 10000);
+      assert.deepStrictEqual(stepStates(tracker), ['done', 'done', 'done', 'done']);
+      assert.ok(scope.isDone());
+    }).timeout(15000);
+
+    it('should take a loopback collector from ?workflow-collector= and ignore other hosts', async () => {
+      document.head.querySelectorAll('meta[name^="workflow-"]').forEach((m) => m.remove());
+      const originalWindow = global.window;
+      const actionFor = async (search) => {
+        global.window = new jsdom.JSDOM('', { url: `https://main--site--org.aem.page/forms/claim${search}` }).window;
+        window.hlx = { codeBasePath: '../..' };
+        const block = await renderBlock(claimForm(workflowSubmit));
+        return block.querySelector('form').dataset;
+      };
+      try {
+        const local = await actionFor('?workflow-submit=fss&workflow-collector=http://localhost:3100/adobe/forms/af/');
+        assert.equal(local.action, `http://localhost:3100/adobe/forms/af/submit/${FORM_REF}`);
+        assert.equal(local.workflowStatus, `${GATEWAY}submissions/{id}/status?site=org%2Fsite`);
+        const elsewhere = await actionFor('?workflow-submit=fss&workflow-collector=https://elsewhere.test/adobe/forms/af/');
+        assert.equal(elsewhere.action, `https://forms.adobe.com/adobe/forms/af/submit/${FORM_REF}`);
+        assert.equal((await actionFor('')).workflowSubmit, undefined, 'gateway mode stays the default');
+      } finally {
+        global.window = originalWindow;
+      }
+    });
+
+    it('should send a review form\'s token in the data', async () => {
+      const originalWindow = global.window;
+      global.window = new jsdom.JSDOM('', { url: 'http://localhost:3000/review?resume=tok123' }).window;
+      window.hlx = { codeBasePath: '../..' };
+      let submitted;
+      try {
+        nock('http://gateway.test').get('/adobe/forms/af/resume/tok123').reply(200, { submissionId: 'msg-0', data: { policyNumber: 'P-1' } });
+        nock('http://collector.test')
+          .post(`/adobe/forms/af/submit/${FORM_REF}`, (body) => { submitted = body; return true; })
+          .reply(201, '', { 'x-message-id': 'msg-2' });
+        nock('http://gateway.test').get('/adobe/forms/af/submissions/msg-2/status').reply(200, { status: 'COMPLETED' });
+        const block = await renderBlock(claimForm({ actionName: 'workflow', workflow: { resumeOnly: true } }));
+        assert.equal(block.querySelector('form').dataset.action, `${COLLECTOR}submit/${FORM_REF}`);
+        assert.equal(block.querySelector('#policyNumber').value, 'P-1');
+        block.querySelector('#submit').click();
+        await waitFor(() => block.querySelector('.workflow-status[data-status="COMPLETED"]'));
+        assert.ok(String(submitted).includes('tok123'), 'the token is in the submitted data');
+      } finally {
+        global.window = originalWindow;
+      }
     });
   });
 

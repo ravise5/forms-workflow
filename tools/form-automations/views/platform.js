@@ -2,7 +2,7 @@
 // engine, as a chip in the header with a popover, and an audit view of every stored secret. The
 // AI label stays visible on every tab, so it's always clear whether an LLM is in use.
 import {
-  button, formatDate, h, openOverlay, openPopover, pill, setContent, tip,
+  button, field, formatDate, h, openOverlay, openPopover, pill, setContent, tip,
 } from '../dom.js';
 
 function llmSection(llm) {
@@ -39,6 +39,45 @@ function engineSection(engines = []) {
       h('span', {}, e.label, ' ', e.notes?.length ? tip(e.notes.join(' ')) : null),
       e.selected ? pill('In use', 'positive', { dot: true }) : pill(e.available ? 'Available' : 'Not available', 'neutral'),
     ))),
+  );
+}
+
+/**
+ * Where the app's admin API is: the laptop gateway (`npm start`, :8787), the workflow API run
+ * locally on the dev AWS resources (`npm run local:aws`, :3103), or a deployed one. Changing it
+ * is kept in this browser and reloads the app.
+ */
+function gatewaySection(app) {
+  const current = app.api.base.replace(/admin\/$/, '');
+  const input = h('input', {
+    type: 'url', value: current, spellcheck: 'false', autocomplete: 'off', dataset: { field: 'gateway-url' },
+  });
+  const problem = h('p', { class: 'fa-error', role: 'alert' });
+  const editor = h(
+    'div',
+    { class: 'fa-pop-gateway', hidden: true },
+    field('Gateway URL', input, 'http://localhost:8787/adobe/forms/af/ (npm start) or http://localhost:3103/adobe/forms/af/ (npm run local:aws). Your sign-in token is sent to it.'),
+    problem,
+    h(
+      'div',
+      { class: 'fa-actions' },
+      button('Save and reload', () => {
+        if (!app.gateway.change(input.value)) {
+          problem.textContent = 'Enter a localhost URL, or an https URL.';
+        }
+      }, { kind: 'primary' }),
+      app.gateway.saved ? button('Use the default', () => app.gateway.change(null), { kind: 'quiet' }) : null,
+    ),
+  );
+  return h(
+    'section',
+    { class: 'fa-pop-sec', dataset: { panel: 'gateway' } },
+    h('div', { class: 'fa-pop-row' }, h('h3', {}, 'Gateway'), button('Change', () => {
+      editor.hidden = !editor.hidden;
+      if (!editor.hidden) input.focus();
+    }, { kind: 'link' })),
+    h('p', { class: 'fa-mono fa-muted', dataset: { value: 'gateway' } }, current),
+    editor,
   );
 }
 
@@ -103,6 +142,7 @@ export function platformChip(app, holder) {
       h('hr'),
       engineSection(engines),
       h('hr'),
+      app.gateway ? [gatewaySection(app), h('hr')] : null,
       h('div', { class: 'fa-pop-row' }, secretsLink, h('span', { class: 'fa-muted' }, 'Write-only, masked')),
     ], { onClose: () => { open = null; } });
   });

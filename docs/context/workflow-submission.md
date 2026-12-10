@@ -33,6 +33,15 @@ Gateway base URL, first match wins: `setWorkflowGatewayUrl()` (constant.js), `?g
 page (loopback URLs only, for local development, so a link can't send submissions elsewhere), the
 `workflow-gateway` page metadata, `WORKFLOW_GATEWAY_URL` (`https://forms.adobe.com/adobe/forms/af/`).
 
+Submit mode, page metadata `workflow-submit` (or `?workflow-submit=` for local testing):
+
+- `gateway` (default): the gateway contract below.
+- `fss`: like any Forms Submission Service form. The action is
+  `{collector}submit/{btoa(formPath)}`, with the collector URL from `?workflow-collector=` (loopback
+  only), else the `workflow-collector` metadata, else `WORKFLOW_GATEWAY_URL`. The gateway URL above
+  is then the workflow API, used for status and review prefill. Local setup: `npm run local:aws` in
+  `hackathon/`.
+
 Forms can also be stored in DA as documents whose `form` block holds the form JSON as code
 (`<pre><code>`); the block renders it like a Universal Editor embed. The Form Automations app reads
 and updates them (`tools/form-automations/ew.js`); see `hackathon/README.md`.
@@ -52,8 +61,14 @@ and updates them (`tools/form-automations/ew.js`); see `hackathon/README.md`.
 3. Submission is af-core's normal submit: multipart with `data`, `submitMetadata` and one part per
    file named `/{field}/{fileName}`. `extractIdFromUrl()` ignores the query string, so the form id
    derived from the action is unaffected.
-4. `submitSuccess()` (submit.js): when the form is a workflow form and the response has a
-   `statusUrl`, the thank-you message is shown, the form is hidden
+   In FSS mode, a resume form gets a hidden `resumeToken` field holding the token, since af-core
+   exports only data bound to fields. The resumed submission then travels the same path as the
+   original one.
+4. `submitSuccess()` (submit.js): when the form is a workflow form, `workflowResponse()` reads
+   `{submissionId, statusUrl}` from the body (gateway mode), or the FSS `x-message-id` header. In
+   FSS mode the status URL is `{gateway}submissions/{id}/status?site={org}/{site}`, and the tracker
+   shows `QUEUED` while it answers 404, because the message is still on its way through SNS and
+   SQS. Then the thank-you message is shown, the form is hidden
    (`data-workflow-state="submitted"`) instead of reset, and `showWorkflowStatus()` inserts the
    tracker after the message. Other submit types are unchanged.
 
@@ -83,6 +98,8 @@ Step states are exposed as `data-state` (`done`, `current`, `pending`, `skipped`
 | `POST submit/{formRef}?resume=…` | `201 {submissionId, statusUrl, resumeOf}`; `statusUrl` tracks the resumed submission, the tracker shows `resumeOf` as the reference |
 | `GET resume/{token}` | `200 {submissionId, data, expiresAt}`, `404` unknown, `410` used or expired |
 | `GET {statusUrl}` | `200 {status, publicMessage, history, updatedAt}` |
+| FSS mode: `POST {collector}submit/{formRef}` | `201`, `x-message-id: {submissionId}` |
+| FSS mode: `GET submissions/{id}/status?site=` | As `statusUrl`; `404` until the workflow service has taken the message |
 
 The engine side of the contract (CloudEvents, signatures, status updates, resume links) is documented
 in `hackathon/README.md`.

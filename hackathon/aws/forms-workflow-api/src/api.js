@@ -20,6 +20,9 @@
  *             which the workflow Lambda reads; a test run invokes the workflow Lambda.
  *   site      the x-forms-site header ({org}/{site}, the app sends its Experience Workspace site),
  *             else ?site=, else WORKFLOW_SITE; WORKFLOW_SITES limits which sites are served.
+ *   local     run on a laptop against the AWS resources (hackathon `npm run local:aws`): with
+ *             WORKFLOW_SERVICE_URL, test runs go to the workflow consumer's dev server over HTTP
+ *             instead of invoking the Lambda.
  * Routes are under /adobe/forms/af (API_PATH_PREFIX maps another prefix, e.g. behind API Gateway).
  */
 import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
@@ -83,13 +86,24 @@ export function createWorkflowApi({ clients: given = {}, fetchImpl } = {}) {
         notes: ['Definitions are stored in DynamoDB; the forms-workflow-service Lambda runs them for each submission from the Forms Submission Service queue.'],
       },
       async runTest(input) {
-        if (!env.WORKFLOW_SERVICE_FUNCTION || !env.WORKFLOW_TEST_KEY) {
+        if (!(env.WORKFLOW_SERVICE_FUNCTION || env.WORKFLOW_SERVICE_URL) || !env.WORKFLOW_TEST_KEY) {
           throw new Error('Test runs need WORKFLOW_SERVICE_FUNCTION and WORKFLOW_TEST_KEY');
+        }
+        const event = testRunEvent(input, { site, testKey: env.WORKFLOW_TEST_KEY });
+        if (env.WORKFLOW_SERVICE_URL) {
+          // local: the consumer's dev server takes the same POST; not awaited, like an
+          // asynchronous Lambda invocation (the run goes on after the API has answered)
+          (fetchImpl || fetch)(env.WORKFLOW_SERVICE_URL, { method: 'POST', headers: event.headers, body: event.body })
+            .then((response) => {
+              if (!response.ok) log.error(`[api ${site}] test run ${input.submissionId}: the workflow service answered HTTP ${response.status}`);
+            })
+            .catch((e) => log.error(`[api ${site}] test run ${input.submissionId}: ${e.message}`));
+          return { runId: input.submissionId };
         }
         await clients.lambda.send(new InvokeCommand({
           FunctionName: env.WORKFLOW_SERVICE_FUNCTION,
           InvocationType: 'Event',
-          Payload: Buffer.from(JSON.stringify(testRunEvent(input, { site, testKey: env.WORKFLOW_TEST_KEY }))),
+          Payload: Buffer.from(JSON.stringify(event)),
         }));
         // a run is named after its submission; the app polls until it exists
         return { runId: input.submissionId };

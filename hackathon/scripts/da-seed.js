@@ -3,10 +3,19 @@
  * documents the form block renders (the form JSON embedded in a form block, see
  * tools/form-automations/ew.js), then previews them through admin.hlx.page.
  *
- *   npm run da:seed -- --site ravise5/forms-workflow [--ref agentic-forms] [--force] [--dry-run]
+ *   npm run da:seed -- --site ravise5/forms-workflow [--ref agentic-forms] [--mode gateway|fss]
+ *                      [--force] [--dry-run]
+ *
+ * --mode sets how the forms submit (page metadata the form block reads):
+ *   gateway  (default) to the laptop gateway: workflow-gateway = GATEWAY_PUBLIC_URL (:8787)
+ *   fss      like FSS forms, to the local edge and collector (`npm run local:aws`):
+ *            workflow-submit = fss, workflow-collector = LOCAL_COLLECTOR_URL (:3100),
+ *            workflow-gateway = LOCAL_API_URL (:3103, the workflow API for status and prefill)
+ * Existing documents are kept, except that with --mode their metadata is updated (the form
+ * definition, e.g. an automation the app bound, stays). --force replaces them.
  *
  * Asks for your IMS access token (from da.live) and uses it for these calls only: it's never
- * written anywhere. Existing documents are kept unless --force.
+ * written anywhere.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -31,17 +40,51 @@ function args(argv) {
     return index >= 0 && argv[index + 1] && !argv[index + 1].startsWith('--') ? argv[index + 1] : null;
   };
   return {
-    site: value('site') || process.env.EW_SITE, ref: value('ref') || process.env.EW_PAGES_REF || 'main', force: flags.has('--force'), dryRun: flags.has('--dry-run'),
+    site: value('site') || process.env.EW_SITE,
+    ref: value('ref') || process.env.EW_PAGES_REF || 'main',
+    mode: value('mode'),
+    force: flags.has('--force'),
+    dryRun: flags.has('--dry-run'),
   };
 }
 
+const withSlash = (url) => (url.endsWith('/') ? url : `${url}/`);
+
+/** How the forms submit: the page metadata for a mode (gateway or fss). */
+export function submitMetadata(mode = 'gateway', env = process.env) {
+  if (mode === 'fss') {
+    return {
+      'workflow-submit': 'fss',
+      'workflow-collector': withSlash(env.LOCAL_COLLECTOR_URL || 'http://localhost:3100/adobe/forms/af/'),
+      'workflow-gateway': withSlash(env.LOCAL_API_URL || 'http://localhost:3103/adobe/forms/af/'),
+    };
+  }
+  if (mode !== 'gateway') throw new Error(`--mode must be gateway or fss, not "${mode}"`);
+  return { 'workflow-gateway': `${(env.GATEWAY_PUBLIC_URL || 'http://localhost:8787').replace(/\/$/, '')}/adobe/forms/af/` };
+}
+
 /** The documents to create: {path, html}. */
-export function demoDocuments({ gateway }) {
+export function demoDocuments({ gateway, metadata = { 'workflow-gateway': gateway } }) {
   return FORMS.map(({ file, path, title }) => {
     const definition = JSON.parse(readFileSync(join(HACKATHON_DIR, 'demo', 'forms', file), 'utf8'));
     definition.id = Buffer.from(path).toString('base64');
-    return { path, html: formDocument(definition, { title, 'workflow-gateway': gateway }) };
+    return { path, title, html: formDocument(definition, { title, ...metadata }) };
   });
+}
+
+const unescapeHtml = (text) => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+  .replace(/&#0*39;/g, "'")
+  .replace(/&amp;/g, '&');
+
+/** The form definition in a DA document's form block (as FSS reads it), or null. */
+export function readDefinition(html) {
+  const match = /class="form"[\s\S]*?<pre[^>]*>\s*<code[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/i.exec(String(html));
+  if (!match) return null;
+  try {
+    return JSON.parse(unescapeHtml(match[1]).trim());
+  } catch (e) {
+    return null;
+  }
 }
 
 /** Reads one line from stdin without echoing it when it's a terminal. */
@@ -65,12 +108,12 @@ function askSecret(question) {
  * @returns {Promise<Array<{path, created, previewed, url, error?}>>}
  */
 export async function seed({
-  org, site, token, ref = 'main', force = false, gateway,
+  org, site, token, ref = 'main', force = false, gateway, mode = null, metadata = mode ? submitMetadata(mode) : { 'workflow-gateway': gateway },
   daAdmin = 'https://admin.da.live', aemAdmin = 'https://admin.hlx.page', fetchImpl = fetch, log = () => {},
 }) {
   const auth = { authorization: `Bearer ${token}` };
   const results = [];
-  const documents = demoDocuments({ gateway });
+  const documents = demoDocuments({ metadata });
   for (let i = 0; i < documents.length; i += 1) {
     const { path, html } = documents[i];
     const source = `${daAdmin}/source/${org}/${site}${path}.html`;
@@ -83,16 +126,24 @@ export async function seed({
     if (existing.status === 401 || existing.status === 403) {
       throw new Error(`DA refused the token (HTTP ${existing.status}). Copy a fresh one from da.live and check you can edit ${org}/${site}.`);
     }
-    if (existing.ok && !force) {
+    let content = html;
+    // eslint-disable-next-line no-await-in-loop
+    const definition = existing.ok && !force && mode ? readDefinition(await existing.text()) : null;
+    if (existing.ok && !force && !definition) {
       log(`${path}: already in DA, kept (use --force to replace)`);
     } else {
+      if (definition) {
+        // the definition stays (e.g. the automation the app bound); only the metadata changes
+        content = formDocument(definition, { title: documents[i].title, ...metadata });
+        result.metadataOnly = true;
+      }
       const body = new FormData();
-      body.append('data', new Blob([html], { type: 'text/html' }), `${path.split('/').pop()}.html`);
+      body.append('data', new Blob([content], { type: 'text/html' }), `${path.split('/').pop()}.html`);
       // eslint-disable-next-line no-await-in-loop
       const saved = await fetchImpl(source, { method: 'PUT', headers: auth, body });
       if (!saved.ok) throw new Error(`${path}: DA answered HTTP ${saved.status}`);
-      result.created = true;
-      log(`${path}: saved in DA`);
+      result.created = !definition;
+      log(`${path}: ${definition ? `metadata set for ${mode} mode` : 'saved in DA'}`);
     }
     // eslint-disable-next-line no-await-in-loop
     const preview = await fetchImpl(`${aemAdmin}/preview/${org}/${site}/main${path}`, {
@@ -110,12 +161,13 @@ async function main() {
   const options = args(process.argv.slice(2));
   const [org, site] = String(options.site || '').split('/');
   if (!org || !site) {
-    process.stderr.write('Usage: npm run da:seed -- --site {org}/{site} [--ref {branch}] [--force] [--dry-run]\n');
+    process.stderr.write('Usage: npm run da:seed -- --site {org}/{site} [--ref {branch}] [--mode gateway|fss] [--force] [--dry-run]\n');
     process.exit(1);
   }
-  const gateway = `${(process.env.GATEWAY_PUBLIC_URL || 'http://localhost:8787').replace(/\/$/, '')}/adobe/forms/af/`;
+  const metadata = submitMetadata(options.mode || 'gateway');
+  const gateway = metadata['workflow-gateway'];
   if (options.dryRun) {
-    demoDocuments({ gateway }).forEach(({ path, html }) => process.stdout.write(`--- ${org}/${site}${path}.html\n${html}\n`));
+    demoDocuments({ metadata }).forEach(({ path, html }) => process.stdout.write(`--- ${org}/${site}${path}.html\n${html}\n`));
     return;
   }
   process.stdout.write(`Creates ${FORMS.map((f) => f.path).join(' and ')} in DA ${org}/${site} and previews them.\n`
@@ -128,13 +180,16 @@ async function main() {
     token,
     ref: options.ref,
     force: options.force,
-    gateway,
+    mode: options.mode,
+    metadata,
     daAdmin: process.env.DA_ADMIN_URL || undefined,
     aemAdmin: process.env.AEM_ADMIN_URL || undefined,
     log: (line) => process.stdout.write(`  ${line}\n`),
   });
-  process.stdout.write(`\nForms submit to ${gateway} (page metadata workflow-gateway).\n`
-    + `For adjuster review links on the site, set REVIEW_FORM_URL=${results[1].url} in hackathon/.env and restart.\n`);
+  process.stdout.write(metadata['workflow-submit'] === 'fss'
+    ? `\nForms submit like FSS forms to ${metadata['workflow-collector']} (npm run local:aws); status and review prefill from ${gateway}.\n`
+    : `\nForms submit to ${gateway} (page metadata workflow-gateway).\n`
+      + `For adjuster review links on the site, set REVIEW_FORM_URL=${results[1].url} in hackathon/.env and restart.\n`);
   if (results.some((r) => r.error)) process.exitCode = 1;
 }
 

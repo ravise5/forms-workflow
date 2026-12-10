@@ -84,6 +84,33 @@ describe('WorkflowSubmitProcessor', () => {
     assert.deepEqual(linkFiles({ a: 1 }, undefined), { data: { a: 1 }, attachments: [] });
   });
 
+  it('matches the form block\'s file values (af-core) by name and size', () => {
+    const { data } = linkFiles({
+      claim: {
+        photos: [
+          {
+            name: 'a.jpg', size: 2, mediaType: 'image/jpeg', data: '/photos/a.jpg',
+          },
+          {
+            name: 'a.jpg', size: 5, mediaType: 'image/jpeg', data: '/photos/a.jpg',
+          },
+          {
+            name: 'gone.jpg', size: 1, mediaType: 'image/jpeg', data: '/photos/gone.jpg',
+          },
+        ],
+      },
+    }, [
+      {
+        field: 'photos', name: 'a.jpg', contentType: 'image/jpeg', size: 5, s3Key: 'uploads/h/1',
+      },
+      {
+        field: 'photos', name: 'a.jpg', contentType: 'image/jpeg', size: 2, s3Key: 'uploads/h/2',
+      },
+    ]);
+    assert.deepEqual(data.claim.photos.map((p) => p.attachmentId ?? p.name), ['att_2', 'att_1', 'gone.jpg']);
+    assert.equal(data.photos, undefined, 'matched files aren\'t added again under their field');
+  });
+
   it('passes review submissions (with resumeToken) on without an automation', async () => {
     const { processor, submit } = setup({ submit: sinon.stub().resolves({ outcome: 'resumed', runId: 'r1', status: 'succeeded' }) });
     const result = await run(processor, { config: { resumeOnly: true }, data: { resumeToken: 't', decision: 'approve' } });
