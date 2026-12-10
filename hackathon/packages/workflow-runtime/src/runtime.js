@@ -403,6 +403,8 @@ export function createWorkflowRuntime({
       locale: input.locale || null,
       site: input.site || null,
       test: Boolean(input.test),
+      // what the app's Runs view shows under Delivery
+      delivery: { via: 'queue', attempts: 1, deliveredAt: at },
       createdAt: at,
       updatedAt: at,
     };

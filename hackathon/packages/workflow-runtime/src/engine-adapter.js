@@ -35,6 +35,8 @@ export function createRuntimeEngineAdapter(runtime, {
       label: 'Workflow runtime',
       available: true,
       verified: true,
+      // submissions come from the FSS queue: no webhook, signing secret or engine key
+      webhooks: false,
       notes: ['Runs forms-workflow/v1 definitions with the runtime package (the AWS workflow Lambda in production).'],
       ...info,
     },

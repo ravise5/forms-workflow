@@ -1,0 +1,47 @@
+{
+  "name": "@adobe/forms-workflow-api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Workflow API for agentic AEM form workflows: admin (IMS), status and review prefill, on DynamoDB, S3 and Secrets Manager",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "test:coverage": "c8 mocha --spec 'test/*.test.js' --exit",
+    "coverage:check": "c8 check-coverage",
+    "test": "npm run test:coverage && npm run coverage:check",
+    "build": "hedy -v",
+    "deploy": "hedy -v --deploy --test"
+  },
+  "wsk": {
+    "nodeVersion": 22,
+    "target": "aws",
+    "name": "vega/forms-workflow-api@${version}",
+    "aws-create-routes": "false",
+    "aws-deploy-bucket": "vega-services",
+    "aws-region": "ap-south-1",
+    "aws-role": "arn:aws:iam::ACCOUNT_ID:role/vega-service-role-forms-workflow-api",
+    "testUrl": "/_status_check/healthcheck.json",
+    "params-file": "env/params-dev.env",
+    "memory": 1024,
+    "timeout": 120000
+  },
+  "mocha": {
+    "require": "test/setup-env.js",
+    "reporter": "spec"
+  },
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@adobe/fetch": "4.1.8",
+    "@adobe/helix-shared-secrets": "2.2.8",
+    "@adobe/helix-shared-wrap": "2.0.2",
+    "@adobe/helix-status": "10.1.2",
+    "@aws-sdk/client-lambda": "^3.700.0",
+    "@aws-sdk/client-secrets-manager": "^3.700.0",
+    "@forms-workflow/runtime": "file:../../packages/workflow-runtime"
+  },
+  "devDependencies": {
+    "c8": "10.1.2",
+    "mocha": "10.4.0",
+    "sinon": "^19.0.2"
+  }
+}

@@ -353,11 +353,16 @@ export function createAdminApi({
     return `${automations.SECRET_PREFIX}${secret.id}`;
   }
 
-  /** Creates or updates the engine workflow and returns the resolved automation. */
+  /**
+   * Creates or updates the engine workflow and returns the resolved automation. Engines that take
+   * submissions from a queue (the workflow runtime in AWS: `info.webhooks === false`) get only the
+   * definition: no webhook, no signing secret, no engine key.
+   */
   async function ensureDeployed(record, user, request) {
-    const secretRef = await ensureSecret(record, 'secretRef', 'webhook-secret', `${record.name}: webhook signing secret`, generateSecret(), user);
-    const engineKeyRef = await ensureSecret(record, 'engineKeyRef', 'engine-key', `${record.name}: engine API key`, randomToken(), user);
-    const reveal = (ref) => secrets.reveal(ref.slice(automations.SECRET_PREFIX.length));
+    const webhooks = engine.info.webhooks !== false;
+    const secretRef = webhooks ? await ensureSecret(record, 'secretRef', 'webhook-secret', `${record.name}: webhook signing secret`, generateSecret(), user) : null;
+    const engineKeyRef = webhooks ? await ensureSecret(record, 'engineKeyRef', 'engine-key', `${record.name}: engine API key`, randomToken(), user) : null;
+    const reveal = (ref) => (ref ? secrets.reveal(ref.slice(automations.SECRET_PREFIX.length)) : null);
     const spec = {
       automationId: record.id,
       name: record.name,
@@ -369,18 +374,21 @@ export function createAdminApi({
     const deployed = record.engine?.workflowId
       ? await engine.updateWorkflow(record.engine.workflowId, spec)
       : await engine.createWorkflow(spec);
-    const { SECRET_PREFIX } = automations;
-    const targetId = record.target?.url?.startsWith(SECRET_PREFIX) ? record.target.url.slice(SECRET_PREFIX.length) : null;
-    const target = targetId && await secrets.get(targetId)
-      ? await secrets.rotate(targetId, deployed.webhookUrl, user.name)
-      : await secrets.create({
-        name: `${record.name}: engine webhook URL`, kind: 'target-url', owner: { type: 'automation', id: record.id }, value: deployed.webhookUrl, user: user.name,
-      });
+    let target = null;
+    if (deployed.webhookUrl) {
+      const { SECRET_PREFIX } = automations;
+      const targetId = record.target?.url?.startsWith(SECRET_PREFIX) ? record.target.url.slice(SECRET_PREFIX.length) : null;
+      const stored = targetId && await secrets.get(targetId)
+        ? await secrets.rotate(targetId, deployed.webhookUrl, user.name)
+        : await secrets.create({
+          name: `${record.name}: engine webhook URL`, kind: 'target-url', owner: { type: 'automation', id: record.id }, value: deployed.webhookUrl, user: user.name,
+        });
+      target = { url: `${automations.SECRET_PREFIX}${stored.id}`, contentType: 'application/json' };
+    }
     await automations.update(record.id, (r) => ({
       ...r,
-      secretRef,
-      engineKeyRef,
-      target: { url: `${automations.SECRET_PREFIX}${target.id}`, contentType: 'application/json' },
+      ...(webhooks && { secretRef, engineKeyRef }),
+      ...(target && { target }),
       engine: {
         type: engine.info.type, workflowId: deployed.workflowId, version: deployed.version, deployedAt: iso(now()),
       },
@@ -784,7 +792,7 @@ export function createAdminApi({
       return json(200, {
         user: { name: user.name, method: user.method },
         gateway: publicBase(request),
-        engines: describeEngines(env),
+        engines: describeEngines(env, engine.info),
         engine: engine.info,
         llm: llm ? { ...llmStatus(env), label: `AI: ${llm.model} via ${llm.host} (${llm.api})`, tools: true } : llmStatus(env),
         generator: generator.describe(),

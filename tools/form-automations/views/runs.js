@@ -11,6 +11,8 @@ import {
 import { httpExchange } from './rest-connector.js';
 import { locate } from './workflow-edit.js';
 
+const DELIVERY_VIA = { 'engine-test': 'engine test run', queue: 'Forms Submission Service queue' };
+
 const ENGINE_STATUS = {
   ok: 'positive', waiting: 'notice', failed: 'negative', running: 'info',
 };
@@ -289,7 +291,7 @@ function statusAndCalls(run) {
         h('h4', {}, 'Delivery'),
         definitionList([
           ['Attempts', run.delivery?.attempts],
-          ['Via', run.delivery?.via === 'engine-test' ? 'engine test run' : 'signed webhook'],
+          ['Via', DELIVERY_VIA[run.delivery?.via] || 'signed webhook'],
           ['Last result', run.delivery?.lastError || run.delivery?.lastStatus],
           ['Delivered', run.delivery?.deliveredAt && formatDate(run.delivery.deliveredAt)],
         ]),

@@ -46,6 +46,7 @@ const ENGINE_STATUSES = ['PROCESSING', 'AWAITING_INPUT', 'IN_REVIEW', 'COMPLETED
 const MAX_RESUME_TTL_SECONDS = 7 * 24 * 3600;
 const MAX_FILES = 20;
 const MAX_AUDIT = 100;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 function transition(record, status, at, { onlyFrom } = {}) {
   if (onlyFrom && !onlyFrom.includes(record.status)) {
@@ -166,10 +167,13 @@ function decodeFormRef(ref) {
  * @param {Function} [options.now] - Clock, in ms
  * @param {Function} [options.log] - Logger: log(message, details)
  * @param {Function} [options.waitUntil] - Keeps background work (deliveries) alive
+ * @param {Object} [options.secrets] - Secret store (default: encrypted in `store` with
+ *   SECRETS_MASTER_KEY; in AWS, Secrets Manager)
  */
 export async function createGateway({
   config,
   store,
+  secrets: secretStore,
   env = {},
   fetchImpl = (...args) => fetch(...args),
   engine,
@@ -197,7 +201,7 @@ export async function createGateway({
   const checkUrl = (url) => checkTargetUrl(url, { allowLocal: settings.allowLocalTargets });
   // what a host name resolves to, where the runtime can resolve names (Node: gateway/server.js)
   const checkHost = (hostname) => (settings.allowLocalTargets ? null : checkResolvedHost(hostname, resolveHost));
-  const secrets = await createSecretStore({ store, masterKey: env.SECRETS_MASTER_KEY, now });
+  const secrets = secretStore || await createSecretStore({ store, masterKey: env.SECRETS_MASTER_KEY, now });
   const connections = createConnections({
     store, secrets, checkUrl, checkHost, fetchImpl, now, env,
   });
@@ -528,7 +532,10 @@ export async function createGateway({
 
   async function getStatus(url, id) {
     const record = await store.get(`submission:${id}`);
-    if (!record || !safeEqual(url.searchParams.get('token'), await statusToken(id))) {
+    // submissions through FSS are named by their SNS message id (a random UUID, returned to the
+    // submitter as x-message-id): knowing it is the credential. Gateway ids need the status token.
+    const queued = UUID.test(id) && !url.searchParams.has('token');
+    if (!record || (!queued && !safeEqual(url.searchParams.get('token'), await statusToken(id)))) {
       throw new HttpError(404, 'not_found', 'Submission not found');
     }
     return json(200, {
@@ -795,7 +802,7 @@ export async function createGateway({
         headers: {
           ...cors,
           'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-          'access-control-allow-headers': 'content-type, authorization, accept',
+          'access-control-allow-headers': 'content-type, authorization, accept, x-forms-site',
           'access-control-max-age': '600',
           ...(privateNetwork && { 'access-control-allow-private-network': 'true' }),
         },

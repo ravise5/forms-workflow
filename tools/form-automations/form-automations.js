@@ -218,7 +218,8 @@ async function start(root, options) {
   const {
     mode, getToken, contentToken = getToken, context,
   } = options;
-  const api = createApi(`${gatewayUrl()}admin/`, getToken);
+  const site = context?.org && context?.repo ? `${context.org}/${context.repo}` : undefined;
+  const api = createApi(`${gatewayUrl()}admin/`, getToken, { site });
   let session;
   const again = () => start(root, options);
   try {

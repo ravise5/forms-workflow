@@ -32,8 +32,12 @@ export function createEngineAdapter(env, { fetchImpl } = {}) {
   throw new Error(`Unknown ENGINE_TYPE "${type}"`);
 }
 
-/** Adapters the app can show, with what's available. */
-export function describeEngines(env) {
+/**
+ * Adapters the app can show, with what's available. A queue-driven engine in use (the workflow
+ * runtime in AWS, `webhooks: false`) is the only one shown.
+ */
+export function describeEngines(env, current) {
+  if (current?.webhooks === false) return [{ ...current, selected: true }];
   return [createLocalAdapter(env).info, createFusionAdapter(env).info].map((info) => ({
     ...info, selected: info.type === (env.ENGINE_TYPE || 'local'),
   }));

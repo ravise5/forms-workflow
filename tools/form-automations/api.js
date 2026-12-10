@@ -30,9 +30,16 @@ export function splitLines(buffer) {
   return { events: lines.filter((line) => line.trim()).map((line) => JSON.parse(line)), rest };
 }
 
-export function createApi(base, getToken) {
+/**
+ * @param {string} base - The admin API's base URL
+ * @param {Function} getToken
+ * @param {Object} [options]
+ * @param {string} [options.site] - "{org}/{site}": the AWS workflow API serves several sites
+ */
+export function createApi(base, getToken, { site } = {}) {
+  const siteHeader = site ? { 'x-forms-site': site } : {};
   async function request(method, path, { json, form } = {}) {
-    const headers = { authorization: `Bearer ${getToken()}` };
+    const headers = { authorization: `Bearer ${getToken()}`, ...siteHeader };
     let body;
     if (json !== undefined) {
       headers['content-type'] = 'application/json';
@@ -60,7 +67,7 @@ export function createApi(base, getToken) {
       response = await fetch(`${base}${path}`, {
         method: 'POST',
         headers: {
-          authorization: `Bearer ${getToken()}`, 'content-type': 'application/json', accept: 'application/x-ndjson',
+          authorization: `Bearer ${getToken()}`, 'content-type': 'application/json', accept: 'application/x-ndjson', ...siteHeader,
         },
         body: JSON.stringify(json),
         signal,

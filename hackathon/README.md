@@ -191,8 +191,10 @@ them, the runtime reads them, and IAM is scoped to that prefix.
 2. ~~`forms-workflow-service`: the runtime Lambda from the consumer template (`WorkflowProcessor`,
    SQS records path with partial batch failures, `processSinglePost` for test runs).~~ Code done
    ([details](#aws-workflow-lambda-forms-workflow-service)); deploy pending.
-3. `forms-workflow-api`: the gateway's admin, status and review routes as a Lambda on the AWS
-   stores, with a Function URL that streams Generate and Refine progress.
+3. ~~`forms-workflow-api`: the gateway's admin, status and review routes as a Lambda on the AWS
+   stores, with a Function URL that streams Generate and Refine progress.~~ Code done
+   ([details](#aws-workflow-api-forms-workflow-api)); deploy pending, and the
+   `/helix-deploy/vega/forms-workflow-api` secret.
 4. FSS changes, as patches for the FSS team:
    - shared library: `workflow` type and validator;
    - collector: upload files to S3 and reference them in the message;
@@ -1115,6 +1117,36 @@ npm run vendor:shared -- /path/to/aem-forms-shared && npm install --registry=htt
 npm test   # 30 tests, then the coverage gate (lines ≥ 90, branches ≥ 85)
 ```
 
+### AWS workflow API: forms-workflow-api
+
+**What it does**
+
+- The gateway's admin API and public routes as a Lambda (helix-universal, served by a Function
+  URL because Generate and Refine outlast API Gateway's 30 s limit), on the AWS stores of one site:
+  the same gateway code, with DynamoDB, S3 and Secrets Manager underneath and the workflow runtime's
+  engine adapter. **Activate** writes the definition version to DynamoDB, where the workflow Lambda
+  reads it; **Test** invokes the workflow Lambda asynchronously; the Runs view reads the runs table.
+- The site comes from the `x-forms-site` header the app now sends in Experience Workspace
+  (`sdk.context`), within `WORKFLOW_SITES`. IMS sign-in as on the laptop.
+- Submissions through the Forms Submission Service are named by their SNS message id (a random
+  UUID): their status needs no token. Engines without webhooks (the runtime) get no webhook secret
+  or engine key on activation.
+- `src/streaming.js`: an optional response-streaming handler, so progress arrives live in AWS too.
+
+**Code**: `aws/forms-workflow-api/` ([README](aws/forms-workflow-api/README.md): routes, settings,
+the `/helix-deploy/vega/forms-workflow-api` secret's keys, role, deploy commands); gateway changes:
+injectable secret store, webhook-less engines, tokenless status for UUID ids, `x-forms-site` in
+CORS; the app sends `x-forms-site`.
+
+**Real or mocked**: real code; tested offline against fakes of DynamoDB, S3, Secrets Manager,
+Lambda and IMS. Not deployed.
+
+**Try it**:
+
+```bash
+cd hackathon/aws/forms-workflow-api && npm install --registry=https://registry.npmjs.org/ && npm test
+```
+
 ### Engine and interpreter
 
 **What it does**
@@ -1221,6 +1253,17 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### AWS workflow API (checkpoint, 2026-12-10)
+
+- `aws/forms-workflow-api/` ([details](#aws-workflow-api-forms-workflow-api)): the gateway's admin
+  and public routes as a Lambda on DynamoDB, S3 and Secrets Manager, for a Function URL; an optional
+  response-streaming handler. 9 tests, coverage 100 % lines, 93 % branches.
+- Gateway: an injected secret store (Secrets Manager); engines without webhooks get no webhook
+  secret or engine key; the status of a queue submission (UUID id) needs no token; `x-forms-site`
+  is allowed in CORS; the engine list shows the engine in use when it isn't local or Fusion.
+- The app sends `x-forms-site` (its Experience Workspace site); the Runs view says "Forms Submission
+  Service queue" for submissions the workflow Lambda took from the queue.
 
 ### AWS workflow Lambda (checkpoint, 2026-12-10)
 
@@ -1650,6 +1693,7 @@ longer validate.
 | `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm test` | `hackathon/packages/workflow-runtime/` | The runtime package: DynamoDB, S3 and Secrets Manager stores against in-memory fakes of the AWS clients, the runtime on them (concurrent duplicate deliveries, resume and single-use links, expiry, interrupted runs), tool scope, the engine adapter | `npm install` there (AWS SDK from registry.npmjs.org) |
 | `npm test` | `hackathon/aws/forms-workflow-service/` | The AWS workflow Lambda: processor, Handler (SQS records, FIFO stop, rejections, test runs), routing, and SNS-wrapped records end to end through `main()` and the runtime on AWS fakes; then the coverage gate | `npm run vendor:shared -- <aem-forms-shared clone>` and `npm install` there |
+| `npm test` | `hackathon/aws/forms-workflow-api/` | The AWS workflow API: IMS sign-in, connections into Secrets Manager, an automation tested (the workflow Lambda invocation) and activated (DynamoDB), runs, status and prefill, CORS and sites, both entry points (buffered and streaming); then the coverage gate | `npm install` there |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s documents, IMS sign-in, the site in the header, DA forms in the wizard, Activate writing the automation id into the DA document and previewing it, the form block rendering the document as aem.page delivers it, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
