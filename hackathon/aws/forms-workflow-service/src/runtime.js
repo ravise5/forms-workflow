@@ -38,7 +38,7 @@ export function siteOf(hostname, env = {}) {
   return siteOfHost(hostname) || env.WORKFLOW_SITE || null;
 }
 
-// where the FSS collector puts a form's files: uploads/{hostname}/{date}/{uuid}/{field}/{name}
+// where the FSS collector puts a form's files: uploads/{hostname}/{date}/{uuid}/{field}/{index}-{name}
 export const UPLOAD_PREFIX = 'uploads/';
 
 /** Whether an S3 key is a file the collector uploaded for a form of this site. */

@@ -26,7 +26,8 @@ form submit → FSS collector → SNS form-submission.fifo (submit-route = workf
   `resumeToken` field (from the review link).
 - The submission id is the SNS message id: what the collector returned to the browser as
   `x-message-id`, so the tracker can ask for the status.
-- Files: the collector (once patched: `../fss-patches`, coming next) stores them in S3 and puts
+- Files: the collector (once the FSS team applies the collector patch prepared for it) stores them in
+  S3 under `uploads/{hostname}/{date}/{uuid}/{field}/{index}-{filename}` and puts
   `{field, name, size, contentType, s3Key}` in the payload's `attachments`; steps get presigned URLs,
   only for keys under `uploads/{hostname}/` whose host belongs to the run's site.
 - Site: from the form host `{ref}--{site}--{org}.aem.page|live`, else `WORKFLOW_SITE`.

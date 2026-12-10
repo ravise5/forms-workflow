@@ -182,8 +182,9 @@ create roles):
 
 **Blockers:**
 - New repositories for the runtime and API Lambdas.
-- The FSS team's release of the shared library with the `workflow` submit type, and a redeploy of
-  the dev collector. Until then no submission reaches the workflow queue.
+- The FSS team's release of the shared library with the `workflow` submit type (patch handed
+  over), and a redeploy of the dev collector with it and the attachments change. Until then no
+  submission reaches the workflow queue.
 - Short-lived AWS credentials (KLAM) expire every few hours; creating the roles needs a session
   with IAM permissions.
 
@@ -197,11 +198,16 @@ create roles):
 3. ~~`forms-workflow-api`: the gateway's admin, status and review routes as a Lambda on the AWS
    stores, with a Function URL that streams Generate and Refine progress.~~ Code done
    ([details](#aws-workflow-api-forms-workflow-api)); its secret exists; deploy pending.
-4. FSS changes, as patches for the FSS team:
-   - shared library: `workflow` type and validator;
-   - collector: upload files to S3 and reference them in the message;
-   - edge: `workflow` in the supported types, and a route;
-   - infrastructure definitions.
+4. ~~FSS changes, as patches for the FSS team:~~ Prepared (kept outside this repository, since
+   those repositories are private), on the FSS team's garage-week branches; their review and
+   release are pending:
+   - shared library: `workflow` type and validator, additive so it also applies to the latest
+     garage build;
+   - collector: workflow submissions' files go to S3 (`uploads/…`) and the message references them;
+   - edge: `workflow` in the supported types, multipart submissions, `x-message-id` readable by the
+     browser, and a `/adobe/forms/af/workflow/*` route to the API Lambda;
+   - infrastructure definitions: queue, DLQ, SNS filter subscription, event source mapping, bucket,
+     tables, roles.
 5. Demo services (mock apps, Acme Fraud Check MCP) as Lambda handlers with Function URLs: a Lambda
    can't reach the laptop.
 6. Deploy (needs the approvals above):
@@ -1254,6 +1260,16 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### FSS patches (checkpoint, 2026-12-10)
+
+- Patches for the FSS team, outside this repository: the `workflow` submit type in the shared
+  library, workflow submissions' files stored in S3 by the collector, the edge changes and the
+  infrastructure definitions ([status](#aws-deployment-status)). Checked offline end to end: with
+  the patched library, a workflow form is read on a cache miss, cached, its files uploaded and the
+  message routed to `workflow`; the workflow Lambda then reads it from the cache.
+- Collector key format: `uploads/{hostname}/{date}/{uuid}/{field}/{index}-{filename}`; the API is
+  reachable through the Forms edge at `/adobe/forms/af/workflow/` (`API_PATH_PREFIX`).
 
 ### IAM roles and the garage-week shared library (checkpoint, 2026-12-10)
 

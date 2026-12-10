@@ -19,7 +19,8 @@ differ:
 
 ## Requests
 
-- Routes are under `/adobe/forms/af` (`API_PATH_PREFIX` maps another prefix, e.g. behind API
+- Routes are under `/adobe/forms/af` (`API_PATH_PREFIX` maps another prefix: behind the Forms
+  Fastly service, `/adobe/forms/af/workflow`, the route the edge patch adds; or behind API
   Gateway): `admin/*` (IMS), `submissions/{id}/status`, `resume/{token}`,
   `submissions/{id}/attachments/{id}`.
 - **Site**: the `x-forms-site` header (`{org}/{site}`; the app sends its Experience Workspace site),
