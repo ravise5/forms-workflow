@@ -1048,8 +1048,8 @@ grep -c "$(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)" .data/store.json   
   signed event. It's what the AWS workflow Lambda calls for each queued submission:
   - **idempotent on `submissionId`**: a claim (`exec:{id}`, a conditional put) before anything
     runs, so steps never run twice; a failure before any step ran is retried by the next delivery
-    (the claim is taken over after 2 minutes); a run interrupted mid-way (past its lease) is marked
-    failed rather than repeated;
+    (the claim is taken over once the function's timeout has passed); a run interrupted mid-way
+    (past its lease) is marked failed rather than repeated;
   - **resume by submission**: the review form's submission carries `resumeToken` (a hidden field);
     the runtime claims the link once (hashed at rest, expiry) and continues the waiting run;
   - status, public message, history and an audit of tool calls in the gateway's submission
@@ -1114,7 +1114,7 @@ retried.
 ```bash
 cd hackathon/aws/forms-workflow-service
 npm run vendor:shared -- /path/to/aem-forms-shared && npm install --registry=https://registry.npmjs.org/
-npm test   # 30 tests, then the coverage gate (lines ≥ 90, branches ≥ 85)
+npm test   # 33 tests, then the coverage gate (lines ≥ 90, branches ≥ 85)
 ```
 
 ### AWS workflow API: forms-workflow-api
@@ -1253,6 +1253,20 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Second review fixes (checkpoint, 2026-12-10)
+
+- Runtime: a claim that never started executing is taken over only after the function's timeout
+  (`claimSeconds`, default `leaseSeconds`), so a slow first invocation is never overtaken; an
+  interrupted review fails the original submission (Maya's tracker), and the review's own unless
+  it's final; a retry of a stored review still works after its link expired, and one refused later
+  gives back the run and the link; a submission accepted before its automation was paused still
+  runs on retry.
+- Secrets Manager: deleting a credential keeps the connection's secret while a newer credential of
+  that connection uses it.
+- `forms-workflow-service`: only a test run's (`x-workflow-test-key`) `submissionId` and
+  `attachments` are used in a single POST; presigned URLs only for `uploads/{hostname}/…` keys of
+  the run's site; on the polling path, transient failures stay on the queue.
 
 ### AWS workflow API (checkpoint, 2026-12-10)
 

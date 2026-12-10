@@ -20,6 +20,9 @@
  *  - processSinglePost() takes `workflow: {automationId}` for test runs, with the
  *    x-workflow-test-key header (WORKFLOW_TEST_KEY): the form doesn't have to be bound yet.
  *  - The shared library's AWS calls can be injected, for tests without AWS.
+ *  - Messages that fail for a transient reason before processing stay on the queue (the template
+ *    deletes them with the misconfigured ones).
+ *  - A single POST's attachments and submissionId are only used for test runs (x-workflow-test-key).
  */
 import { timingSafeEqual } from 'node:crypto';
 import { Response } from '@adobe/fetch';
@@ -134,8 +137,10 @@ export default class Handler {
           responseObject.validationErrors.push(e.message);
           ignoredMessages.push(msg);
         } else {
+          // transient (e.g. DynamoDB or the form's config unreachable): left on the queue, retried
+          // after the visibility timeout (the template deletes these too)
+          this.log.error(`message ${msg.messageId || msg.body?.MessageId || ''} not processed, to retry: ${e.message}`);
           responseObject.failedResults += 1;
-          ignoredMessages.push(msg);
         }
       }
     }
@@ -239,10 +244,11 @@ export default class Handler {
     let responseCode = 202;
     try {
       RequestValidator.validatePostBody(body);
-      const message = adaptToSQSMessage(body);
+      const trusted = this.isTestRun(context);
+      const message = adaptToSQSMessage(body, { trusted });
       if (body.workflow) {
         // a test run of an automation that may not be bound to the form yet
-        if (!this.isTestRun(context)) throw new MisconfigurationError('workflow test runs need the x-workflow-test-key header');
+        if (!trusted) throw new MisconfigurationError('workflow test runs need the x-workflow-test-key header');
         message.configs = [{ ...body.workflow, test: true }];
       }
       responseBody = await this.processMessages(context, [message]);

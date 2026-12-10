@@ -37,11 +37,10 @@ export const STEP_STATUSES = ['PROCESSING', 'AWAITING_INPUT', 'IN_REVIEW', 'COMP
 export const RESUME_TTL_SECONDS = 7 * 24 * 3600;
 const MAX_AUDIT = 100;
 const FIRST_RUN_NUMBER = 1041;
-// how long a claim may wait for its run to start executing; after that, another delivery takes over
-const CLAIM_SECONDS = 120;
 // DynamoDB items are at most 400 KB: run traces are trimmed above this
 export const MAX_RUN_BYTES = 350 * 1024;
 const FAILED_MESSAGE = "We couldn't finish processing automatically. Our team will contact you.";
+const FINAL = ['COMPLETED', 'REJECTED', 'FAILED'];
 
 /**
  * A submission the runtime won't process, and that mustn't be retried: unknown or paused
@@ -116,6 +115,9 @@ export function boundRun(run, max = MAX_RUN_BYTES) {
  * @param {Function} [options.log] - log(message, details); never given tokens, credentials or form data
  * @param {number} [options.leaseSeconds] - How long a run may take before a redelivery counts it as
  *   interrupted: at least the function's timeout; the queue's visibility timeout must be longer
+ * @param {number} [options.claimSeconds] - How long a claim whose run never started executing is
+ *   kept before another delivery takes it over (default: leaseSeconds, so a slow first invocation
+ *   is never overtaken)
  */
 export function createWorkflowRuntime({
   kv,
@@ -129,6 +131,7 @@ export function createWorkflowRuntime({
   now = () => Date.now(),
   log = () => {},
   leaseSeconds = 15 * 60,
+  claimSeconds = leaseSeconds,
   assess = createAssessor({ llm, fetchImpl, log }),
   runAgent = createAgentRunner({ llm, fetchImpl, now }),
 }) {
@@ -236,13 +239,17 @@ export function createWorkflowRuntime({
     return { token, url: target.href, expiresAt };
   }
 
-  /** A resume link that can still be used, or a SubmissionRejected. */
-  async function openResumeLink(token) {
+  /**
+   * A resume link that can still be used, or a SubmissionRejected. A link this review submission
+   * already claimed stays usable by it past its expiry (a retry of the same submission).
+   */
+  async function openResumeLink(token, { by } = {}) {
     if (typeof token !== 'string' || !token || token.length > 200) throw new SubmissionRejected(404, 'resume_link_not_found', 'Resume link not found');
     const key = `resume:${await sha256(token)}`;
     const link = await kv.get(key);
     if (!link) throw new SubmissionRejected(404, 'resume_link_not_found', 'Resume link not found');
-    if (Date.parse(link.expiresAt) <= now()) throw new SubmissionRejected(410, 'resume_link_expired', 'Resume link has expired');
+    const ours = by && link.usedAt && link.resumedSubmissionId === by;
+    if (!ours && Date.parse(link.expiresAt) <= now()) throw new SubmissionRejected(410, 'resume_link_expired', 'Resume link has expired');
     return { key, link };
   }
 
@@ -365,7 +372,7 @@ export function createWorkflowRuntime({
    */
   async function claimExec(submissionId) {
     const owner = randomId('claim', 12);
-    const leaseUntil = iso(now() + CLAIM_SECONDS * 1000);
+    const leaseUntil = iso(now() + claimSeconds * 1000);
     if (await kv.create(`exec:${submissionId}`, {
       submissionId, at: iso(now()), state: 'claimed', owner, leaseUntil,
     })) return { owner };
@@ -414,10 +421,30 @@ export function createWorkflowRuntime({
     return kv.get(`submission:${submissionId}`);
   }
 
-  /** Rejects a submission that was already stored, so its tracker shows why. */
-  async function refuse(submissionId, error) {
+  /**
+   * Rejects a submission that was already stored, so its tracker shows why. A review gives back
+   * what an earlier attempt of it reserved: the run waits again and the link can be used again.
+   */
+  async function refuse(submissionId, error, { link, runId } = {}) {
     await kv.update(`submission:${submissionId}`, (r) => transition({ ...r, publicMessage: clip(error.message, 300) }, 'REJECTED', iso(now())))
       .catch(() => {});
+    if (runId) {
+      await kv.update(`run:${runId}`, (r) => (r.status === 'running' && r.resumedBy === submissionId
+        ? {
+          ...r, status: 'waiting', resumedBy: null, leaseUntil: null,
+        } : r)).catch(() => {});
+    }
+    if (link) {
+      const free = (l) => ({ ...l, usedAt: null, resumedSubmissionId: null });
+      await kv.update(link, (l) => (l.resumedSubmissionId === submissionId ? free(l) : l)).catch(() => {});
+    }
+    throw error;
+  }
+
+  /** Refusals of a submission an earlier attempt already stored: refuse() it, else just throw. */
+  async function refuseChecked(submissionId, error, release) {
+    const prior = await kv.get(`exec:${submissionId}`);
+    if (prior) return refuse(submissionId, error, release);
     throw error;
   }
 
@@ -443,7 +470,13 @@ export function createWorkflowRuntime({
         });
         await saveRun(run);
       }
-      if (submission) await updateSubmission(submissionId, { status: 'FAILED', publicMessage: FAILED_MESSAGE }).catch(() => {});
+      // the submission the run belongs to; for a review, the original one (the reviewer's own
+      // submission fails only if it isn't final yet)
+      const original = run?.submissionId || submissionId;
+      await updateSubmission(original, { status: 'FAILED', publicMessage: FAILED_MESSAGE }).catch(() => {});
+      if (original !== submissionId && submission && !FINAL.includes(submission.status)) {
+        await updateSubmission(submissionId, { status: 'FAILED', publicMessage: 'The workflow stopped before it finished.' }).catch(() => {});
+      }
       log('interrupted submission marked failed', { runId: run?.id || null, submissionId });
     }
     const status = interrupted ? 'failed' : run.status;
@@ -497,8 +530,13 @@ export function createWorkflowRuntime({
     const done = await executed(submissionId);
     if (done) return done;
     const workflow = typeof automationId === 'string' ? await definitions.get(automationId) : null;
-    if (!workflow?.definition) throw new SubmissionRejected(404, 'automation_not_found', `No workflow is set up for automation "${automationId}"`);
-    if (!workflow.active && !input.test) throw new SubmissionRejected(409, 'automation_inactive', `The workflow of automation "${automationId}" isn't active`);
+    if (!workflow?.definition) {
+      return refuseChecked(submissionId, new SubmissionRejected(404, 'automation_not_found', `No workflow is set up for automation "${automationId}"`));
+    }
+    // a submission an earlier attempt accepted still runs if the automation was paused meanwhile
+    if (!workflow.active && !input.test && !await kv.get(`exec:${submissionId}`)) {
+      throw new SubmissionRejected(409, 'automation_inactive', `The workflow of automation "${automationId}" isn't active`);
+    }
     const { owner, existing } = await claimExec(submissionId);
     if (!owner) return redelivered(submissionId, existing);
     const submission = await saveSubmission(input, { automationId, type: 'created' });
@@ -539,20 +577,27 @@ export function createWorkflowRuntime({
     const { submissionId } = input;
     const done = await executed(submissionId);
     if (done) return done;
-    // everything that can refuse the review is checked before anything is stored
-    const { key, link } = await openResumeLink(token);
+    // everything that can refuse the review is checked before anything is stored; a retry of a
+    // review an earlier attempt stored gives back what it reserved when it's refused now
+    const { key, link } = await openResumeLink(token, { by: submissionId })
+      .catch((e) => refuseChecked(submissionId, e));
+    const release = { link: key, runId: link.runId };
     if (link.usedAt && link.resumedSubmissionId !== submissionId) {
-      throw new SubmissionRejected(410, 'resume_link_used', 'Resume link was already used');
+      return refuseChecked(submissionId, new SubmissionRejected(410, 'resume_link_used', 'Resume link was already used'));
     }
     const original = await kv.get(`submission:${link.submissionId}`);
     const found = link.runId ? await kv.get(`run:${link.runId}`) : null;
-    if (!original || !found) throw new SubmissionRejected(404, 'run_not_found', 'The workflow run of this review no longer exists');
+    if (!original || !found) {
+      return refuseChecked(submissionId, new SubmissionRejected(404, 'run_not_found', 'The workflow run of this review no longer exists'), release);
+    }
     const ours = (r) => r.status === 'running' && r.resumedBy === submissionId;
     if (found.status !== 'waiting' && !ours(found)) {
-      throw new SubmissionRejected(409, 'run_not_waiting', `The run isn't waiting for a review (it's ${found.status})`);
+      return refuseChecked(submissionId, new SubmissionRejected(409, 'run_not_waiting', `The run isn't waiting for a review (it's ${found.status})`));
     }
     const definition = await definitions.version(found.automationId, found.version);
-    if (!definition) throw new SubmissionRejected(404, 'automation_not_found', 'The workflow of this run no longer exists');
+    if (!definition) {
+      return refuseChecked(submissionId, new SubmissionRejected(404, 'automation_not_found', 'The workflow of this run no longer exists'), release);
+    }
 
     const { owner, existing } = await claimExec(submissionId);
     if (!owner) return redelivered(submissionId, existing);

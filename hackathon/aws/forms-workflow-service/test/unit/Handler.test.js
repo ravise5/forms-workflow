@@ -40,6 +40,7 @@ class StubProcessor extends SubmissionProcessor {
   async process(object) {
     const id = object.message.body.MessageId;
     this.seen.push({ id, config: object.submissionConfig });
+    this.payloads = [...(this.payloads || []), JSON.parse(object.message.body.Message).payload];
     return this.results[id] || { status: StubProcessor.SUCCESS_STATUS, message: 'ok' };
   }
 }
@@ -168,6 +169,20 @@ describe('Handler: single POST (test runs)', () => {
     assert.deepEqual(processor.seen[0].config, { automationId: 'auto_1' });
   });
 
+  it('ignores the submission id and attachment references of a POST without the test key', async () => {
+    const { handler, context, processor } = setup();
+    await handler.init(context);
+    const forged = {
+      formSourceUrl: body.formSourceUrl, data: { a: 1 }, submissionId: 'sns-claim-1', attachments: [{ s3Key: 'uploads/other/x.png' }],
+    };
+    assert.equal((await handler.processSinglePost(context, forged)).status, 202);
+    assert.notEqual(processor.seen[0].id, 'sns-claim-1');
+    assert.equal(processor.payloads[0].attachments, undefined);
+    context.testKey = 'test-key-123';
+    await handler.processSinglePost(context, forged);
+    assert.deepEqual([processor.seen[1].id, processor.payloads[1].attachments], ['sns-claim-1', forged.attachments], 'a test run\'s are used');
+  });
+
   it('answers 500 for a failed run and 400 for an invalid body', async () => {
     const processor = new StubProcessor({ 'test-1': { status: StubProcessor.FAILED_STATUS, message: 'x' } });
     const { handler, context } = setup(processor);
@@ -191,5 +206,15 @@ describe('Handler: EventBridge polling (template path)', () => {
     receiver.receive.resolves([{ messageId: 'm', body: snsMessage(), complete: sinon.stub().resolves() }]);
     const response = await handler.processQueueMessages(context);
     assert.equal(response.status, 200);
+  });
+
+  it('leaves transient failures on the queue and deletes only misconfigured messages', async () => {
+    const { handler, context, receiver } = setup(undefined, { getFromDynamoDB: sinon.stub().rejects(new Error('throttled')) });
+    await handler.init(context);
+    const transient = { messageId: 'm1', body: snsMessage(), complete: sinon.stub().resolves() };
+    const invalid = { messageId: 'm2', body: { no: 'Message' }, complete: sinon.stub().resolves() };
+    receiver.receive.resolves([transient, invalid]);
+    await handler.processQueueMessages(context);
+    assert.deepEqual(receiver.finalizeMessages.firstCall.args, [[invalid], 'ignored']);
   });
 });

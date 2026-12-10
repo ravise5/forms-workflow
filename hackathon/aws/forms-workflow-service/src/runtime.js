@@ -38,6 +38,16 @@ export function siteOf(hostname, env = {}) {
   return siteOfHost(hostname) || env.WORKFLOW_SITE || null;
 }
 
+// where the FSS collector puts a form's files: uploads/{hostname}/{date}/{uuid}/{field}/{name}
+export const UPLOAD_PREFIX = 'uploads/';
+
+/** Whether an S3 key is a file the collector uploaded for a form of this site. */
+export function isUploadOf(s3Key, site, env = {}) {
+  if (typeof s3Key !== 'string' || !s3Key.startsWith(UPLOAD_PREFIX) || s3Key.split('/').includes('..')) return false;
+  const hostname = s3Key.slice(UPLOAD_PREFIX.length).split('/')[0];
+  return Boolean(hostname) && siteOf(hostname, env) === site;
+}
+
 async function build(context, site) {
   const { log } = context;
   clients ??= { ...createAwsClients(context.env), ...overrides.clients };
@@ -53,7 +63,13 @@ async function build(context, site) {
     lookup: createLookup((table) => kv.get(`table:${table}`)),
     // files the FSS collector stored in S3: steps get short-lived presigned URLs
     attachmentUrl: async (attachment) => {
-      if (attachment.s3Key && blobs) return blobs.url(null, { s3Key: attachment.s3Key, expiresIn: 3600 });
+      if (attachment.s3Key) {
+        if (!blobs || !isUploadOf(attachment.s3Key, site, env)) {
+          log.warn(`[workflow] attachment key outside this site's uploads ignored (${site})`);
+          return null;
+        }
+        return blobs.url(null, { s3Key: attachment.s3Key, expiresIn: 3600 });
+      }
       return attachment.url || null;
     },
     // at least the function's timeout, so a run that's still going is never taken for interrupted

@@ -44,7 +44,14 @@ export function adaptSqsRecord(record) {
   };
 }
 
-export function adaptToSQSMessage(body) {
+/**
+ * Adapts a single POST to the message shape of the queue.
+ * @param {Object} body - {formSourceUrl, data, attachments?, submissionId?}
+ * @param {Object} [options]
+ * @param {boolean} [options.trusted] - A test run (x-workflow-test-key): its attachment references
+ *   and submission id are used; anyone else's are ignored (a new id, no attachments)
+ */
+export function adaptToSQSMessage(body, { trusted = false } = {}) {
   const { formSourceUrl, data } = body;
 
   // Extract hostname and construct cacheKey
@@ -59,13 +66,13 @@ export function adaptToSQSMessage(body) {
         payload: {
           hostname,
           data,
-          ...(Array.isArray(body.attachments) && { attachments: body.attachments }),
+          ...(trusted && Array.isArray(body.attachments) && { attachments: body.attachments }),
           timestamp: Date.now(),
         },
         cacheKey,
       }),
-      // the submission id: given by the caller (a test run), else a new one
-      MessageId: typeof body.submissionId === 'string' && body.submissionId ? body.submissionId : randomUUID(),
+      // the submission id: given by a test run (the workflow API's), else a new one
+      MessageId: trusted && typeof body.submissionId === 'string' && body.submissionId ? body.submissionId : randomUUID(),
       MessageAttributes: {
         url: {
           Type: 'String',

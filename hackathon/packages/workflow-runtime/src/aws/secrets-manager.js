@@ -118,11 +118,16 @@ export function createSecretsManagerStore({
       return (await kv.list('secret:')).sort((a, b) => a.name.localeCompare(b.name));
     },
 
+    /**
+     * Deletes the credential. One secret per connection: when a newer credential of the same
+     * connection shares the secret (replaced, then the old one deleted), the secret stays.
+     */
     async delete(id) {
       const record = await kv.get(key(id));
       if (!record) return false;
       cache.delete(id);
-      await client.send(new DeleteSecretCommand({ SecretId: record.secretName, RecoveryWindowInDays: 7 }));
+      const shared = (await kv.list('secret:')).some((r) => r.id !== id && r.secretName === record.secretName);
+      if (!shared) await client.send(new DeleteSecretCommand({ SecretId: record.secretName, RecoveryWindowInDays: 7 }));
       return kv.delete(key(id));
     },
   };

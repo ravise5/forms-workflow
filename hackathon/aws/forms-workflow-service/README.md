@@ -27,7 +27,8 @@ form submit → FSS collector → SNS form-submission.fifo (submit-route = workf
 - The submission id is the SNS message id: what the collector returned to the browser as
   `x-message-id`, so the tracker can ask for the status.
 - Files: the collector (once patched: `../fss-patches`, coming next) stores them in S3 and puts
-  `{field, name, size, contentType, s3Key}` in the payload's `attachments`; steps get presigned URLs.
+  `{field, name, size, contentType, s3Key}` in the payload's `attachments`; steps get presigned URLs,
+  only for keys under `uploads/{hostname}/` whose host belongs to the run's site.
 - Site: from the form host `{ref}--{site}--{org}.aem.page|live`, else `WORKFLOW_SITE`.
 
 ## Results (the template contract)
@@ -52,7 +53,11 @@ Steps never run twice for a submission: see the runtime's
 - `REJECTED_STATUS`: dropped and counted as a validation failure, never retried.
 - The form definition is fetched only for processors that use it (`usesFormDefinition = false` here).
 - `processSinglePost()` takes `workflow: {automationId}` for **test runs** of automations that aren't
-  bound to the form yet, with the `x-workflow-test-key` header equal to `WORKFLOW_TEST_KEY`.
+  bound to the form yet, with the `x-workflow-test-key` header equal to `WORKFLOW_TEST_KEY`. Only
+  a test run's `submissionId` and `attachments` are used; any other POST gets a new id and no files.
+- Messages that fail for a transient reason before processing (the submit configuration or form
+  unreachable) stay on the queue on the polling path too; the template deletes them with the
+  misconfigured ones.
 - `Handler.dependencies`: the shared library's AWS calls, replaceable in tests (no AWS in tests).
 - `@adobe/helix-shared-secrets` (`.with(secrets)`, like the collector) loads
   `/helix-deploy/vega/forms-workflow-service` into `context.env`.
@@ -102,7 +107,8 @@ npm test            # unit + integration with coverage, then the gate (lines ≥
 ```
 
 - `test/unit`: `WorkflowProcessor` (statuses, site, resume, test runs), `Handler` (records, FIFO
-  stop, rejections, cache miss, single POST and test key, polling), `index` (routing, `queueSafe`).
+  stop, rejections, cache miss, single POST and test key, polling), `index` (routing, `queueSafe`),
+  `runtime` (which S3 keys get presigned URLs).
 - `test/integration/WorkflowService.test.js`: SNS-wrapped SQS records through `main()`, the Handler,
   the processor and the runtime on in-memory fakes of DynamoDB and Secrets Manager: a claim to its
   review, the review to approval, redeliveries, a used link, a throttled write retried.
@@ -120,7 +126,7 @@ template's CI workflows, release configuration, `.claude` skills, `DoD.md` and E
 |---|---|
 | Processor implemented and registered | Done |
 | Config and secrets, `wsk` filled | Code done; `ACCOUNT_ID` placeholders; service secret exists |
-| Tests, coverage gate, lint | Done (30 tests; lines 97.9 %, branches 91.5 %) |
+| Tests, coverage gate, lint | Done (33 tests; lines 97.5 %, branches 91.6 %) |
 | SQS queue and DLQ, SNS filter subscription | Exist in dev |
 | Trigger | SQS event source mapping (D3): pending approval |
 | Execution role | Pending approval |

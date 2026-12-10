@@ -158,7 +158,7 @@ test('a start that failed before any step ran is retried by the next delivery', 
   await assert.rejects(runtime.submit(input), /ProvisionedThroughput/);
   assert.equal(posted.length, 0, 'nothing ran');
   assert.equal((await runtime.submit(input)).pending, true, 'a delivery right away waits for the claim');
-  clock += 3 * 60000;
+  clock += 16 * 60000; // past the claim's lease (the function's timeout)
   const retried = await runtime.submit(input);
   assert.deepEqual([retried.outcome, retried.status], ['started', 'waiting']);
   assert.equal(posted.length, 1);
@@ -175,10 +175,90 @@ test('a review that failed before the run continued is retried, and keeps its li
   await assert.rejects(runtime.submit(review), /ProvisionedThroughput/);
   assert.equal((await runtime.getStatus('msg-1')).status, 'IN_REVIEW', 'the run still waits');
   await assert.rejects(runtime.submit({ ...review, submissionId: 'msg-3' }), (e) => e.status === 410, 'the link is this review\'s');
-  clock += 3 * 60000;
+  clock += 16 * 60000; // past the claim's lease (the function's timeout)
   const resumed = await runtime.submit(review);
   assert.deepEqual([resumed.outcome, resumed.status], ['resumed', 'succeeded']);
   assert.equal((await runtime.getStatus('msg-1')).status, 'COMPLETED');
+});
+
+test('a slow first invocation is never overtaken by a redelivery while it may still run', async () => {
+  let clock = Date.parse('2026-12-10T00:00:00Z');
+  const { runtime, stores } = await setup({ now: () => clock });
+  await stores.kv.create('exec:msg-1', { state: 'claimed', owner: 'claim_slow', leaseUntil: new Date(clock + 900000).toISOString() });
+  clock += 5 * 60000;
+  const early = await runtime.submit({ submissionId: 'msg-1', automationId: 'auto_expenses', data: {} });
+  assert.deepEqual([early.outcome, early.pending], ['duplicate', true]);
+});
+
+test('an interrupted review fails the original submission, and the review if it isn\'t final', async () => {
+  let clock = Date.parse('2026-12-10T00:00:00Z');
+  const { runtime, stores, posted } = await setup({ now: () => clock });
+  await runtime.submit({ submissionId: 'msg-1', automationId: 'auto_expenses', data: { amount: 9 } });
+  // as left by a review whose function stopped while the run continued
+  await stores.kv.create('exec:msg-2', { state: 'executing', owner: 'claim_gone' });
+  await stores.kv.put('submission:msg-2', {
+    id: 'msg-2', type: 'resumed', status: 'PROCESSING', executionRef: 'msg-1', resumeOf: 'msg-1', history: [], audit: [],
+  });
+  await stores.kv.update('run:msg-1', (r) => ({
+    ...r, status: 'running', resumedBy: 'msg-2', leaseUntil: new Date(clock + 60000).toISOString(),
+  }));
+  clock += 2 * 60000;
+  const late = await runtime.submit({ submissionId: 'msg-2', resumeToken: tokenOf(posted), data: {} });
+  assert.deepEqual([late.outcome, late.status, late.runId], ['duplicate', 'failed', 'msg-1']);
+  assert.equal((await runtime.getStatus('msg-1')).status, 'FAILED', 'Maya\'s tracker shows the failure');
+  assert.equal((await runtime.getStatus('msg-2')).status, 'FAILED');
+});
+
+test('a retry of a review is accepted after its link expired', async () => {
+  let clock = Date.parse('2026-12-10T00:00:00Z');
+  const { runtime, posted, arm } = await setup({ now: () => clock, fail: ['update', 'run:'] });
+  await runtime.submit({ submissionId: 'msg-1', automationId: 'auto_expenses', data: { amount: 9 } });
+  const review = { submissionId: 'msg-2', resumeToken: tokenOf(posted), data: { decision: 'approve', note: 'late' } };
+  arm();
+  await assert.rejects(runtime.submit(review), /ProvisionedThroughput/);
+  clock += 8 * 24 * 3600 * 1000;
+  await assert.rejects(runtime.submit({ ...review, submissionId: 'msg-3' }), (e) => e.status === 410 && e.code === 'resume_link_expired');
+  const retried = await runtime.submit(review);
+  assert.deepEqual([retried.outcome, retried.runId, retried.status], ['resumed', 'msg-1', 'succeeded']);
+  assert.equal((await runtime.getStatus('msg-1')).status, 'COMPLETED');
+});
+
+test('a submission accepted before its automation was paused still runs on retry', async () => {
+  let clock = Date.parse('2026-12-10T00:00:00Z');
+  const { runtime, arm } = await setup({ now: () => clock, fail: ['put', 'run:'] });
+  const input = { submissionId: 'msg-1', automationId: 'auto_expenses', data: { amount: 9 } };
+  arm();
+  await assert.rejects(runtime.submit(input), /ProvisionedThroughput/);
+  await runtime.definitions.setActive('auto_expenses', false);
+  clock += 16 * 60000;
+  assert.equal((await runtime.submit(input)).outcome, 'started');
+  await assert.rejects(runtime.submit({ ...input, submissionId: 'msg-5' }), (e) => e.status === 409 && e.code === 'automation_inactive');
+});
+
+test('a retried review that is refused gives back the run and the link', async () => {
+  let clock = Date.parse('2026-12-10T00:00:00Z');
+  const {
+    runtime, stores, posted, arm,
+  } = await setup({ now: () => clock, fail: ['update', 'submission:msg-2'] });
+  await runtime.submit({ submissionId: 'msg-1', automationId: 'auto_expenses', data: { amount: 9 } });
+  const token = tokenOf(posted);
+  arm();
+  // fails after the review reserved the link and the run, before it continued the run
+  await assert.rejects(runtime.submit({ submissionId: 'msg-2', resumeToken: token, data: { decision: 'approve' } }), /ProvisionedThroughput/);
+  assert.equal((await runtime.getRun('msg-1')).resumedBy, 'msg-2');
+  const saved = await stores.kv.get('workflow-version:auto_expenses/1');
+  const current = await stores.kv.get('workflow:auto_expenses');
+  await stores.kv.delete('workflow-version:auto_expenses/1');
+  await stores.kv.delete('workflow:auto_expenses');
+  clock += 16 * 60000;
+  await assert.rejects(runtime.submit({ submissionId: 'msg-2', resumeToken: token, data: {} }), (e) => e.status === 404 && e.code === 'automation_not_found');
+  assert.equal((await runtime.getStatus('msg-2')).status, 'REJECTED');
+  assert.deepEqual([(await runtime.getRun('msg-1')).status, (await runtime.getRun('msg-1')).resumedBy], ['waiting', null]);
+  // once the workflow is back, another review can continue the run with the same link
+  await stores.kv.put('workflow-version:auto_expenses/1', saved);
+  await stores.kv.put('workflow:auto_expenses', current);
+  const resumed = await runtime.submit({ submissionId: 'msg-3', resumeToken: token, data: { decision: 'approve', note: 'ok' } });
+  assert.deepEqual([resumed.outcome, resumed.status], ['resumed', 'succeeded']);
 });
 
 test('a review refused after it was stored shows why on its tracker', async () => {

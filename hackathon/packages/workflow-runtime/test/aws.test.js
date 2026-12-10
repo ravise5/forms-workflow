@@ -158,6 +158,17 @@ test('Secrets Manager: one secret per connection, write-only metadata, rotation 
   });
   assert.deepEqual([again.secretName, await worker.reveal(again.id)], [name, 'pat-na1-third-value-777']);
   assert.ok(sm.calls.includes('RestoreSecretCommand'));
+  // replaced by a newer credential, then the older one deleted: the shared secret stays
+  const replacement = await api.create({
+    name: 'HubSpot: Bearer token', kind: 'token', owner: { type: 'connection', id: 'hubspot' }, value: 'pat-na1-fourth-value-88',
+  });
+  const deletes = () => sm.calls.filter((c) => c === 'DeleteSecretCommand').length;
+  const deletesBefore = deletes();
+  await api.delete(again.id);
+  assert.equal(deletes(), deletesBefore, 'still used by the newer credential');
+  assert.equal(await worker.reveal(replacement.id), 'pat-na1-fourth-value-88');
+  await api.delete(replacement.id);
+  assert.equal(deletes(), deletesBefore + 1, 'deleted with the last credential that uses it');
   const other = await api.create({
     name: 'x', kind: 'webhook-secret', owner: { type: 'automation', id: 'auto_1' }, value: 'whsec_abc123456789',
   });

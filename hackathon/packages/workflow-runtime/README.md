@@ -81,23 +81,28 @@ are one secret per connection: `/helix-deploy/vega/forms-workflow/connections/{o
   (`exec:{id}`, a conditional put). A redelivery of a submission whose run started executing runs
   nothing (`outcome: 'duplicate'`).
 - **A failure before any step ran is retried.** A claim that never reached `executing` (a store
-  error, a throttled call) is taken over by the next delivery once its short lease (2 minutes) is
-  over, so the queue's retry does the work. A review's link and its waiting run stay reserved for
-  that review submission meanwhile.
+  error, a throttled call) is taken over by the next delivery once its lease (`claimSeconds`,
+  default `leaseSeconds`) is over, so the queue's retry does the work and a slow first invocation
+  is never overtaken. A review's link and its waiting run stay reserved for that review submission
+  meanwhile, also past the link's expiry. A submission accepted before its automation was paused
+  still runs on retry.
 - **A run that stopped mid-way isn't run again.** A run still `running` past its lease
   (`leaseSeconds`, at least the function's timeout) is marked failed, and the submitter sees "Our
-  team will contact you"; its steps may have had side effects. A redelivery inside the lease is
-  `pending`: the consumer retries it later.
+  team will contact you"; its steps may have had side effects. For an interrupted review, that's
+  the original submission (the reviewer's own fails too unless it's final). A redelivery inside the
+  lease is `pending`: the consumer retries it later.
 - **Review links work once.** Everything that can refuse a review (unknown, used or expired link,
   a run that isn't waiting) is checked before anything is stored. The link is then claimed
   atomically and the run moves from `waiting` to `running` with a conditional update, so two
   reviews can't both continue it; a review refused after it was stored shows `REJECTED` with the
-  reason.
+  reason. A retried review refused later (e.g. its workflow was deleted meanwhile) gives back the
+  run and the link, so another review can continue the run.
 - **Runs fit a DynamoDB item.** Above 350 KB, long strings in step traces (tool results, HTTP
   bodies), then in step outputs, are cut and the run is marked `trimmed`. Form data isn't cut.
 - **Credentials apply at once.** The Secrets Manager store reads a credential's metadata on every
   use and its value when it changed, so a rotation or deletion in the workflow API reaches the
-  runtime on the next call.
+  runtime on the next call. Deleting a credential keeps the connection's secret while a newer
+  credential of that connection still uses it.
 - Tool calls carry idempotency keys (`{submissionId}:{stepId}`) for APIs that drop duplicates.
 
 ## Tests
