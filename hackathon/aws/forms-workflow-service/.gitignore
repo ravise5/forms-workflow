@@ -4,3 +4,5 @@ coverage/
 junit/
 .npmrc
 .env
+# resolves the FSS shared library from the internal registry: not committed in this public repo
+package-lock.json

@@ -1,0 +1,80 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/vega--forms-workflow-api",
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/vega--forms-workflow-api:*"
+      ]
+    },
+    {
+      "Sid": "WorkflowTables",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:Query",
+        "dynamodb:Scan"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-automations",
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-automations/index/gsi1",
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-runs",
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-runs/index/gsi1",
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-connections"
+      ]
+    },
+    {
+      "Sid": "StoreAttachments",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": "arn:aws:s3:::forms-workflow-attachments-ACCOUNT_ID-ap-south-1/attachments/*"
+    },
+    {
+      "Sid": "ServiceSettings",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DescribeSecret"
+      ],
+      "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:/helix-deploy/vega/forms-workflow-api-??????"
+    },
+    {
+      "Sid": "ManageCredentials",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:CreateSecret",
+        "secretsmanager:PutSecretValue",
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DeleteSecret",
+        "secretsmanager:RestoreSecret",
+        "secretsmanager:TagResource"
+      ],
+      "Resource": [
+        "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:/helix-deploy/vega/forms-workflow/connections/*",
+        "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:/helix-deploy/vega/forms-workflow/secrets/*"
+      ]
+    },
+    {
+      "Sid": "StartTestRuns",
+      "Effect": "Allow",
+      "Action": "lambda:InvokeFunction",
+      "Resource": [
+        "arn:aws:lambda:ap-south-1:ACCOUNT_ID:function:vega--forms-workflow-service",
+        "arn:aws:lambda:ap-south-1:ACCOUNT_ID:function:vega--forms-workflow-service:*"
+      ]
+    }
+  ]
+}

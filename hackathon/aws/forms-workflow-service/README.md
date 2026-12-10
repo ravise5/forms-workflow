@@ -82,18 +82,53 @@ Secrets Manager `/helix-deploy/vega/forms-workflow-service` (JSON, loaded into `
 | Queue | `form-submission-workflow.fifo`, visibility 900 s (≥ `RUN_LEASE_SECONDS` 660 ≥ timeout 600), DLQ after 5 receives. AWS recommends visibility ≥ 6 × the function timeout (3600 s) for throttling retries; 900 s is safe here because an early redelivery is recognized as `pending` and retried, never run twice |
 | Event source mapping | Batch size 1–5, no batching window, `FunctionResponseTypes: ["ReportBatchItemFailures"]`, maximum concurrency e.g. 5 (Bedrock rate limits) |
 | SNS subscription | `form-submission.fifo` → the queue, `{"submit-route":["workflow"]}`, raw message delivery **off** (the Handler reads the SNS envelope) |
-| Role | `vega-service-role-forms-workflow-consumer`: `sqs:ReceiveMessage`, `DeleteMessage`, `GetQueueAttributes`, `ChangeMessageVisibility` on the queue; DynamoDB `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan` on the three tables and their `gsi1`, `GetItem` on `forms-source-location-cache`; `s3:GetObject` on the attachments bucket; `secretsmanager:GetSecretValue` on `/helix-deploy/vega/forms-workflow-service` and `/helix-deploy/vega/forms-workflow/connections/*`; CloudWatch Logs |
+| Role | `vega-service-role-forms-workflow-consumer`: see [Role](#role-vega-service-role-forms-workflow-consumer) |
+
+## Role (`vega-service-role-forms-workflow-consumer`)
+
+Defined in [`iam/`](iam/), with `ACCOUNT_ID` placeholders:
+[`trust-policy.json`](iam/trust-policy.json) (Lambda assumes the role) and
+[`vega-service-policy-forms-workflow-consumer.json`](iam/vega-service-policy-forms-workflow-consumer.json):
+
+| Statement | Actions | Resources |
+|---|---|---|
+| `Logs` | `logs:CreateLogGroup`, `CreateLogStream`, `PutLogEvents` | `/aws/lambda/vega--forms-workflow-service` |
+| `WorkflowQueue` | `sqs:ReceiveMessage`, `DeleteMessage`, `GetQueueAttributes`, `ChangeMessageVisibility` (event source mapping), `GetQueueUrl` (the template's polling path) | `form-submission-workflow.fifo` |
+| `WorkflowTables` | `dynamodb:GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan` | the three tables and their `gsi1` |
+| `SubmitConfigurationCache` | `dynamodb:GetItem` | `forms-source-location-cache` (read only; the collector writes it) |
+| `ReadAttachments` | `s3:GetObject` (presigned URLs are signed with the role) | `uploads/*` in the attachments bucket (the collector's files; the only keys the runtime presigns) |
+| `ServiceSettings` | `secretsmanager:GetSecretValue`, `DescribeSecret` (helix-shared-secrets) | `/helix-deploy/vega/forms-workflow-service-??????` |
+| `ReadConnectionCredentials` | `secretsmanager:GetSecretValue` | `/helix-deploy/vega/forms-workflow/connections/*` |
+
+No Bedrock permission: the LLM is called with the Bedrock API key from the service secret
+(decision D4). No KMS permission: the secrets and the bucket use AWS-managed keys. Settings named
+`*_SECRET_ID` (read by the runtime from Secrets Manager) would need a `GetSecretValue` statement too.
+
+Create it with a session that has IAM permissions:
+
+```bash
+ACCOUNT_ID=<Forms dev account id>
+sed "s/ACCOUNT_ID/$ACCOUNT_ID/g" iam/vega-service-policy-forms-workflow-consumer.json > /tmp/consumer-policy.json
+aws iam create-role --role-name vega-service-role-forms-workflow-consumer \
+  --assume-role-policy-document file://iam/trust-policy.json --tags Key=project,Value=forms-workflow Key=env,Value=dev
+aws iam create-policy --policy-name vega-service-policy-forms-workflow-consumer \
+  --policy-document file:///tmp/consumer-policy.json
+aws iam attach-role-policy --role-name vega-service-role-forms-workflow-consumer \
+  --policy-arn arn:aws:iam::$ACCOUNT_ID:policy/vega-service-policy-forms-workflow-consumer
+```
 
 ## Dependencies
 
-- **Shared library** (`@aemformssubmission/aem-forms-submissionconfig-reader`): there's no
-  Artifactory token yet, so it's installed from a local clone copied into `vendor/` (git-ignored):
-  `npm run vendor:shared -- /path/to/aem-forms-shared`, then `npm install`. Version 1.6.0 has no
-  `workflow` type: a submit-configuration **cache miss** is retried until the patched library (see
-  `../fss-patches`) is vendored or released; the FSS cache (`forms-source-location-cache`) is read as
-  is. To use Artifactory: an `.npmrc` (never committed) with
-  `@aemformssubmission:registry=<the Artifactory npm URL>` and its token, and the dependency
-  `"@aemformssubmission/aem-forms-submissionconfig-reader": "<the release with workflow>"`.
+- **Shared library** (`@aemformssubmission/aem-forms-submissionconfig-reader`): pinned to the
+  garage-week build `1.7.0-garage.11` (dist-tag `garage`) from Artifactory. `npm install` needs your
+  user-level `~/.npmrc` with the `@aemformssubmission` scope's registry and token; no `.npmrc` is
+  ever committed. That build registers rest, aep, azureblob, mailchimp, webhook, salesforce and
+  sharepointlist, but not `workflow` yet: a submit-configuration **cache miss** is retried until a
+  garage build with the `workflow` type is published (the FSS patch for `garageweek/2026-dec`); then
+  bump the pin. Reading the FSS cache (`forms-source-location-cache`) works with any build.
+- **Lockfile**: not committed in this public repository, because it resolves the shared library
+  from the internal registry. `npm install` creates it; the service's own repository commits it,
+  like the template.
 - **Workflow runtime** (`@forms-workflow/runtime`): `file:../../packages/workflow-runtime` here; in
   its own repository, publish it (Artifactory) or copy the package in.
 - Everything else comes from registry.npmjs.org.
@@ -101,8 +136,7 @@ Secrets Manager `/helix-deploy/vega/forms-workflow-service` (JSON, loaded into `
 ## Tests
 
 ```bash
-npm run vendor:shared -- /path/to/aem-forms-shared   # once
-npm install --registry=https://registry.npmjs.org/
+npm install         # the shared library from Artifactory (your ~/.npmrc), the rest from npmjs
 npm test            # unit + integration with coverage, then the gate (lines ≥ 90, branches ≥ 85)
 ```
 
@@ -117,7 +151,7 @@ npm test            # unit + integration with coverage, then the gate (lines ≥
 ## Becoming its own repository
 
 Create the repository from the consumer template, then copy this folder's `src/`, `test/`, `env/`,
-`scripts/`, `README.md` and the `package.json` dependencies and `wsk` block over it. Keep the
+`iam/`, `README.md` and the `package.json` dependencies and `wsk` block over it. Keep the
 template's CI workflows, release configuration, `.claude` skills, `DoD.md` and ESLint setup.
 
 ## Definition of Done status (dev)
@@ -130,17 +164,18 @@ template's CI workflows, release configuration, `.claude` skills, `DoD.md` and E
 | SQS queue and DLQ, SNS filter subscription | Exist in dev |
 | Trigger | SQS event source mapping (D3): pending approval |
 | Execution role | Pending approval |
-| Deployed via CI | Blocked: repository, Artifactory token |
+| Deployed via CI | Blocked: repository |
 | Dashboard, alarms, Splunk log filter | Not started |
 | Real submission confirmed downstream | Blocked: shared-library release and collector redeploy |
 
 ## Deploying (once access exists)
 
 ```bash
-# with dev credentials (KLAM) and the Artifactory token in .npmrc
+# with dev credentials (KLAM) and Artifactory access in ~/.npmrc
 npm install
 npm test
-npx hedy -v --deploy --target aws --aws-region ap-south-1 \
+# the dev deploy bucket is helix-deploy-bucket-<account> (wsk's vega-services also exists)
+npx hedy -v --deploy --target aws --aws-region ap-south-1 --aws-deploy-bucket helix-deploy-bucket-<account> \
   --aws-role arn:aws:iam::<account>:role/vega-service-role-forms-workflow-consumer \
   --params-file env/params-dev.env
 aws lambda create-event-source-mapping --function-name vega--forms-workflow-service:<alias> \

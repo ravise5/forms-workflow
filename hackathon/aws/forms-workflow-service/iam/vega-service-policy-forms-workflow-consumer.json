@@ -1,0 +1,76 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/vega--forms-workflow-service",
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/vega--forms-workflow-service:*"
+      ]
+    },
+    {
+      "Sid": "WorkflowQueue",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes",
+        "sqs:ChangeMessageVisibility",
+        "sqs:GetQueueUrl"
+      ],
+      "Resource": "arn:aws:sqs:ap-south-1:ACCOUNT_ID:form-submission-workflow.fifo"
+    },
+    {
+      "Sid": "WorkflowTables",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:Query",
+        "dynamodb:Scan"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-automations",
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-automations/index/gsi1",
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-runs",
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-runs/index/gsi1",
+        "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-workflow-connections"
+      ]
+    },
+    {
+      "Sid": "SubmitConfigurationCache",
+      "Effect": "Allow",
+      "Action": "dynamodb:GetItem",
+      "Resource": "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-source-location-cache"
+    },
+    {
+      "Sid": "ReadAttachments",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::forms-workflow-attachments-ACCOUNT_ID-ap-south-1/uploads/*"
+    },
+    {
+      "Sid": "ServiceSettings",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DescribeSecret"
+      ],
+      "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:/helix-deploy/vega/forms-workflow-service-??????"
+    },
+    {
+      "Sid": "ReadConnectionCredentials",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:/helix-deploy/vega/forms-workflow/connections/*"
+    }
+  ]
+}

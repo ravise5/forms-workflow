@@ -11,7 +11,6 @@
     "test:coverage": "c8 mocha --spec 'test/*/*.test.js' --exit",
     "coverage:check": "c8 check-coverage",
     "test": "npm run test:coverage && npm run coverage:check",
-    "vendor:shared": "sh scripts/vendor-shared-lib.sh",
     "build": "hedy -v",
     "deploy": "hedy -v --deploy --test",
     "deploy-ci": "hedy -v --deploy --test --pkgVersion=ci$CIRCLE_BUILD_NUM -l ci --cleanup-ci 24h"
@@ -23,7 +22,7 @@
     "aws-create-routes": "true",
     "aws-deploy-bucket": "vega-services",
     "aws-region": "ap-south-1",
-    "aws-role": "arn:aws:iam::ACCOUNT_ID:role/forms-workflow-service-role",
+    "aws-role": "arn:aws:iam::ACCOUNT_ID:role/vega-service-role-forms-workflow-consumer",
     "testUrl": "/_status_check/healthcheck.json",
     "params-file": "env/params.env",
     "dev": {
@@ -46,7 +45,7 @@
     "@adobe/helix-shared-wrap": "2.0.2",
     "@adobe/helix-status": "10.1.2",
     "@adobe/helix-universal-logger": "2.0.17",
-    "@aemformssubmission/aem-forms-submissionconfig-reader": "file:vendor/aem-forms-submissionconfig-reader",
+    "@aemformssubmission/aem-forms-submissionconfig-reader": "1.7.0-garage.11",
     "@aws-sdk/client-secrets-manager": "^3.700.0",
     "@forms-workflow/runtime": "file:../../packages/workflow-runtime",
     "busboy": "^1.6.0"

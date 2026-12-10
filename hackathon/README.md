@@ -145,7 +145,8 @@ existing resource was changed:
 | DynamoDB | `forms-workflow-runs` | On demand; `pk`, `sk`; GSI `gsi1`; TTL attribute `expiresAt` |
 | DynamoDB | `forms-workflow-connections` | On demand; `pk`, `sk` |
 | S3 | `forms-workflow-attachments-{account}-ap-south-1` | Private, owner-enforced, SSE-S3, objects expire after 7 days |
-| Secrets Manager | `/helix-deploy/vega/forms-workflow-service` | The runtime Lambda's settings (LLM API, base URL, model, key) |
+| Secrets Manager | `/helix-deploy/vega/forms-workflow-service` | The runtime Lambda's settings (LLM API, base URL, model, key; the test-run key) |
+| Secrets Manager | `/helix-deploy/vega/forms-workflow-api` | The API Lambda's settings (signing secret, test-run key, IMS client and email domains, LLM) |
 
 **DynamoDB key layout** (implemented by the runtime package's AWS store):
 
@@ -169,20 +170,22 @@ credentials are **one secret per connection** at
 `/helix-deploy/vega/forms-workflow/connections/{org}/{site}/{connectionId}`: the API Lambda writes
 them, the runtime reads them, and IAM is scoped to that prefix.
 
-**Pending, needs approval at deploy time:**
-- IAM role `vega-service-role-forms-workflow-consumer`: the workflow queue; the three tables, plus
-  read on the FSS form-configuration cache; the attachments bucket; the two secret paths; logs.
-- The `/helix-deploy/vega/forms-workflow-api` secret.
-- Lambda `vega--forms-workflow-service`, and its SQS event source mapping (batch size 1 to 5,
-  `ReportBatchItemFailures`).
-- The API Lambda, with a Function URL or a route.
+**Approved, waiting for a KLAM session with IAM permissions** (the current one can't read or
+create roles):
+- IAM roles `vega-service-role-forms-workflow-consumer` and `vega-service-role-forms-workflow-api`,
+  defined in the repository as a trust policy and a permissions policy each
+  ([consumer](aws/forms-workflow-service/iam/), [API](aws/forms-workflow-api/iam/); `ACCOUNT_ID`
+  placeholders), with the commands to create them in each Lambda's README.
+- Then: Lambda `vega--forms-workflow-service` and its SQS event source mapping (batch size 1 to 5,
+  `ReportBatchItemFailures`); Lambda `vega--forms-workflow-api` with a Function URL. Deploys use the
+  dev deploy bucket `helix-deploy-bucket-{account}` (`vega-services` also exists).
 
 **Blockers:**
-- An Artifactory token for `@aemformssubmission/*`, to install the FSS shared library.
 - New repositories for the runtime and API Lambdas.
 - The FSS team's release of the shared library with the `workflow` submit type, and a redeploy of
   the dev collector. Until then no submission reaches the workflow queue.
-- Short-lived AWS credentials (KLAM) expire every few hours.
+- Short-lived AWS credentials (KLAM) expire every few hours; creating the roles needs a session
+  with IAM permissions.
 
 **Remaining tasks, in order:**
 
@@ -193,8 +196,7 @@ them, the runtime reads them, and IAM is scoped to that prefix.
    ([details](#aws-workflow-lambda-forms-workflow-service)); deploy pending.
 3. ~~`forms-workflow-api`: the gateway's admin, status and review routes as a Lambda on the AWS
    stores, with a Function URL that streams Generate and Refine progress.~~ Code done
-   ([details](#aws-workflow-api-forms-workflow-api)); deploy pending, and the
-   `/helix-deploy/vega/forms-workflow-api` secret.
+   ([details](#aws-workflow-api-forms-workflow-api)); its secret exists; deploy pending.
 4. FSS changes, as patches for the FSS team:
    - shared library: `workflow` type and validator;
    - collector: upload files to S3 and reference them in the message;
@@ -1104,17 +1106,16 @@ cd packages/workflow-runtime && npm install && npm test           # AWS stores (
 changes, results contract, settings, infrastructure, dependencies, DoD status, deploy commands).
 
 **Real or mocked**: real code for the resources in the Forms dev account; tested offline (fakes of
-DynamoDB and Secrets Manager, the form's submit configuration stubbed). Not deployed: the shared
-library (no Artifactory token) is installed from a local clone (`vendor/`, never committed) and
-lacks the `workflow` type until the FSS patch is released, so a submit-configuration cache miss is
-retried.
+DynamoDB and Secrets Manager, the form's submit configuration stubbed). Not deployed. The shared
+library is the garage-week build `1.7.0-garage.11` from Artifactory, which lacks the `workflow`
+type until the FSS patch is published, so a submit-configuration cache miss is retried.
 
 **Try it**:
 
 ```bash
 cd hackathon/aws/forms-workflow-service
-npm run vendor:shared -- /path/to/aem-forms-shared && npm install --registry=https://registry.npmjs.org/
-npm test   # 33 tests, then the coverage gate (lines ≥ 90, branches ≥ 85)
+npm install   # needs Artifactory access in your ~/.npmrc (the FSS shared library)
+npm test      # 33 tests, then the coverage gate (lines ≥ 90, branches ≥ 85)
 ```
 
 ### AWS workflow API: forms-workflow-api
@@ -1253,6 +1254,16 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### IAM roles and the garage-week shared library (checkpoint, 2026-12-10)
+
+- IAM roles for both Lambdas as JSON in the repository (`iam/trust-policy.json` and a permissions
+  policy each, `ACCOUNT_ID` placeholders), with the commands to create them; the service's `wsk`
+  role is `vega-service-role-forms-workflow-consumer`. Deploy commands name the dev deploy bucket.
+- `forms-workflow-service` uses the FSS shared library `1.7.0-garage.11` from Artifactory instead of
+  a vendored copy (`vendor:shared` removed). Its lockfile isn't committed here because it resolves
+  that package from the internal registry.
+- The `/helix-deploy/vega/forms-workflow-api` secret exists in dev.
 
 ### Second review fixes (checkpoint, 2026-12-10)
 
@@ -1706,7 +1717,7 @@ longer validate.
 |---|---|---|---|
 | `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm test` | `hackathon/packages/workflow-runtime/` | The runtime package: DynamoDB, S3 and Secrets Manager stores against in-memory fakes of the AWS clients, the runtime on them (concurrent duplicate deliveries, resume and single-use links, expiry, interrupted runs), tool scope, the engine adapter | `npm install` there (AWS SDK from registry.npmjs.org) |
-| `npm test` | `hackathon/aws/forms-workflow-service/` | The AWS workflow Lambda: processor, Handler (SQS records, FIFO stop, rejections, test runs), routing, and SNS-wrapped records end to end through `main()` and the runtime on AWS fakes; then the coverage gate | `npm run vendor:shared -- <aem-forms-shared clone>` and `npm install` there |
+| `npm test` | `hackathon/aws/forms-workflow-service/` | The AWS workflow Lambda: processor, Handler (SQS records, FIFO stop, rejections, test runs), routing, and SNS-wrapped records end to end through `main()` and the runtime on AWS fakes; then the coverage gate | `npm install` there, with Artifactory access in `~/.npmrc` |
 | `npm test` | `hackathon/aws/forms-workflow-api/` | The AWS workflow API: IMS sign-in, connections into Secrets Manager, an automation tested (the workflow Lambda invocation) and activated (DynamoDB), runs, status and prefill, CORS and sites, both entry points (buffered and streaming); then the coverage gate | `npm install` there |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |

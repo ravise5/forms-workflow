@@ -66,14 +66,37 @@ Secrets Manager `/helix-deploy/vega/forms-workflow-api` (JSON, loaded into `cont
 | `LLM_API`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | Generate and Refine (the same Bedrock settings as the workflow Lambda) |
 | `WORKFLOW_TEST_KEY` | The same value as in `/helix-deploy/vega/forms-workflow-service`: lets test runs through |
 
-## Role (`vega-service-role-forms-workflow-api`, pending approval)
+## Role (`vega-service-role-forms-workflow-api`)
 
-DynamoDB `GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan` on the three tables and
-their `gsi1`; `s3:GetObject`, `s3:PutObject` on the attachments bucket; Secrets Manager
-`CreateSecret`, `PutSecretValue`, `GetSecretValue`, `DeleteSecret`, `RestoreSecret`, `TagResource`
-on `/helix-deploy/vega/forms-workflow/connections/*` and `/helix-deploy/vega/forms-workflow/secrets/*`,
-`GetSecretValue` on `/helix-deploy/vega/forms-workflow-api`; `lambda:InvokeFunction` on
-`vega--forms-workflow-service`; CloudWatch Logs.
+Approved; waiting for a session with IAM permissions. Defined in [`iam/`](iam/), with `ACCOUNT_ID`
+placeholders: [`trust-policy.json`](iam/trust-policy.json) (Lambda assumes the role) and
+[`vega-service-policy-forms-workflow-api.json`](iam/vega-service-policy-forms-workflow-api.json):
+
+| Statement | Actions | Resources |
+|---|---|---|
+| `Logs` | `logs:CreateLogGroup`, `CreateLogStream`, `PutLogEvents` | `/aws/lambda/vega--forms-workflow-api` |
+| `WorkflowTables` | `dynamodb:GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`, `Query`, `Scan` | the three tables and their `gsi1` |
+| `StoreAttachments` | `s3:GetObject`, `PutObject` | `attachments/*` in the attachments bucket (files submitted through the API, served by its signed attachment route) |
+| `ServiceSettings` | `secretsmanager:GetSecretValue`, `DescribeSecret` (helix-shared-secrets) | `/helix-deploy/vega/forms-workflow-api-??????` |
+| `ManageCredentials` | `secretsmanager:CreateSecret`, `PutSecretValue`, `GetSecretValue`, `DeleteSecret`, `RestoreSecret`, `TagResource` (secrets are created with tags) | `/helix-deploy/vega/forms-workflow/connections/*`, `/helix-deploy/vega/forms-workflow/secrets/*` |
+| `StartTestRuns` | `lambda:InvokeFunction` (asynchronous test runs) | `vega--forms-workflow-service` and its versions and aliases |
+
+No Bedrock permission (the Bedrock API key is in the API secret, decision D4) and no KMS
+permission (AWS-managed keys). The Function URL needs no role permission; its resource policy
+comes from `add-permission` below.
+
+Create it with a session that has IAM permissions:
+
+```bash
+ACCOUNT_ID=<Forms dev account id>
+sed "s/ACCOUNT_ID/$ACCOUNT_ID/g" iam/vega-service-policy-forms-workflow-api.json > /tmp/api-policy.json
+aws iam create-role --role-name vega-service-role-forms-workflow-api \
+  --assume-role-policy-document file://iam/trust-policy.json --tags Key=project,Value=forms-workflow Key=env,Value=dev
+aws iam create-policy --policy-name vega-service-policy-forms-workflow-api \
+  --policy-document file:///tmp/api-policy.json
+aws iam attach-role-policy --role-name vega-service-role-forms-workflow-api \
+  --policy-arn arn:aws:iam::$ACCOUNT_ID:policy/vega-service-policy-forms-workflow-api
+```
 
 ## Tests
 
@@ -97,7 +120,8 @@ or copy them in and change the import of `../../../gateway/handler.js`.
 
 ```bash
 npm install && npm test
-npx hedy -v --deploy --target aws --aws-region ap-south-1 \
+# the dev deploy bucket is helix-deploy-bucket-<account> (wsk's vega-services also exists)
+npx hedy -v --deploy --target aws --aws-region ap-south-1 --aws-deploy-bucket helix-deploy-bucket-<account> \
   --aws-role arn:aws:iam::<account>:role/vega-service-role-forms-workflow-api --params-file env/params-dev.env
 aws lambda create-function-url-config --function-name vega--forms-workflow-api:<alias> --auth-type NONE
 aws lambda add-permission --function-name vega--forms-workflow-api:<alias> --statement-id url \
