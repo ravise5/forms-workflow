@@ -39,7 +39,7 @@ export const PORTS = {
   edge: 3100, consumer: 3101, api: 3103, mocks: 3104, fraud: 3105, collector: 3106, web: 3107, ewApp: 3000, verdaccio: 4873,
 };
 export const SHARED_LIB = '@aemformssubmission/aem-forms-submissionconfig-reader';
-export const SHARED_LIB_VERSION = '1.7.0-workflow.1';
+export const SHARED_LIB_VERSION = '1.7.0-workflow.2';
 const SUBMIT = '/adobe/forms/af/submit';
 const SERVICE_DIR = join(HACKATHON_DIR, 'aws', 'forms-workflow-service');
 const VERDACCIO = `http://127.0.0.1:${PORTS.verdaccio}`;
@@ -176,7 +176,8 @@ export function demoAutomation({ reviewFormUrl, now = new Date() }) {
     name: 'Report a car claim: triage, fraud check, adjuster review (pre-configured)',
     prompt: null,
     form: { path: '/forms/claim', title: 'Report a car claim', fields },
-    forms: ['/forms/claim'],
+    // the DA claim form, and the same form as a DA sheet (npm run da:seed -- --sheet)
+    forms: ['/forms/claim', '/forms/claim-sheet'],
     status: 'draft',
     enabled: false,
     definition,

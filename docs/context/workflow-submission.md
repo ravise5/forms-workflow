@@ -5,8 +5,20 @@ workflow gateway (the Forms Submission Service in production; `hackathon/gateway
 workflow can run agents and human-in-the-loop steps; the form shows the workflow's status and can be
 reopened as a prefilled "resume" form.
 
-Code: `blocks/form/workflow.js`, loaded on demand by `form.js` only for workflow forms.
-Supported for adaptive (JSON) forms; document-based (sheet) forms are not supported.
+Code: `blocks/form/workflow.js`, loaded on demand by `form.js` for workflow forms (and for DA
+sheet forms whose submit configuration is in their own workbook, to look for it).
+Supported for adaptive (JSON) forms and for document-based (sheet) forms in DA.
+
+DA sheet forms: when the sheet's submit row has an `Action` that isn't a SharePoint or Google
+spreadsheet, `setupForm()` reads `{form}.json?sheet=submit-action-workflow`
+(`readSheetWorkflowConfig`). A row there (`Id | AutomationId`, or `ResumeOnly`) becomes
+`fd:submit: {actionName: 'workflow', workflow}` on the sheet's definition, which then follows the
+flow below.
+- `submit.js` posts sheet workflow forms multipart (`sheetSubmissionBody`): `data` holds the
+  fields, each file field as `[{name, size, mediaType}]` with the files the file component
+  reported, plus one part per file named `/{field}/{fileName}`.
+- Resume prefill sets the rows' `Value` by name; in FSS mode a hidden `resumeToken` row is added.
+- The form path FSS sees is the sheet's `.json` path.
 
 ## Configuration
 

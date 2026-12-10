@@ -2,7 +2,7 @@
 import assert from 'assert';
 import {
   checkGatewayUrl, formDocument, isFormDefinition, LOCAL_GATEWAY, pagesRef, readFormDocument,
-  resolveGateway, writeFormDocument,
+  readSheetForm, resolveGateway, writeFormDocument, writeSheetWorkflow,
 } from '../../tools/form-automations/ew.js';
 
 describe('Form Automations in Experience Workspace', () => {
@@ -74,6 +74,84 @@ describe('Form Automations in Experience Workspace', () => {
       assert.equal(pagesRef('main--forms-workflow--ravise5.aem.live', 'other'), 'main');
       assert.equal(pagesRef('localhost', 'agentic-forms'), 'agentic-forms');
       assert.equal(pagesRef('localhost'), 'main');
+    });
+  });
+
+  describe('Forms as DA sheets', () => {
+    const ACTION = 'https://main--site--org.aem.page/forms/claim-sheet.json';
+    const rows = () => [
+      { Name: 'fullName', Type: 'text', Label: 'Full name' },
+      { Name: 'description', Type: 'textarea', Label: 'What happened?' },
+      { Name: 'photos', Type: 'file', Label: 'Photos' },
+      { Name: 'submit', Type: 'submit', Label: 'Submit claim' },
+    ];
+    // DA's source for a workbook with one tab
+    const single = () => ({
+      total: 4, limit: 4, offset: 0, data: rows(), ':sheetname': 'data', ':type': 'sheet',
+    });
+    const workbook = (extra = {}) => ({
+      default: { total: 4, data: rows() },
+      'submit-action-workflow': { total: 1, data: [{ Id: '1', AutomationId: 'auto_claims_fnol' }] },
+      ':names': ['default', 'submit-action-workflow'],
+      ':version': 3,
+      ':type': 'multi-sheet',
+      ...extra,
+    });
+
+    it('reads the fields and the automation of a sheet form', () => {
+      const form = readSheetForm(workbook());
+      assert.equal(form.tab, 'default');
+      assert.deepEqual(form.fields.map((f) => [f.name, f.fieldType]), [
+        ['fullName', 'text-input'], ['description', 'multiline-input'], ['photos', 'file-input'],
+      ]);
+      assert.equal(form.automationId, 'auto_claims_fnol');
+      assert.equal(readSheetForm(single()).automationId, null);
+      const review = workbook({ 'submit-action-workflow': { data: [{ Id: '1', ResumeOnly: 'x' }] } });
+      assert.equal(readSheetForm(review).resumeOnly, true);
+    });
+
+    it('is not a form without Name and Type columns', () => {
+      assert.equal(readSheetForm({ data: [{ Key: 'a', Text: 'b' }], ':type': 'sheet' }), null);
+      assert.equal(readSheetForm({ adaptiveform: '0.10.0', items: [] }), null);
+    });
+
+    it('adds the workflow tab to a single-sheet form, as the default tab', () => {
+      const source = { ...single(), ':private': { 'private-notes': { data: [] } } };
+      const updated = writeSheetWorkflow(source, 'auto_new', { action: ACTION });
+      assert.deepEqual(updated[':names'], ['default', 'submit-action-workflow']);
+      assert.equal(updated[':type'], 'multi-sheet');
+      assert.deepEqual(updated['submit-action-workflow'].data, [{ Id: '1', AutomationId: 'auto_new' }]);
+      assert.equal(updated.default.data[3].Action, ACTION, 'the submit row points at the workbook');
+      assert.equal(updated.default.data[0].Action, '');
+      assert.deepEqual(updated[':private'], source[':private']);
+      assert.equal(updated.default[':sheetname'], undefined);
+      assert.equal(source.data[3].Action, undefined, 'the source is not changed');
+    });
+
+    it('replaces the automation of a workbook and keeps its other tabs and the Action', () => {
+      const source = workbook({ 'submit-action-email': { data: [{ To: 'a@b.c' }] } });
+      source[':names'].push('submit-action-email');
+      source.default.data[3].Action = '/forms/claim-sheet.json';
+      const updated = writeSheetWorkflow(source, 'auto_other', { action: ACTION });
+      assert.deepEqual(updated[':names'], ['default', 'submit-action-workflow', 'submit-action-email']);
+      assert.equal(updated['submit-action-workflow'].data[0].AutomationId, 'auto_other');
+      assert.equal(updated.default.data[3].Action, '/forms/claim-sheet.json');
+      assert.deepEqual(updated['submit-action-email'], source['submit-action-email']);
+    });
+
+    it('refuses sheets that aren\'t forms, send to another spreadsheet or have no default tab', () => {
+      assert.throws(() => writeSheetWorkflow({ data: [{ Key: 'a' }], ':type': 'sheet' }, 'a', { action: ACTION }), /isn't a form/);
+      const external = single();
+      external.data[3].Action = 'https://adobe.sharepoint.com/sites/x/claims.xlsx';
+      assert.throws(() => writeSheetWorkflow(external, 'a', { action: ACTION }), /SharePoint or Google/);
+      const renamed = workbook();
+      renamed.fields = renamed.default;
+      delete renamed.default;
+      renamed[':names'] = ['fields', 'submit-action-workflow'];
+      assert.throws(() => writeSheetWorkflow(renamed, 'a', { action: ACTION }), /Name the form's tab "default"/);
+      const noSubmit = single();
+      noSubmit.data.pop();
+      assert.throws(() => writeSheetWorkflow(noSubmit, 'a', { action: ACTION }), /no submit button/);
     });
   });
 });

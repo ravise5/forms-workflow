@@ -46,7 +46,7 @@
     "@adobe/helix-shared-wrap": "2.0.2",
     "@adobe/helix-status": "10.1.2",
     "@adobe/helix-universal-logger": "2.0.17",
-    "@aemformssubmission/aem-forms-submissionconfig-reader": "1.7.0-workflow.1",
+    "@aemformssubmission/aem-forms-submissionconfig-reader": "1.7.0-workflow.2",
     "@aws-sdk/client-secrets-manager": "^3.700.0",
     "@forms-workflow/runtime": "file:../../packages/workflow-runtime",
     "busboy": "^1.6.0"

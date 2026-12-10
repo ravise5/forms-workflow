@@ -113,3 +113,116 @@ export function pagesRef(hostname, meta) {
   const [, ref] = /^([a-z0-9-]+?)--[a-z0-9-]+--[a-z0-9-]+\.aem\.(?:page|live)$/i.exec(hostname || '') || [];
   return ref || meta || 'main';
 }
+
+/*
+ * DA sheet forms: a workbook whose form tab lists the fields (Name, Type, Label, … as the form
+ * block's document-based forms read them) and whose `submit-action-workflow` tab names the
+ * automation (`Id | AutomationId`), which FSS reads. AEM delivers the `default` tab as the form
+ * (`/forms/x.json`) and the other tabs only on request (`?sheet=submit-action-workflow`).
+ */
+export const FORM_SHEET = 'default';
+export const WORKFLOW_SHEET = 'submit-action-workflow';
+
+const SHEET_FIELD_TYPES = {
+  text: 'text-input',
+  number: 'number-input',
+  file: 'file-input',
+  select: 'drop-down',
+  textarea: 'multiline-input',
+  'text-area': 'multiline-input',
+  date: 'date-input',
+  tel: 'telephone-input',
+  radio: 'radio-group',
+};
+const SHEET_NON_DATA_TYPES = ['submit', 'reset', 'button', 'plain-text', 'plaintext', 'fieldset'];
+// a sheet form's submit row pointing here submits to that spreadsheet, not through its tabs
+const EXTERNAL_SUBMIT_SHEET = /sharepoint\.com|1drv\.ms|docs\.google\.com/;
+const YES = /^(true|yes|y|x|1)$/i;
+
+const rowType = (row) => String(row?.Type ?? row?.type ?? '').trim().toLowerCase();
+const isFieldRows = (rows) => Array.isArray(rows) && rows.some((row) => row?.Name && rowType(row));
+
+function sheetTabs(json) {
+  if (json?.[':type'] === 'multi-sheet') return (json[':names'] || []).map((name) => [name, json[name]]);
+  if (Array.isArray(json?.data)) return [[json[':sheetname'] || 'data', json]];
+  return [];
+}
+
+/** The tab holding a sheet form's fields: `default`, else the first tab with Name and Type. */
+export function sheetFormTab(json) {
+  const candidates = sheetTabs(json).filter(([name, sheet]) => !name.startsWith('submit-action-')
+    && !name.startsWith('private-') && isFieldRows(sheet?.data));
+  return (candidates.find(([name]) => name === FORM_SHEET) || candidates[0] || [])[0] || null;
+}
+
+/**
+ * A DA sheet as a form: its fields (for the wizard's field mapping) and its workflow, or null
+ * when the sheet isn't a form (no tab with Name and Type columns).
+ * @param {Object} json - The sheet's DA source (single or multi-sheet)
+ */
+export function readSheetForm(json) {
+  const tab = sheetFormTab(json);
+  if (!tab) return null;
+  const rows = (json[':type'] === 'multi-sheet' ? json[tab] : json).data;
+  const fields = rows.filter((row) => row?.Name && !SHEET_NON_DATA_TYPES.includes(rowType(row)))
+    .map((row) => ({
+      name: row.Name,
+      label: row.Label || row.Name,
+      fieldType: SHEET_FIELD_TYPES[rowType(row)] || rowType(row) || 'text-input',
+    }));
+  const submit = rows.find((row) => rowType(row) === 'submit');
+  const workflow = json[':type'] === 'multi-sheet' ? json[WORKFLOW_SHEET]?.data?.[0] : null;
+  return {
+    tab,
+    fields,
+    action: submit?.Action || '',
+    automationId: String(workflow?.AutomationId ?? '').trim() || null,
+    resumeOnly: YES.test(String(workflow?.ResumeOnly ?? '').trim()),
+  };
+}
+
+/**
+ * The DA sheet with its automation set: the `submit-action-workflow` tab (one row), and the
+ * submit row's Action pointing at the workbook so FSS reads that tab. A single-sheet workbook
+ * gets its form tab named `default`, which AEM keeps delivering as the form.
+ * @param {Object} json - The sheet's DA source
+ * @param {string} automationId
+ * @param {Object} options
+ * @param {string} options.action - The workbook's URL, for a submit row without an Action
+ * @returns {Object} the new DA source (multi-sheet)
+ * @throws {Error} for a sheet that isn't a form, or one that submits to another spreadsheet
+ */
+export function writeSheetWorkflow(json, automationId, { action }) {
+  const tab = sheetFormTab(json);
+  if (!tab) throw new Error('This sheet isn\'t a form: no tab has Name and Type columns');
+  let workbook;
+  if (json[':type'] === 'multi-sheet') {
+    if (tab !== FORM_SHEET) {
+      throw new Error(`Name the form's tab "${FORM_SHEET}" first: AEM delivers that tab as the form when the workbook has several`);
+    }
+    workbook = structuredClone(json);
+  } else {
+    const {
+      ':sheetname': ignored, ':type': type, ':private': hidden, ...sheet
+    } = structuredClone(json);
+    workbook = {
+      [FORM_SHEET]: sheet, ':names': [FORM_SHEET], ':version': 3, ':type': 'multi-sheet',
+    };
+    if (hidden) workbook[':private'] = hidden;
+  }
+  const form = workbook[FORM_SHEET];
+  const submitIndex = form.data.findIndex((row) => rowType(row) === 'submit');
+  if (submitIndex < 0) throw new Error('The form has no submit button (a row whose Type is submit)');
+  const submitAction = form.data[submitIndex].Action;
+  if (submitAction && EXTERNAL_SUBMIT_SHEET.test(submitAction)) {
+    throw new Error('The form submits to a SharePoint or Google spreadsheet (its submit row\'s Action); clear that Action to use an automation');
+  }
+  if (!submitAction) {
+    form.data = form.data.map((row, index) => ({ ...row, Action: index === submitIndex ? action : (row.Action ?? '') }));
+  }
+  workbook[WORKFLOW_SHEET] = {
+    total: 1, limit: 1, offset: 0, data: [{ Id: '1', AutomationId: automationId }],
+  };
+  if (!workbook[':names'].includes(WORKFLOW_SHEET)) workbook[':names'] = [...workbook[':names'], WORKFLOW_SHEET];
+  return workbook;
+}

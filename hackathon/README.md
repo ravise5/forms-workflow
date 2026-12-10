@@ -17,7 +17,7 @@ the demo), and agent steps use their tools. APIs with no MCP server (the insurer
 Everything runs locally with mock data. No secrets are committed; `.env` is generated locally.
 Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-labeling).
 
-**Contents**: [Ways to run](#ways-to-run) · [Overview: architecture, decisions, AWS status](#overview-architecture-decisions-and-aws-status) · [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Test the full flow locally](#test-the-full-flow-locally) · [Local end-to-end with Verdaccio](#local-end-to-end-with-verdaccio-per-create-submission-processor) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
+**Contents**: [Ways to run](#ways-to-run) · [Overview: architecture, decisions, AWS status](#overview-architecture-decisions-and-aws-status) · [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Authoring workflow forms in DA](#authoring-workflow-forms-in-da) · [Test the full flow locally](#test-the-full-flow-locally) · [Local end-to-end with Verdaccio](#local-end-to-end-with-verdaccio-per-create-submission-processor) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
 
 **Quick start**: `cd hackathon && npm start` (Node 22+), open the printed app link and follow the
 [Demo walkthrough](#demo-walkthrough). On the Forms dev account: `npm run local:aws -- --seed` and
@@ -44,7 +44,7 @@ works in the first two; the third is the target and isn't deployed yet.
 | **Connection credentials** | `.data/`, encrypted with `SECRETS_MASTER_KEY` | Dev Secrets Manager, one secret per connection | Same |
 | **LLM** | Bedrock, with the key in `.env` (rules without one) | Bedrock, with the key in the dev service and API secrets | Same |
 | **Mock apps, Acme Fraud Check** | `:8792`, `:8791` | `:3104`, `:3105` | [Demo services Lambdas](#aws-demo-services-mocks-and-acme-fraud-check) |
-| **Forms** | `localhost:3001/hackathon/demo/…`, or the DA forms in gateway mode | The DA forms on aem.page in FSS mode | The DA forms on aem.page and aem.live |
+| **Forms** | `localhost:3001/hackathon/demo/…`, or the DA forms in gateway mode | The DA forms on aem.page in FSS mode (documents or [sheets](#authoring-workflow-forms-in-da)) | The DA forms on aem.page and aem.live |
 | **App** | `localhost:3001`, or Experience Workspace `?ref=local` | Experience Workspace `?ref=local` or `localhost:3107`, pointed at `:3103` | Experience Workspace, pointed at the API Lambda |
 | **Checked by** | `npm run smoke`, `smoke:browser`, `smoke:ew` | `npm run smoke:local-aws` | Not yet |
 
@@ -124,7 +124,7 @@ flowchart LR
 |---|---|---|
 | Form block, **FSS mode** | Browser: the DA forms on `agentic-forms--forms-workflow--ravise5.aem.page` | Page metadata `workflow-submit=fss`, `workflow-collector` and `workflow-gateway` (`npm run da:seed -- --mode fss`). Posts like any FSS form; the tracker reads the API ([details](#form-block-workflow-submit-status-tracker-resume)) |
 | Local edge `:3100` | Laptop, in process | Stands in for the Forms Fastly service with the `workflow` change: decodes the base64 path, takes the host from `x-adobe-form-hostname` (else Referer), answers CORS and Private Network Access preflights for da.live, `*.aem.page`, `*.aem.live` and localhost, exposes `x-message-id`. It also drops the form's FSS cache entry, so a form Activate just bound is read again (FSS caches it for 4 hours) |
-| Collector `:3106` | Laptop, its dev server | `aem-forms-collector`, garage-week branch plus the attachments patch, with the shared library `1.7.0-workflow.1`. Reads the form on a cache miss, stores files in S3, publishes to SNS |
+| Collector `:3106` | Laptop, its dev server | `aem-forms-collector`, garage-week branch plus the attachments patch, with the shared library `1.7.0-workflow.2`. Reads the form (adaptive form or DA sheet) on a cache miss, stores files in S3, publishes to SNS |
 | Workflow service `:3101` | Laptop, the consumer template's dev server | The runtime Lambda's code. A loop posts `{"source":"aws.events"}` continuously (one message per call, 10-second long poll, back-off on errors) in place of the event source mapping |
 | Workflow API `:3103` | Laptop, in process | The API Lambda's code: the app's admin API (IMS sign-in, or the dev token), status and review prefill. Test runs go to `:3101` over HTTP instead of a Lambda invocation |
 | Mock apps `:3104`, Acme Fraud Check `:3105` | Laptop | What the workflow's tools call. Localhost targets are allowed on these dev servers only |
@@ -143,7 +143,7 @@ reads credentials when a service starts: restart `local:aws` after renewing KLAM
 **What Verdaccio is for.** The collector and the workflow service depend on
 `@aemformssubmission/aem-forms-submissionconfig-reader` with the `workflow` submit type. That's our
 patch, not yet released by the FSS team, and we can't publish to Artifactory. Verdaccio is a local
-npm registry (`:4873`) that serves the patched build `1.7.0-workflow.1` to `npm install`. It's
+npm registry (`:4873`) that serves the patched build `1.7.0-workflow.2` to `npm install`. It's
 **install-time only**: nothing calls it at run time, and `local:aws` starts it only when a package
 is missing, then stops it. Once the FSS team publishes a build with `workflow`, pin that and
 Verdaccio isn't needed ([details](#local-end-to-end-with-verdaccio-per-create-submission-processor)).
@@ -347,7 +347,7 @@ create roles):
    those repositories are private), on the FSS team's garage-week branches; their review and
    release are pending:
    - shared library: `workflow` type and validator, additive so it also applies to the latest
-     garage build;
+     garage build; DA sheet forms (`submit-action-workflow` tab, builder and row validation);
    - collector: workflow submissions' files go to S3 (`uploads/…`) and the message references them;
    - edge: `workflow` in the supported types, multipart submissions, `x-message-id` readable by the
      browser, and a `/adobe/forms/af/workflow/*` route to the API Lambda;
@@ -408,6 +408,18 @@ Paths are relative to `hackathon/`; paths starting with `../` are relative to th
   `GET {gateway}/resume/{token}`, fills the form and submits it as a resumed submission. Forms with
   `"resumeOnly": true` (the review form) refuse to open without a token. Invalid, used and expired
   links are explained to the user.
+- **DA sheet forms** (document-based): a sheet form whose submit row's `Action` isn't a SharePoint
+  or Google spreadsheet may keep its submit configuration in its own workbook. The block then reads
+  `{form}.json?sheet=submit-action-workflow`. With a row there (`AutomationId`, or `ResumeOnly`),
+  the form is a workflow form:
+  - same submit modes, tracker and resume as above;
+  - it submits multipart with its files: `data` holds the fields, each file field as
+    `[{name, size, mediaType}]`, and one part per file is named `/{field}/{fileName}` (the
+    boilerplate's sheet submit sends JSON without files);
+  - review links prefill its rows' values; in FSS mode it adds a hidden `resumeToken` row.
+
+  Other sheet forms are unchanged, and only DA-configured ones cost the extra request. How to
+  author them: [Authoring workflow forms in DA](#authoring-workflow-forms-in-da).
 - **FSS mode** (page metadata `workflow-submit=fss`): the form posts like any Forms Submission
   Service form, to `{workflow-collector}submit/{base64(formPath)}` (default
   `https://forms.adobe.com/adobe/forms/af/`), multipart with the files. FSS answers 201 with the
@@ -569,17 +581,27 @@ The app runs inside Experience Workspace at `https://da.live/app/{org}/{site}/to
 - **Sign-in**: the gateway accepts the da.live IMS token ([how](#ims-sign-in)); a rejection shows
   the gateway's reasons (client, expiry, email domain, IMS answer, never the token) and offers the
   gateway's admin token instead, for that tab (DA calls keep the IMS token).
-- **Forms in DA**: documents under `/forms` whose `form` block holds the adaptive form JSON as code
-  (`<pre><code>`), which the form block renders like a Universal Editor embed. The wizard lists
-  them (and `.json` files that are adaptive forms; sheets aren't listed) (`admin.da.live/list` and `/source`); **Activate** writes
-  `fd:submit.workflow.automationId` into the embedded JSON (`PUT /source`, multipart `data`,
-  `text/html`), keeps the rest of the document, and previews the page through
-  `admin.hlx.page/preview/{org}/{site}/main/{path}` (both `Authorization` and
-  `x-content-source-authorization`). **Open the form** links to
-  `https://{EW_PAGES_REF}--{site}--{org}.aem.page/forms/claim`.
+- **Forms in DA**, two kinds ([compared](#authoring-workflow-forms-in-da)). The wizard lists both
+  from `admin.da.live/list` and `/source`:
+  - **Documents** under `/forms` whose `form` block holds the adaptive form JSON as code
+    (`<pre><code>`), which the form block renders like a Universal Editor embed. `.json` files
+    that are adaptive forms are listed too. **Activate** writes `fd:submit.workflow.automationId`
+    into the embedded JSON (`PUT /source`, multipart `data`, `text/html`) and keeps the rest of
+    the document.
+  - **Sheets**: a tab with Name and Type columns (badge "Sheet"). Fields come from its rows (Type
+    `file` → `file-input`, `textarea` → `multiline-input`, …). **Activate** writes the
+    `submit-action-workflow` tab (`Id | AutomationId`) and points the submit row's `Action` at the
+    workbook if it has none. A single-tab sheet gets its tab named `default`. The app refuses:
+    sheets that aren't forms; forms whose submit row sends to a SharePoint or Google spreadsheet;
+    and workbooks whose form tab isn't `default`.
+  - Both are then previewed through `admin.hlx.page/preview/{org}/{site}/main/{path}` (both
+    `Authorization` and `x-content-source-authorization`).
+  - **Open the form** links to `https://{EW_PAGES_REF}--{site}--{org}.aem.page/forms/claim`, or for
+    a sheet `{name}-page` next to it, when it exists.
 - **Demo forms**: `npm run da:seed -- --site {org}/{site}` creates `/forms/claim` and
   `/forms/review` from `demo/forms/*.json`, with page metadata `workflow-gateway`, then previews
-  them. It asks for your IMS token and never stores it.
+  them. `--sheet` also creates `/forms/claim-sheet` and `/forms/claim-sheet-page`
+  ([layout](#authoring-workflow-forms-in-da)). It asks for your IMS token and never stores it.
 - **Caveat**: Adaptive Forms authoring in DA isn't supported by AEM Forms; the supported path is
   Universal Editor plus the embed. Editing these documents in the DA editor can break the JSON.
 - **Real or mocked**: the app, gateway, IMS check and DA calls are real code. Tested against local
@@ -1279,8 +1301,8 @@ changes, results contract, settings, infrastructure, dependencies, DoD status, d
 DynamoDB and Secrets Manager, the form's submit configuration stubbed), and **end to end against
 the dev resources** with the collector and this consumer running locally
 ([steps](#local-end-to-end-with-verdaccio-per-create-submission-processor)). Not deployed. The
-shared library is `1.7.0-workflow.1` from a local Verdaccio registry (garage.11 + the `workflow`
-type) until the FSS team publishes a build with it.
+shared library is `1.7.0-workflow.2` from a local Verdaccio registry (garage.11 + the `workflow`
+type, adaptive forms and DA sheets) until the FSS team publishes a build with it.
 
 **Try it**:
 
@@ -1494,6 +1516,32 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### DA sheet forms (checkpoint, 2026-12-10)
+
+- Workflow forms can be DA sheets ([authoring, A vs B](#authoring-workflow-forms-in-da)): a form
+  tab `default` plus a `submit-action-workflow` tab (`Id | AutomationId`, or `ResumeOnly`).
+  Embedded-JSON forms keep working.
+- Shared library (both patches, a second commit each):
+  - `workflowConfigurationBuilder` in the DA-sheet builder map, and
+    `WorkflowValidator.validate()` for the rows;
+  - `config.workflow` has the same `[{automationId}]` shape as for adaptive forms;
+  - published as `1.7.0-workflow.2` to the local Verdaccio; the workflow service and `local:aws`
+    pin it.
+- Collector patch: a test for a DA sheet workflow form on a cache miss.
+- Form block:
+  - a sheet form whose submit row's Action isn't a SharePoint or Google sheet reads
+    `?sheet=submit-action-workflow`;
+  - with a row there, it uses the workflow action (FSS or gateway mode), submits multipart with
+    its files, and supports review links (prefill, hidden `resumeToken` in FSS mode).
+- App:
+  - lists DA sheet forms (badge "Sheet", fields from the rows);
+  - Activate writes the `submit-action-workflow` tab and previews the sheet;
+  - sheets that aren't forms, or that send to another spreadsheet, are refused.
+- `da:seed --sheet`: `/forms/claim-sheet` and its page `/forms/claim-sheet-page`.
+- `auto_claims_fnol` allows `/forms/claim-sheet`.
+- Workflow service: a test for a sheet form's flat data and its photos.
+- `smoke:ew` activates the sheet form; `smoke:local-aws -- --sheet` submits it.
 
 ### Local + dev AWS in the browser (checkpoint, 2026-12-10)
 
@@ -2022,10 +2070,10 @@ longer validate.
 | `npm test` | `hackathon/aws/forms-workflow-api/` | The AWS workflow API: IMS sign-in, connections into Secrets Manager, an automation tested (the workflow Lambda invocation) and activated (DynamoDB), runs, status and prefill, CORS and sites, both entry points (buffered and streaming); then the coverage gate | `npm install` there |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
-| `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s documents, IMS sign-in, the site in the header, DA forms in the wizard, Activate writing the automation id into the DA document and previewing it, the form block rendering the document as aem.page delivers it, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
-| `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; Maya's claim on the real DA form on aem.page through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link, prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--metadata`, `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
+| `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s documents and sheet form, IMS sign-in, the site in the header, DA forms and sheet forms in the wizard, Activate writing the automation id into the DA document and the sheet's `submit-action-workflow` tab and previewing them, the form block rendering the document as aem.page delivers it, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
+| `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; Maya's claim on the real DA form on aem.page (or the DA sheet form with `--sheet`) through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link, prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--sheet`, `--metadata`, `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
-| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents), plus the rest of the boilerplate | Root `npm install` |
+| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
 
@@ -2334,6 +2382,65 @@ documents live on the site and in DA.
 - The previewed `/forms/claim` renders on the `agentic-forms` branch and submits to the gateway.
 - The `apps` sheet rows show the app on the Apps page.
 
+## Authoring workflow forms in DA
+
+A workflow form names an automation. Everything else (steps, connections, credentials) lives in
+the workflow service. Two ways to author the form in DA work with the same form block, app,
+collector and workflow service:
+
+| | A. DA sheet (`submit-action-workflow` tab) | B. Document with the form JSON embedded |
+|---|---|---|
+| **Authored in** | The DA sheet editor: one row per field | Universal Editor, then pasted into a DA document's form block as code (or `npm run da:seed`) |
+| **The automation** | Tab `submit-action-workflow`: `Id \| AutomationId` | `fd:submit: {actionName: "workflow", workflow: {automationId}}` |
+| **Review form** | `Id \| ResumeOnly` (`x`) | `workflow: {resumeOnly: true}` |
+| **What FSS reads** | The form's `.json`: the submit row's `Action` points at the workbook, so the collector reads `?sheet=submit-action-workflow` (shared library 0002) | The form block's JSON in the page's HTML (shared library 0001) |
+| **Form features** | The boilerplate's document-based forms: fields, fieldsets, simple rules (Value and Visible expressions) | Full adaptive forms: rules, repeatable panels, custom components, status labels |
+| **Status labels** | Defaults (Received, Processing, In review, Completed) | `statusLabels` |
+| **Activate in the app** | Writes the `submit-action-workflow` tab | Writes `fd:submit` into the embedded JSON |
+| **Demo** | `/forms/claim-sheet` and its page `/forms/claim-sheet-page` (`da:seed --sheet`) | `/forms/claim`, `/forms/review` |
+
+**A: the sheet form**, `/forms/claim-sheet`, as `npm run da:seed -- --sheet` creates it. Tab
+`default`, the fields:
+
+| Name | Type | Label | Placeholder | Mandatory | Accept | Value | Action |
+|---|---|---|---|---|---|---|---|
+| fullName | text | Full name | | x | | | |
+| email | email | Email | | x | | | |
+| policyNumber | text | Policy number | P-88231 | x | | | |
+| incidentDate | date | Date of the incident | | x | | | |
+| description | textarea | What happened? | | x | | | |
+| photos | file | Photos of the damage | | | image/* | | |
+| submit | submit | Submit claim | | | | Thanks, we've received your claim. … | `https://{ref}--{site}--{org}.aem.page/forms/claim-sheet.json` |
+
+Tab `submit-action-workflow`:
+
+| Id | AutomationId |
+|---|---|
+| 1 | auto_claims_fnol |
+
+The page `/forms/claim-sheet-page` has a form block whose only cell links to
+`/forms/claim-sheet.json`, plus the page metadata of the submit mode (`workflow-submit`, …).
+
+How these names were chosen, checked against AEM's delivery and the FSS team's DA test forms:
+- **Form tab `default`**: AEM delivers it as the form at `/forms/claim-sheet.json` (single sheet),
+  so the form block and the collector read it without `?sheet=`. With another name and more than
+  one tab, the `.json` is multi-sheet, which the form block doesn't read (the collector would need
+  `?sheet=` on the submit URL).
+- **Config tab `submit-action-workflow`**: AEM serves it only on request,
+  `?sheet=submit-action-workflow`. The collector asks for every `submit-action-*` type.
+- **The submit row's `Action`**: any URL that isn't a SharePoint or Google spreadsheet sends the
+  collector to the workbook's own tabs. The FSS team's forms use the workbook's URL.
+- The shared library accepts only `Id`, `AutomationId` and `ResumeOnly`, exactly one row, and an
+  automation unless `ResumeOnly`.
+- Several `submit-action-*` tabs (e.g. workflow and email) run every type, like other FSS forms.
+
+**B: the document**, `/forms/claim`: a form block whose cell is `<pre><code>{the adaptive form
+JSON}</code></pre>`. See [Run in Experience Workspace](#run-in-experience-workspace).
+
+The review form stays B in the demo: its prefill uses adaptive form features (read-only fields, a
+photo link, the AI assessment). A sheet review form (`ResumeOnly`) works too. Its rows are
+prefilled by name, and in FSS mode a hidden `resumeToken` row carries the token.
+
 ## Test the full flow locally
 
 The whole demo in a browser on the [local + dev AWS setup](#2-local--dev-aws-npm-run-localaws):
@@ -2347,7 +2454,7 @@ SNS, SQS, DynamoDB, S3, Secrets Manager and Bedrock in the Forms dev account. No
 2. **The patched collector**: a checkout of `aem-forms-collector` on `garageweek/2026-dec` with the
    workflow attachments patch. The patch isn't in this public repository: ask the team. In
    `hackathon/.env`, set `FSS_COLLECTOR_DIR=/path/to/aem-forms-collector`.
-3. **The shared library in Verdaccio**: `1.7.0-workflow.1` published once to the local registry
+3. **The shared library in Verdaccio**: `1.7.0-workflow.2` published once to the local registry
    ([steps 1 and 2](#local-end-to-end-with-verdaccio-per-create-submission-processor)). `local:aws`
    installs it into the collector and the workflow service when they don't have it.
 4. **The DA forms**: `/forms/claim` and `/forms/review` exist (`npm run da:seed -- --site
@@ -2449,6 +2556,27 @@ SNS, SQS, DynamoDB, S3, Secrets Manager and Bedrock in the Forms dev account. No
     table, the FSS cache entries and uploaded files. Connection secrets are scheduled for deletion
     (recoverable for 7 days). Ctrl+C stops `local:aws`.
 
+### The same with the sheet form
+
+Same stack, same automation (`auto_claims_fnol`), and the review stays the document form:
+
+1. Create the sheet form and its page, in FSS mode (asks for your DA token):
+
+   ```bash
+   npm run da:seed -- --site ravise5/forms-workflow --mode fss --sheet
+   ```
+
+2. Optional, in the app: **New automation** › the card **claim-sheet** (badge "Sheet") › Generate
+   › **Activate**. That rewrites the `submit-action-workflow` tab with the new automation's id and
+   previews the sheet. Open `/forms/claim-sheet` in DA to see it.
+3. Maya: `https://agentic-forms--forms-workflow--ravise5.aem.page/forms/claim-sheet-page`. Fill in,
+   add a photo, submit. The form posts multipart to the local edge. The collector misses its
+   cache, reads `/forms/claim-sheet.json` and its `submit-action-workflow` tab, stores the photo and
+   routes to `workflow`.
+4. Then as steps 7 to 9: the run, the review link, Approved.
+
+Automated: `npm run smoke:local-aws -- --sheet`.
+
 **Automated**: with `npm run local:aws -- --seed` running, `npm run smoke:local-aws` runs steps
 3 to 9 in headless Chromium and deletes what it created:
 - the app in local mode with the dev token;
@@ -2456,6 +2584,7 @@ SNS, SQS, DynamoDB, S3, Secrets Manager and Bedrock in the Forms dev account. No
 - Maya, Ana and the Runs view on the real aem.page forms.
 
 Options:
+- `--sheet`: Maya uses the DA sheet form (`/forms/claim-sheet-page`; `da:seed --sheet` first);
 - `--metadata`: use the DA forms' metadata instead of the query;
 - `--local-code`: serve this checkout's `workflow.js` and `submit.js` to the pages;
 - `--keep`: keep what it created;
@@ -2469,6 +2598,9 @@ Options:
 - The Platform › Gateway switch inside the real da.live frame.
 - Generate in the app's UI on the local API. It was checked over the API with Bedrock and in the
   UI against the laptop gateway.
+- `da:seed --sheet` in the real DA, and how AEM delivers our workbook: a form tab `default` as
+  the form, and `submit-action-workflow` on request. This was checked against the FSS team's DA
+  forms and in tests with stand-ins, not yet on our own sheet.
 
 **If something's off**:
 - "Can't read the service settings from Secrets Manager": the KLAM session expired. Renew it and
@@ -2494,7 +2626,7 @@ DA claim form (aem.page) ─► local collector :3100 ─► dev SNS form-submis
 |---|---|
 | DA claim and review forms on `agentic-forms--forms-workflow--ravise5.aem.page` (`npm run da:seed`) | Real |
 | Collector (FSS `aem-forms-collector`, garage-week branch + the attachments patch) | Real code, **run locally** (dev server) |
-| Shared library with the `workflow` type | `1.7.0-workflow.1` from a **local Verdaccio** |
+| Shared library with the `workflow` type | `1.7.0-workflow.1` from a **local Verdaccio** (now `1.7.0-workflow.2`, with DA sheets) |
 | SNS topic, the SNS filter subscription, the workflow queue and DLQ, the FSS cache table, the three workflow tables, the attachments bucket, the service secret | Real dev resources; nothing created |
 | Consumer (`aws/forms-workflow-service`) | Real code, **run locally** (dev server), polled with `{"source":"aws.events"}` instead of the event source mapping |
 | Damage estimate | Real: Bedrock (Claude), the key from the service secret |
@@ -2527,6 +2659,12 @@ The `create-submission-processor` skill of the consumer template, on branch
   point at Artifactory, so a plain `npm publish --registry …` could publish there.
 - The skill's validator template imports `BaseValidator`; the library's class is `baseValidator`.
 - The skill's step 5 (custom validation) is the `automationId`/`resumeOnly` check.
+- **DA sheets** (a second commit, like the webhook type's `03ceddb`):
+  - `workflowConfigurationBuilder` in `SpreadsheetSubmissionUtil`'s builder map turns
+    `submit-action-workflow` rows into `{automationId}` or `{resumeOnly: true}`, so `config.workflow`
+    has the same shape as for adaptive forms;
+  - `WorkflowValidator.validate()` checks the rows;
+  - published as `1.7.0-workflow.2` ([authoring](#authoring-workflow-forms-in-da)).
 
 ### 2. Verdaccio and the package
 
@@ -2539,10 +2677,10 @@ curl -s -X PUT -H 'content-type: application/json' -d "{\"name\":\"local-publish
   http://127.0.0.1:4873/-/user/org.couchdb.user:local-publisher \
   | node -e "process.stdin.on('data',d=>console.log('//localhost:4873/:_authToken='+JSON.parse(d).token))" > "$PUBLISH_RC"
 unset PW
-# in the aem-forms-shared checkout with the change, version 1.7.0-workflow.1:
+# in the aem-forms-shared checkout with the change (the version in its package.json):
 npm publish -w packages/aem-forms-submissionconfig-reader --userconfig "$PUBLISH_RC" \
   --registry http://localhost:4873 --@aemformssubmission:registry=http://localhost:4873 --tag workflow
-npm view @aemformssubmission/aem-forms-submissionconfig-reader@1.7.0-workflow.1 version --registry http://localhost:4873
+npm view @aemformssubmission/aem-forms-submissionconfig-reader versions --registry http://localhost:4873
 ```
 
 ### 3. The collector, locally
@@ -2550,7 +2688,7 @@ npm view @aemformssubmission/aem-forms-submissionconfig-reader@1.7.0-workflow.1 
 ```bash
 cd <aem-forms-collector checkout: garageweek/2026-dec + the attachments patch>
 echo '@aemformssubmission:registry=http://localhost:4873/' > .npmrc && echo .npmrc >> .git/info/exclude
-npm install -E @aemformssubmission/aem-forms-submissionconfig-reader@1.7.0-workflow.1
+npm install -E @aemformssubmission/aem-forms-submissionconfig-reader@1.7.0-workflow.2
 export AWS_REGION=ap-south-1; ACCT=$(aws sts get-caller-identity --query Account --output text)
 AWS_FORMS_SNS_TOPIC=arn:aws:sns:ap-south-1:$ACCT:form-submission.fifo \
 FORMS_SOURCE_LOCATION_CACHE=forms-source-location-cache \

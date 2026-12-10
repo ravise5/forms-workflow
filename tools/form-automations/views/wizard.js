@@ -96,7 +96,13 @@ async function chooseForm(app, state, go) {
     h('div', { class: 'fa-grid' }, forms.map((form) => h(
       'article',
       { class: 'fa-card', dataset: { form: form.path } },
-      h('header', { class: 'fa-card-head' }, h('h3', {}, form.title), form.resumeOnly ? badge('Review form', 'neutral', 'Opened from review links only') : null),
+      h(
+        'header',
+        { class: 'fa-card-head' },
+        h('h3', {}, form.title),
+        form.kind === 'sheet' ? badge('Sheet', 'neutral', 'A DA sheet form: Activate sets its submit-action-workflow tab') : null,
+        form.resumeOnly ? badge('Review form', 'neutral', 'Opened from review links only') : null,
+      ),
       h('p', {}, h('code', {}, form.path)),
       definitionList([
         ['Fields', form.fields.map((f) => f.label).join(', ')],

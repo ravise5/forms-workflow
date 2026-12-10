@@ -321,6 +321,25 @@ function isDocumentBasedForm(formDef) {
   return formDef?.[':type'] === 'sheet' && formDef?.data;
 }
 
+// where FSS reads a sheet form's submit configuration from another spreadsheet
+const EXTERNAL_SUBMIT_SHEET = /sharepoint\.com|1drv\.ms|docs\.google\.com/;
+
+/**
+ * A sheet form whose submit row's Action isn't a SharePoint or Google sheet keeps its submit
+ * configuration in its own workbook (`submit-action-*` tabs, read by FSS). With a
+ * `submit-action-workflow` tab it's a workflow form.
+ */
+async function applySheetSubmitConfig(formDef, pathname) {
+  const submit = formDef.data.find((row) => String(row?.Type || row?.type || '').toLowerCase() === 'submit');
+  const action = submit?.Action || submit?.action;
+  if (!action || !pathname || EXTERNAL_SUBMIT_SHEET.test(action)) return;
+  const { readSheetWorkflowConfig } = await import('./workflow.js');
+  const workflow = await readSheetWorkflowConfig(pathname);
+  if (workflow) {
+    formDef.properties = { ...formDef.properties, 'fd:submit': { actionName: WORKFLOW_ACTION_TYPE, workflow } };
+  }
+}
+
 async function createFormForAuthoring(formDef) {
   const form = document.createElement('form');
   await generateFormRendition(formDef, form, formDef.id, (container) => {
@@ -522,6 +541,9 @@ function getFormPath(pathname) {
 }
 
 async function setupForm(formDef, { pathname, block, editMode = false } = {}) {
+  if (isDocumentBasedForm(formDef) && !editMode) {
+    await applySheetSubmitConfig(formDef, pathname);
+  }
   const submitProps = formDef?.properties?.['fd:submit'];
   const actionType = submitProps?.actionName || formDef?.properties?.actionType;
   let workflow;
@@ -546,6 +568,10 @@ async function setupForm(formDef, { pathname, block, editMode = false } = {}) {
 
   if (isDocumentBasedForm(formDef)) {
     def = new DocBasedFormToAF().transform(formDef, { block });
+    if (workflow) {
+      def.action = formDef.action;
+      def.properties['fd:submit'] = formDef.properties['fd:submit'];
+    }
     loadFormCustomStyles(def);
     form = (await createForm(def, null, 'sheet'))?.form;
     const docRuleEngine = await import('./rules-doc/index.js');

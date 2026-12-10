@@ -5,11 +5,13 @@
  *  - Local mode: the dev server's /dev-content API, a subset of the DA admin API.
  *  - Experience Workspace: the DA admin API (https://admin.da.live/list|source/{org}/{site}/…)
  *    with the user's IMS token, then a preview through https://admin.hlx.page. Forms are DA
- *    documents with the form JSON embedded in the form block (ew.js), under /forms. Tested
- *    against a stand-in for DA (scripts/fake-da.js); UE forms live in AEM instead.
+ *    documents with the form JSON embedded in the form block (ew.js), under /forms, or DA
+ *    sheets (a form tab plus a `submit-action-workflow` tab). Tested against a stand-in for DA
+ *    (scripts/fake-da.js); UE forms live in AEM instead.
  */
 import {
-  isFormDefinition, pagesRef, readFormDocument, writeFormDocument,
+  isFormDefinition, pagesRef, readFormDocument, readSheetForm, writeFormDocument,
+  writeSheetWorkflow,
 } from './ew.js';
 
 export class ApiError extends Error {
@@ -144,6 +146,20 @@ function describeForm(path, definition, pageUrl) {
   };
 }
 
+/** A DA sheet form, described like an adaptive form (`kind: 'sheet'`). */
+function describeSheetForm(path, sheet, pageUrl) {
+  return {
+    path,
+    title: path.split('/').pop().replace(/\.json$/, ''),
+    fields: sheet.fields,
+    actionName: sheet.automationId || sheet.resumeOnly ? 'workflow' : null,
+    automationId: sheet.automationId,
+    resumeOnly: sheet.resumeOnly,
+    pageUrl,
+    kind: 'sheet',
+  };
+}
+
 function setAutomation(definition, automationId) {
   const copy = structuredClone(definition);
   copy.properties ??= {};
@@ -205,8 +221,16 @@ export function createContent({
     return definition;
   }
 
-  async function getDefinition(path) {
-    return definitionOf(path, await read(path));
+  /** A form, from its source: an adaptive form (document or JSON), or a DA sheet form. */
+  function describe(path, source, pages = []) {
+    const sheet = !isDocument(path) && !isFormDefinition(source) ? readSheetForm(source) : null;
+    if (sheet) {
+      // the page showing a sheet form is a document with a form block linking to it; the app
+      // finds `{name}-page` next to it (npm run da:seed's convention)
+      const page = path.replace(/\.json$/, '-page');
+      return describeSheetForm(path, sheet, pages.includes(`${page}.html`) ? pageUrl(page) : null);
+    }
+    return describeForm(path, definitionOf(path, source), pageUrl(path));
   }
 
   /** Previews a DA page so the site serves the change (DA sites need both headers). */
@@ -228,28 +252,44 @@ export function createContent({
       if (!response.ok) throw new ApiError(response.status, { message: `Couldn't list forms in ${folder} (HTTP ${response.status})` });
       // DA lowercases paths; documents (.html) hold forms in a form block, .json files are forms
       const items = (await response.json()).filter((item) => item.ext === 'json' || (!local && item.ext === 'html'));
+      const pages = items.filter((item) => item.ext === 'html').map((item) => item.path.slice(site.length));
       const forms = await Promise.all(items.map(async (item) => {
         const path = item.path.slice(site.length);
         try {
-          return describeForm(path, await getDefinition(path), pageUrl(path));
+          return describe(path, await read(path), pages);
         } catch (e) {
-          // a page without a form, or a sheet: not a form the app can automate
+          // a page without a form, or a sheet that isn't a form: nothing the app can automate
           return null;
         }
       }));
       return forms.filter(Boolean);
     },
     async getForm(path) {
-      return describeForm(path, await getDefinition(path), pageUrl(path));
+      return describe(path, await read(path));
     },
-    /** Sets fd:submit.workflow.automationId on the form; in DA, also previews the page. */
+    /**
+     * Sets the form's automation: fd:submit.workflow.automationId, or a sheet form's
+     * `submit-action-workflow` tab. In DA, also previews the page (or the sheet).
+     */
     async bindAutomation(path, automationId) {
       const source = await read(path);
       const document = isDocument(path);
-      const updated = setAutomation(definitionOf(path, source), automationId);
-      const body = document
-        ? upload(writeFormDocument(source, updated), 'text/html', path.split('/').pop())
-        : upload(JSON.stringify(updated, null, 2), 'application/json', 'form.json');
+      const sheet = !document && !isFormDefinition(source) && readSheetForm(source);
+      let body;
+      if (sheet) {
+        let workbook;
+        try {
+          workbook = writeSheetWorkflow(source, automationId, { action: pageUrl(path) });
+        } catch (e) {
+          throw new ApiError(422, { message: e.message });
+        }
+        body = upload(JSON.stringify(workbook), 'application/json', path.split('/').pop());
+      } else {
+        const updated = setAutomation(definitionOf(path, source), automationId);
+        body = document
+          ? upload(writeFormDocument(source, updated), 'text/html', path.split('/').pop())
+          : upload(JSON.stringify(updated, null, 2), 'application/json', 'form.json');
+      }
       const response = await fetch(`${base}/source${site}${path}`, { method: 'PUT', headers: auth(), body });
       if (!response.ok) throw new ApiError(response.status, { message: `Couldn't update the form (HTTP ${response.status})` });
       if (local) return { note: 'The local form now uses this automation.' };

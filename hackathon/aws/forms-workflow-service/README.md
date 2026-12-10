@@ -131,9 +131,10 @@ aws iam attach-role-policy --role-name vega-service-role-forms-workflow-consumer
 ## Dependencies
 
 - **Shared library** (`@aemformssubmission/aem-forms-submissionconfig-reader`): pinned to
-  **`1.7.0-workflow.1`**, published only to a **local Verdaccio registry**, as the consumer
+  **`1.7.0-workflow.2`**, published only to a **local Verdaccio registry**, as the consumer
   template's `create-submission-processor` skill does: the garage-week build 1.7.0-garage.11 plus the
-  `workflow` submit type (`ProcessingConfig.WORKFLOW_SUBMISSION_TYPE`, `WorkflowValidator`).
+  `workflow` submit type (`ProcessingConfig.WORKFLOW_SUBMISSION_TYPE`, `WorkflowValidator`) and its
+  DA-sheet support (`submit-action-workflow` tab).
   `npm install` needs Verdaccio running and a git-ignored `.npmrc` here with
   `@aemformssubmission:registry=http://localhost:4873/` ([how](../../README.md#local-end-to-end-with-verdaccio-per-create-submission-processor)).
   Once the FSS team publishes a garage build with `workflow` to Artifactory, pin that and delete

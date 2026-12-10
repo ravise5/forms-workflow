@@ -111,6 +111,35 @@ describe('WorkflowSubmitProcessor', () => {
     assert.equal(data.photos, undefined, 'matched files aren\'t added again under their field');
   });
 
+  it('takes a DA sheet form\'s flat data, its photos linked to the stored files', async () => {
+    const { processor, submit } = setup();
+    // the form block's sheet submission: field values by name, file fields as {name, size, mediaType}
+    const data = {
+      __id__: 1765363200000.42,
+      fullName: 'Maya Lopez',
+      policyNumber: 'P-88231',
+      photos: [{ name: 'front.jpg', size: 3, mediaType: 'image/jpeg' }],
+    };
+    const attachments = [{
+      field: 'photos', name: 'front.jpg', contentType: 'image/jpeg', size: 3, s3Key: 'uploads/h/1',
+    }];
+    const result = await processor.process({
+      submissionConfig: { automationId: 'auto_claims_fnol' },
+      data,
+      hostname: HOST,
+      formSourceUrl: `https://${HOST}/forms/claim-sheet.json`,
+      message: { messageId: 'sqs-1', body: snsMessage({ id: 'sns-sheet', data, payload: { attachments } }) },
+    });
+    assert.equal(result.status, WorkflowSubmitProcessor.SUCCESS_STATUS);
+    const input = submit.firstCall.args[0];
+    assert.equal(input.automationId, 'auto_claims_fnol');
+    assert.equal(input.formPath, '/forms/claim-sheet.json');
+    assert.equal(input.data.fullName, 'Maya Lopez');
+    assert.deepEqual(input.data.photos, [{
+      attachmentId: 'att_1', name: 'front.jpg', contentType: 'image/jpeg', size: 3,
+    }]);
+  });
+
   it('passes review submissions (with resumeToken) on without an automation', async () => {
     const { processor, submit } = setup({ submit: sinon.stub().resolves({ outcome: 'resumed', runId: 'r1', status: 'succeeded' }) });
     const result = await run(processor, { config: { resumeOnly: true }, data: { resumeToken: 't', decision: 'approve' } });

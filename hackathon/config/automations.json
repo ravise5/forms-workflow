@@ -7,7 +7,8 @@
       "site": "insurance",
       "forms": [
         "/hackathon/demo/forms/claim",
-        "/forms/claim"
+        "/forms/claim",
+        "/forms/claim-sheet"
       ],
       "workflow": "workflows/claims-triage.json",
       "target": {

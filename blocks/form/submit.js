@@ -141,6 +141,34 @@ async function submitDocBasedForm(form, captcha) {
   }
 }
 
+async function submitWorkflowSheetForm(form, captcha) {
+  try {
+    const { payload } = constructPayload(form);
+    if (captcha) {
+      payload['g-recaptcha-response'] = await captcha.getToken();
+    }
+    const { sheetSubmissionBody } = await import('./workflow.js');
+    const response = await fetch(form.dataset.action, {
+      method: 'POST',
+      headers: { 'x-adobe-form-hostname': window?.location?.hostname },
+      body: sheetSubmissionBody(form, payload),
+    });
+    if (!response.ok) {
+      throw new Error(await response.text());
+    }
+    const text = await response.text();
+    let body = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch (err) {
+      body = null;
+    }
+    submitSuccess({ payload: { body, headers: response.headers } }, form);
+  } catch (error) {
+    submitFailure(error, form);
+  }
+}
+
 export async function handleSubmit(e, form, captcha) {
   e.preventDefault();
 
@@ -153,7 +181,9 @@ export async function handleSubmit(e, form, captcha) {
       // hide error message in case it was shown before
       form.querySelectorAll('.form-message.show').forEach((el) => el.classList.remove('show'));
 
-      if (form.dataset.source === 'sheet') {
+      if (form.dataset.source === 'sheet' && form.dataset.submitType === WORKFLOW_ACTION_TYPE) {
+        await submitWorkflowSheetForm(form, captcha);
+      } else if (form.dataset.source === 'sheet') {
         await submitDocBasedForm(form, captcha);
       }
     }

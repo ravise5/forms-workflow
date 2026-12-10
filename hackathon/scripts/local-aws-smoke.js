@@ -15,7 +15,9 @@
  *
  * FSS mode comes from the page metadata (npm run da:seed -- --mode fss) or, when the DA forms
  * aren't switched, from ?workflow-submit=fss&workflow-collector=…&gateway=… (--query, default).
- * --local-code serves blocks/form/{workflow,submit}.js from this checkout (before they're pushed).
+ * --local-code serves blocks/form/{workflow,submit,form}.js from this checkout (before they're pushed).
+ * --sheet: Maya uses the claim form as a DA sheet (/forms/claim-sheet-page, linking to the sheet
+ * /forms/claim-sheet.json with its submit-action-workflow tab; npm run da:seed -- --sheet).
  * Chrome's local network access prompt is turned off for the test browser.
  */
 /* global document */
@@ -43,6 +45,7 @@ const mocks = `http://localhost:${PORTS.mocks}`;
 const fss = argv.includes('--metadata') ? '' : `workflow-submit=fss&workflow-collector=${encodeURIComponent(`http://localhost:${PORTS.edge}/adobe/forms/af/`)}&gateway=${encodeURIComponent(api)}`;
 const withFss = (url) => (fss ? `${url}${url.includes('?') ? '&' : '?'}${fss}` : url);
 const token = process.env.ADMIN_DEV_TOKEN;
+const sheet = argv.includes('--sheet');
 const LONG = { timeout: 240000 };
 
 async function adminGet(path) {
@@ -110,7 +113,7 @@ async function appFlow(created) {
 
 async function localCode(context) {
   if (!argv.includes('--local-code')) return;
-  await context.route(/\/blocks\/form\/(workflow|submit)\.js(\?.*)?$/, (route) => {
+  await context.route(/\/blocks\/form\/(workflow|submit|form)\.js(\?.*)?$/, (route) => {
     const file = new URL(route.request().url()).pathname.split('/').pop();
     route.fulfill({ contentType: 'text/javascript', body: readFileSync(join(REPO_ROOT, 'blocks', 'form', file), 'utf8') });
   });
@@ -151,28 +154,30 @@ async function main() {
 
     const maya = await context.newPage();
     maya.on('pageerror', (e) => pageError('claim page', e));
-    await maya.goto(withFss(`https://${host}/forms/claim`));
+    await maya.goto(withFss(`https://${host}${sheet ? '/forms/claim-sheet-page' : '/forms/claim'}`));
     await maya.waitForSelector('form[data-submit-type="workflow"][data-workflow-submit="fss"]');
     assert.match(await maya.getAttribute('form', 'data-action'), new RegExp(`^http://localhost:${PORTS.edge}/adobe/forms/af/submit/`));
-    await maya.fill('#fullName', 'Maya Lopez');
-    await maya.fill('#email', 'maya@example.com');
-    await maya.fill('#policyNumber', 'P-88231');
-    await maya.focus('#incidentDate');
-    await maya.fill('#incidentDate', new Date().toISOString().slice(0, 10));
-    await maya.locator('#incidentDate').blur();
+    if (sheet) assert.equal(await maya.getAttribute('form', 'data-source'), 'sheet');
+    const field = (name) => `form [name="${name}"]`;
+    await maya.fill(field('fullName'), 'Maya Lopez');
+    await maya.fill(field('email'), 'maya@example.com');
+    await maya.fill(field('policyNumber'), 'P-88231');
+    await maya.focus(field('incidentDate'));
+    await maya.fill(field('incidentDate'), new Date().toISOString().slice(0, 10));
+    await maya.locator(field('incidentDate')).blur();
     // enough damage for the adjuster ($2,000 or more): small low-risk claims are approved at once
-    await maya.fill('#description', 'Rear-ended at a traffic light. The rear bumper is crushed, the trunk lid is dented and no longer closes, and both tail lights are broken.');
-    await maya.setInputFiles('#photos', [join(HACKATHON_DIR, 'demo/photos/bumper-1.svg')]);
+    await maya.fill(field('description'), 'Rear-ended at a traffic light. The rear bumper is crushed, the trunk lid is dented and no longer closes, and both tail lights are broken.');
+    await maya.setInputFiles(field('photos'), [join(HACKATHON_DIR, 'demo/photos/bumper-1.svg')]);
     const submittedAt = Date.now() - 1000;
     const submitted = maya.waitForResponse((r) => r.url().startsWith(`http://localhost:${PORTS.edge}/`) && r.request().method() === 'POST');
-    await maya.click('#submit');
+    await maya.click('form button[type="submit"]');
     const answer = await submitted;
     assert.equal(answer.status(), 201, `the edge answered ${answer.status()} ${(await answer.allHeaders())['x-error'] || ''}`);
     const claimId = (await answer.allHeaders())['x-message-id'];
     ids.push(claimId);
     await maya.waitForSelector('.workflow-status');
     assert.equal(await maya.textContent('.workflow-status-reference'), `Reference: ${claimId}`);
-    log(`Maya: submitted through the local edge and the collector; SNS message ${claimId}; her tracker polls the workflow API`);
+    log(`Maya: submitted ${sheet ? 'the DA sheet form' : 'the DA form'} through the local edge and the collector; SNS message ${claimId}; her tracker polls the workflow API`);
     await maya.waitForSelector('.workflow-status[data-status="IN_REVIEW"]', LONG);
     log(`Maya: "${await maya.textContent('.workflow-status-message')}"`);
 

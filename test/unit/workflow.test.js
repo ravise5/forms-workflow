@@ -266,6 +266,125 @@ describe('Workflow submit action', () => {
     });
   });
 
+  describe('Sheet forms (DA)', () => {
+    const SHEET_URL = 'http://localhost:3000/forms/claim-sheet.json';
+    const SHEET_REF = toBase64('/forms/claim-sheet.json');
+    const COLLECTOR = 'http://collector.test/adobe/forms/af/';
+    const sheetForm = (action = SHEET_URL) => ({
+      ':type': 'sheet',
+      total: 4,
+      data: [
+        { Name: 'fullName', Type: 'text', Label: 'Full name' },
+        { Name: 'photos', Type: 'file', Label: 'Photos' },
+        { Name: 'decision', Type: 'text', Label: 'Decision' },
+        {
+          Name: 'submit', Type: 'submit', Label: 'Submit', Action: action,
+        },
+      ],
+    });
+    const workflowTab = (rows) => nock('http://localhost:3000')
+      .get('/forms/claim-sheet.json')
+      .query({ sheet: 'submit-action-workflow' })
+      .reply(200, { ':type': 'sheet', data: rows });
+    let hlx;
+    beforeEach(() => {
+      hlx = window.hlx;
+      window.hlx = { codeBasePath: '../..' };
+    });
+    afterEach(() => {
+      window.hlx = hlx;
+      document.head.querySelectorAll('meta[name^="workflow-"]').forEach((m) => m.remove());
+    });
+
+    const renderSheet = async (def) => {
+      const block = createBlockWithUrl(def, SHEET_URL);
+      document.body.append(block);
+      await decorate(block);
+      return block;
+    };
+    const addMeta = (name, content) => {
+      const meta = document.createElement('meta');
+      meta.name = name;
+      meta.content = content;
+      document.head.append(meta);
+    };
+
+    it('should use the workflow action when the workbook has a submit-action-workflow tab', async () => {
+      workflowTab([{ Id: '1', AutomationId: 'auto_claims' }]);
+      const block = await renderSheet(sheetForm());
+      const form = block.querySelector('form');
+      assert.equal(form.dataset.source, 'sheet');
+      assert.equal(form.dataset.submitType, 'workflow');
+      assert.equal(form.dataset.action, `${GATEWAY}submit/${SHEET_REF}?automationId=auto_claims`);
+    });
+
+    it('should leave sheet forms without the tab, or with a SharePoint or Google sheet, as they are', async () => {
+      nock('http://localhost:3000').get('/forms/claim-sheet.json').query({ sheet: 'submit-action-workflow' }).reply(404);
+      const plain = (await renderSheet(sheetForm())).querySelector('form');
+      assert.equal(plain.dataset.submitType, undefined);
+      assert.equal(plain.dataset.action, '/forms/claim-sheet');
+      const untouched = workflowTab([{ Id: '1', AutomationId: 'auto_claims' }]);
+      const external = (await renderSheet(sheetForm('https://docs.google.com/spreadsheets/d/x/edit'))).querySelector('form');
+      assert.equal(external.dataset.submitType, undefined);
+      assert.ok(!untouched.isDone(), 'the workbook is not read for forms that submit to another sheet');
+    });
+
+    it('should post multipart with the files to the collector in FSS mode and track x-message-id', async () => {
+      addMeta('workflow-submit', 'fss');
+      addMeta('workflow-collector', COLLECTOR);
+      workflowTab([{ Id: '1', AutomationId: 'auto_claims' }]);
+      let submitted;
+      let hostname;
+      nock('http://collector.test')
+        .post(`/adobe/forms/af/submit/${SHEET_REF}`, (body) => { submitted = String(body); return true; })
+        .reply(function reply() {
+          hostname = this.req.headers['x-adobe-form-hostname'];
+          return [201, '', { 'x-message-id': 'msg-sheet' }];
+        });
+      nock('http://gateway.test').get('/adobe/forms/af/submissions/msg-sheet/status').reply(200, { status: 'COMPLETED' });
+      const block = await renderSheet(sheetForm());
+      const form = block.querySelector('form');
+      assert.equal(form.dataset.action, `${COLLECTOR}submit/${SHEET_REF}`);
+      block.querySelector('input[name="fullName"]').value = 'Maya';
+      const photos = block.querySelector('input[name="photos"]');
+      const file = new File(['abc'], 'front.jpg', { type: 'image/jpeg' });
+      photos.dispatchEvent(new CustomEvent('change', { bubbles: true, detail: { files: [file], deletion: true } }));
+      form.querySelector('button[type="submit"]').click();
+      const tracker = await waitFor(() => block.querySelector('.workflow-status[data-status="COMPLETED"]'));
+      assert.equal(tracker.querySelector('.workflow-status-reference').textContent, 'Reference: msg-sheet');
+      assert.ok(submitted.includes('name="data"'), submitted);
+      assert.ok(submitted.includes('"fullName":"Maya"'), submitted);
+      assert.ok(submitted.includes('"photos":[{"name":"front.jpg","size":3,"mediaType":"image/jpeg"}]'), submitted);
+      assert.ok(submitted.includes('name="/photos/front.jpg"; filename="front.jpg"'), submitted);
+      assert.ok(hostname !== undefined, 'the form host is sent');
+    });
+
+    it('should prefill a review sheet form and send its token in the data (ResumeOnly)', async () => {
+      const originalWindow = global.window;
+      global.window = new jsdom.JSDOM('', { url: 'http://localhost:3000/forms/review-sheet?resume=tok9' }).window;
+      window.hlx = { codeBasePath: '../..' };
+      try {
+        addMeta('workflow-submit', 'fss');
+        addMeta('workflow-collector', COLLECTOR);
+        workflowTab([{ Id: '1', ResumeOnly: 'x' }]);
+        nock('http://gateway.test').get('/adobe/forms/af/resume/tok9').reply(200, { submissionId: 'msg-0', data: { fullName: 'Maya Lopez', photos: [{ name: 'a.jpg' }] } });
+        const block = await renderSheet(sheetForm());
+        assert.equal(block.querySelector('input[name="fullName"]').value, 'Maya Lopez');
+        const token = block.querySelector('input[name="resumeToken"]');
+        assert.equal(token.type, 'hidden');
+        assert.equal(token.value, 'tok9');
+      } finally {
+        global.window = originalWindow;
+      }
+    });
+
+    it('should refuse a ResumeOnly sheet form opened without a token', async () => {
+      workflowTab([{ Id: '1', ResumeOnly: 'true' }]);
+      const block = await renderSheet(sheetForm());
+      assert.equal(block.querySelector('form').dataset.workflowState, 'unavailable');
+    });
+  });
+
   describe('Resume mode', () => {
     let originalWindow;
 
