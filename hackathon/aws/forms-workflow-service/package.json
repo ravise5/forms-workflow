@@ -13,7 +13,8 @@
     "test": "npm run test:coverage && npm run coverage:check",
     "build": "hedy -v",
     "deploy": "hedy -v --deploy --test",
-    "deploy-ci": "hedy -v --deploy --test --pkgVersion=ci$CIRCLE_BUILD_NUM -l ci --cleanup-ci 24h"
+    "deploy-ci": "hedy -v --deploy --test --pkgVersion=ci$CIRCLE_BUILD_NUM -l ci --cleanup-ci 24h",
+    "start": "node test/dev/server.mjs"
   },
   "wsk": {
     "nodeVersion": 22,
@@ -45,13 +46,15 @@
     "@adobe/helix-shared-wrap": "2.0.2",
     "@adobe/helix-status": "10.1.2",
     "@adobe/helix-universal-logger": "2.0.17",
-    "@aemformssubmission/aem-forms-submissionconfig-reader": "1.7.0-garage.11",
+    "@aemformssubmission/aem-forms-submissionconfig-reader": "1.7.0-workflow.1",
     "@aws-sdk/client-secrets-manager": "^3.700.0",
     "@forms-workflow/runtime": "file:../../packages/workflow-runtime",
     "busboy": "^1.6.0"
   },
   "devDependencies": {
+    "@adobe/helix-universal-devserver": "1.1.57",
     "c8": "10.1.2",
+    "dotenv": "^16.6.1",
     "mocha": "10.4.0",
     "sinon": "^19.0.2"
   }

@@ -17,7 +17,9 @@
  * The LLM settings come from context.env, filled from /helix-deploy/vega/forms-workflow-service by
  * @adobe/helix-shared-secrets (index.js). *_SECRET_ID values are read from Secrets Manager too.
  */
-import { createLlm, createLookup, createWorkflowRuntime } from '@forms-workflow/runtime';
+import {
+  checkTargetUrl, createLlm, createLookup, createWorkflowRuntime,
+} from '@forms-workflow/runtime';
 import {
   createAwsClients, createAwsStores, siteOfHost, withSecretEnv,
 } from '@forms-workflow/runtime/aws';
@@ -48,6 +50,14 @@ export function isUploadOf(s3Key, site, env = {}) {
   return Boolean(hostname) && siteOf(hostname, env) === site;
 }
 
+/**
+ * Whether tool calls may go to http and private addresses (the laptop's mock services): only in
+ * the local dev server (test/dev/server.mjs), never in the Lambda.
+ */
+export function localTargetsAllowed(env = {}) {
+  return env.WORKFLOW_ALLOW_LOCAL_TARGETS === 'true' && env.HELIX_DEVELOPMENT_SERVER === 'true';
+}
+
 async function build(context, site) {
   const { log } = context;
   clients ??= { ...createAwsClients(context.env), ...overrides.clients };
@@ -72,6 +82,10 @@ async function build(context, site) {
       }
       return attachment.url || null;
     },
+    ...(localTargetsAllowed(env) && {
+      checkUrl: (url) => checkTargetUrl(url, { allowLocal: true }),
+      checkHost: async () => null,
+    }),
     // at least the function's timeout, so a run that's still going is never taken for interrupted
     leaseSeconds: Number(env.RUN_LEASE_SECONDS) || 660,
     ...(overrides.fetchImpl && { fetchImpl: overrides.fetchImpl }),

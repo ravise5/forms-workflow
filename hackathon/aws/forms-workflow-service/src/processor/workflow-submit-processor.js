@@ -14,8 +14,26 @@ import { ProcessingConfig } from '@aemformssubmission/aem-forms-submissionconfig
 import { SubmissionProcessor } from './SubmissionProcessor.js';
 import { getRuntime, siteOf } from '../runtime.js';
 
-// ProcessingConfig.WORKFLOW_SUBMISSION_TYPE once the shared library has the workflow type
-const WORKFLOW_SUBMISSION_TYPE = ProcessingConfig.WORKFLOW_SUBMISSION_TYPE || 'workflow';
+/**
+ * The collector's file references ({field, name, contentType, size, s3Key}) as the runtime takes
+ * them: each gets an id, and each file field of the form data references its files by id (as the
+ * gateway does), so steps get them, with presigned URLs, as e.g. `input.photos`.
+ * @returns {{data: Object, attachments: Array}}
+ */
+export function linkFiles(data, attachments) {
+  const files = (Array.isArray(attachments) ? attachments : [])
+    .map((a, i) => ({ ...a, id: a.id || `att_${i + 1}` }));
+  const linked = { ...(data || {}) };
+  files.filter((f) => f.field).forEach((f) => {
+    const ref = {
+      attachmentId: f.id, name: f.name || null, contentType: f.contentType || null, size: f.size ?? null,
+    };
+    const current = linked[f.field];
+    const refs = Array.isArray(current) && current.every((r) => r?.attachmentId) ? current : [];
+    linked[f.field] = [...refs, ref];
+  });
+  return { data: linked, attachments: files };
+}
 
 /**
  * Runs the form's workflow for a submission (decision D1: definitions in DynamoDB, activated
@@ -33,7 +51,7 @@ const WORKFLOW_SUBMISSION_TYPE = ProcessingConfig.WORKFLOW_SUBMISSION_TYPE || 'w
  *   REJECTED  permanent (no or paused automation, invalid or used review link): dropped, counted
  *             as a validation failure, never retried
  */
-export class WorkflowProcessor extends SubmissionProcessor {
+export class WorkflowSubmitProcessor extends SubmissionProcessor {
   static SUCCESS_STATUS = 'workflow_processed';
 
   static FAILED_STATUS = 'workflow_failed';
@@ -59,12 +77,13 @@ export class WorkflowProcessor extends SubmissionProcessor {
 
   // eslint-disable-next-line class-methods-use-this
   getSubmissionType() {
-    return WORKFLOW_SUBMISSION_TYPE;
+    // registered in ProcessingConfig.ALL_SUBMISSION_TYPES by the shared library's workflow patch
+    return ProcessingConfig.WORKFLOW_SUBMISSION_TYPE;
   }
 
   // eslint-disable-next-line class-methods-use-this
   getConfigs(submitConfig) {
-    return submitConfig?.config?.workflow ?? [];
+    return submitConfig?.config?.[this.getSubmissionType()] ?? [];
   }
 
   async process({
@@ -89,38 +108,39 @@ export class WorkflowProcessor extends SubmissionProcessor {
       const reason = config.resumeOnly
         ? 'This form only takes submissions from a review link (resumeToken is missing)'
         : 'fd:submit.workflow.automationId is missing';
-      this.log.warn(`[WorkflowProcessor] ${where}: ${reason}`);
+      this.log.warn(`[WorkflowSubmitProcessor] ${where}: ${reason}`);
       return { status: REJECTED_STATUS, message: reason };
     }
     const site = siteOf(hostname, this.context.env);
     if (!site) {
-      this.log.warn(`[WorkflowProcessor] ${where}: unknown site (set WORKFLOW_SITE for custom domains)`);
+      this.log.warn(`[WorkflowSubmitProcessor] ${where}: unknown site (set WORKFLOW_SITE for custom domains)`);
       return { status: REJECTED_STATUS, message: `No site for host ${hostname}` };
     }
     try {
       const runtime = await this.getRuntime(this.context, site);
+      const files = linkFiles(data, payload.attachments);
       const outcome = await runtime.submit({
         submissionId,
         automationId: config.automationId,
-        data,
-        attachments: Array.isArray(payload.attachments) ? payload.attachments : [],
+        data: files.data,
+        attachments: files.attachments,
         formPath,
         site: { hostname },
         locale: payload.submitMetadata?.lang || null,
         test: Boolean(config.test),
       });
       if (outcome.outcome === 'duplicate' && outcome.pending) {
-        this.log.info(`[WorkflowProcessor] ${where}: redelivered while its run may still be going; retry later`);
+        this.log.info(`[WorkflowSubmitProcessor] ${where}: redelivered while its run may still be going; retry later`);
         return { status: FAILED_STATUS, message: 'The first delivery may still be running' };
       }
-      this.log.info(`[WorkflowProcessor] ${where}: ${outcome.outcome}, run [${outcome.runId}] ${outcome.status}`);
+      this.log.info(`[WorkflowSubmitProcessor] ${where}: ${outcome.outcome}, run [${outcome.runId}] ${outcome.status}`);
       return { status: SUCCESS_STATUS, message: `${outcome.outcome}: ${outcome.status}`, runId: outcome.runId };
     } catch (e) {
       if (e.permanent) {
-        this.log.warn(`[WorkflowProcessor] ${where}: rejected: ${e.message}`);
+        this.log.warn(`[WorkflowSubmitProcessor] ${where}: rejected: ${e.message}`);
         return { status: REJECTED_STATUS, message: e.message };
       }
-      this.log.error(`[WorkflowProcessor] ${where}: failed: ${e.message}`);
+      this.log.error(`[WorkflowSubmitProcessor] ${where}: failed: ${e.message}`);
       return { status: FAILED_STATUS, message: e.message };
     }
   }

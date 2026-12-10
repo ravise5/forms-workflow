@@ -10,7 +10,7 @@
  * governing permissions and limitations under the License.
  */
 import assert from 'assert';
-import { isUploadOf } from '../../src/runtime.js';
+import { isUploadOf, localTargetsAllowed } from '../../src/runtime.js';
 
 const SITE = 'ravise5/forms-workflow';
 
@@ -23,5 +23,11 @@ describe('attachment keys', () => {
     assert.equal(isUploadOf('uploads/main--forms-workflow--ravise5.aem.page/../../x', SITE), false);
     assert.equal(isUploadOf('uploads/forms.example.com/x', SITE), false, 'a custom domain without WORKFLOW_SITE');
     assert.equal(isUploadOf(42, SITE), false);
+  });
+
+  it('allows local tool targets only in the dev server, when asked', () => {
+    assert.equal(localTargetsAllowed({ WORKFLOW_ALLOW_LOCAL_TARGETS: 'true', HELIX_DEVELOPMENT_SERVER: 'true' }), true);
+    assert.equal(localTargetsAllowed({ WORKFLOW_ALLOW_LOCAL_TARGETS: 'true' }), false, 'never in the Lambda');
+    assert.equal(localTargetsAllowed({ HELIX_DEVELOPMENT_SERVER: 'true' }), false);
   });
 });

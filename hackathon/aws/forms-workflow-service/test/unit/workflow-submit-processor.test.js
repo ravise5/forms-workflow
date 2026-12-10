@@ -11,7 +11,7 @@
  */
 import assert from 'assert';
 import sinon from 'sinon';
-import { WorkflowProcessor } from '../../src/processor/WorkflowProcessor.js';
+import { linkFiles, WorkflowSubmitProcessor } from '../../src/processor/workflow-submit-processor.js';
 import { snsMessage } from '../fixtures/messages.js';
 
 const HOST = 'main--forms-workflow--ravise5.aem.page';
@@ -20,7 +20,7 @@ const FORM_URL = `https://${HOST}/forms/claim`;
 function setup({ submit = sinon.stub().resolves({ outcome: 'started', runId: 'r1', status: 'waiting' }), env = {} } = {}) {
   const runtime = { submit };
   const getRuntime = sinon.stub().resolves(runtime);
-  const processor = new WorkflowProcessor({ runtime: getRuntime });
+  const processor = new WorkflowSubmitProcessor({ runtime: getRuntime });
   const log = {
     info: sinon.stub(), warn: sinon.stub(), error: sinon.stub(),
   };
@@ -36,7 +36,7 @@ const run = (processor, {
   submissionConfig: config, data, hostname, formSourceUrl: FORM_URL, message: { messageId: 'sqs-1', body: snsMessage({ id, data, payload }) },
 });
 
-describe('WorkflowProcessor', () => {
+describe('WorkflowSubmitProcessor', () => {
   it('is the workflow submit type and reads config.workflow', () => {
     const { processor } = setup();
     assert.equal(processor.getSubmissionType(), 'workflow');
@@ -48,13 +48,13 @@ describe('WorkflowProcessor', () => {
   it('starts the run with the SNS message id as the submission id', async () => {
     const { processor, submit, getRuntime } = setup();
     const result = await run(processor, { payload: { attachments: [{ s3Key: 'k', name: 'a.png' }], submitMetadata: { lang: 'en' } } });
-    assert.equal(result.status, WorkflowProcessor.SUCCESS_STATUS);
+    assert.equal(result.status, WorkflowSubmitProcessor.SUCCESS_STATUS);
     assert.equal(getRuntime.firstCall.args[1], 'ravise5/forms-workflow', 'the site comes from the form host');
     assert.deepEqual(submit.firstCall.args[0], {
       submissionId: 'sns-1',
       automationId: 'auto_1',
       data: { name: 'Maya' },
-      attachments: [{ s3Key: 'k', name: 'a.png' }],
+      attachments: [{ s3Key: 'k', name: 'a.png', id: 'att_1' }],
       formPath: '/forms/claim',
       site: { hostname: HOST },
       locale: 'en',
@@ -62,10 +62,32 @@ describe('WorkflowProcessor', () => {
     });
   });
 
+  it('references the collector\'s files from their form fields, as the gateway does', () => {
+    const { data, attachments } = linkFiles({ name: 'Maya', photos: 'front.jpg' }, [
+      {
+        field: 'photos', name: 'front.jpg', contentType: 'image/jpeg', size: 3, s3Key: 'uploads/h/1',
+      },
+      {
+        field: 'photos', name: 'rear.jpg', contentType: 'image/jpeg', size: 2, s3Key: 'uploads/h/2',
+      },
+    ]);
+    assert.deepEqual(attachments.map((a) => a.id), ['att_1', 'att_2']);
+    assert.deepEqual(data.photos, [
+      {
+        attachmentId: 'att_1', name: 'front.jpg', contentType: 'image/jpeg', size: 3,
+      },
+      {
+        attachmentId: 'att_2', name: 'rear.jpg', contentType: 'image/jpeg', size: 2,
+      },
+    ]);
+    assert.equal(data.name, 'Maya');
+    assert.deepEqual(linkFiles({ a: 1 }, undefined), { data: { a: 1 }, attachments: [] });
+  });
+
   it('passes review submissions (with resumeToken) on without an automation', async () => {
     const { processor, submit } = setup({ submit: sinon.stub().resolves({ outcome: 'resumed', runId: 'r1', status: 'succeeded' }) });
     const result = await run(processor, { config: { resumeOnly: true }, data: { resumeToken: 't', decision: 'approve' } });
-    assert.equal(result.status, WorkflowProcessor.SUCCESS_STATUS);
+    assert.equal(result.status, WorkflowSubmitProcessor.SUCCESS_STATUS);
     assert.equal(submit.firstCall.args[0].data.resumeToken, 't');
   });
 
@@ -74,7 +96,7 @@ describe('WorkflowProcessor', () => {
     assert.match((await run(processor, { config: {} })).message, /automationId is missing/);
     assert.match((await run(processor, { config: { resumeOnly: true } })).message, /only takes submissions from a review link/);
     const unknown = await run(processor, { hostname: 'www.example.com' });
-    assert.equal(unknown.status, WorkflowProcessor.REJECTED_STATUS);
+    assert.equal(unknown.status, WorkflowSubmitProcessor.REJECTED_STATUS);
     assert.equal(submit.callCount, 0);
   });
 
@@ -89,15 +111,15 @@ describe('WorkflowProcessor', () => {
     const result = await processor.process({
       submissionConfig: { automationId: 'a' }, data: {}, hostname: HOST, formSourceUrl: FORM_URL, message: { body: { Message: '{}' } },
     });
-    assert.equal(result.status, WorkflowProcessor.REJECTED_STATUS);
+    assert.equal(result.status, WorkflowSubmitProcessor.REJECTED_STATUS);
   });
 
   it('maps the runtime outcome to the template statuses', async () => {
     const cases = [
-      [sinon.stub().resolves({ outcome: 'duplicate', status: 'waiting' }), WorkflowProcessor.SUCCESS_STATUS],
-      [sinon.stub().resolves({ outcome: 'duplicate', status: 'running', pending: true }), WorkflowProcessor.FAILED_STATUS],
-      [sinon.stub().rejects(Object.assign(new Error('Resume link was already used'), { permanent: true })), WorkflowProcessor.REJECTED_STATUS],
-      [sinon.stub().rejects(new Error('ProvisionedThroughputExceededException')), WorkflowProcessor.FAILED_STATUS],
+      [sinon.stub().resolves({ outcome: 'duplicate', status: 'waiting' }), WorkflowSubmitProcessor.SUCCESS_STATUS],
+      [sinon.stub().resolves({ outcome: 'duplicate', status: 'running', pending: true }), WorkflowSubmitProcessor.FAILED_STATUS],
+      [sinon.stub().rejects(Object.assign(new Error('Resume link was already used'), { permanent: true })), WorkflowSubmitProcessor.REJECTED_STATUS],
+      [sinon.stub().rejects(new Error('ProvisionedThroughputExceededException')), WorkflowSubmitProcessor.FAILED_STATUS],
     ];
     for (const [submit, expected] of cases) {
       const { processor } = setup({ submit });

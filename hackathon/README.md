@@ -17,7 +17,7 @@ the demo), and agent steps use their tools. APIs with no MCP server (the insurer
 Everything runs locally with mock data. No secrets are committed; `.env` is generated locally.
 Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-labeling).
 
-**Contents**: [Overview: architecture, decisions, AWS status](#overview-architecture-decisions-and-aws-status) · [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
+**Contents**: [Overview: architecture, decisions, AWS status](#overview-architecture-decisions-and-aws-status) · [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Local end-to-end with Verdaccio](#local-end-to-end-with-verdaccio-per-create-submission-processor) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
 
 **Quick start**: `cd hackathon && npm start` (Node 22+), open the printed app link and follow the
 [Demo walkthrough](#demo-walkthrough).
@@ -188,8 +188,8 @@ create roles):
 **Blockers:**
 - New repositories for the runtime and API Lambdas.
 - The FSS team's release of the shared library with the `workflow` submit type (patch handed
-  over), and a redeploy of the dev collector with it and the attachments change. Until then no
-  submission reaches the workflow queue.
+  over), and a redeploy of the dev collector with it and the attachments change. Until then only a
+  locally run collector with the Verdaccio build delivers submissions to the workflow queue.
 - Short-lived AWS credentials (KLAM) expire every few hours; creating the roles needs a session
   with IAM permissions.
 
@@ -197,7 +197,7 @@ create roles):
 
 1. ~~Runtime package review fixes: recoverable claims, atomic run numbers, bounded run size,
    credential cache; the Forms dev table layout.~~ Done.
-2. ~~`forms-workflow-service`: the runtime Lambda from the consumer template (`WorkflowProcessor`,
+2. ~~`forms-workflow-service`: the runtime Lambda from the consumer template (`WorkflowSubmitProcessor`,
    SQS records path with partial batch failures, `processSinglePost` for test runs).~~ Code done
    ([details](#aws-workflow-lambda-forms-workflow-service)); deploy pending.
 3. ~~`forms-workflow-api`: the gateway's admin, status and review routes as a Lambda on the AWS
@@ -221,7 +221,11 @@ create roles):
    - API Lambda;
    - the app and form block pointing at AWS (the form posts to FSS; the tracker and review form use the API).
 7. End to end in dev:
-   - DA claim form → FSS → runtime → agent and tools → review form → resume → Approved;
+   - DA claim form → FSS → runtime → agent and tools → review form → resume → Approved; done
+     locally on 2026-12-10 with the collector and the consumer on the laptop, the shared library
+     from a local Verdaccio and an LLM-and-review definition
+     ([how](#local-end-to-end-with-verdaccio-per-create-submission-processor)); the deployed
+     functions, the event source mapping and the demo's connections remain;
    - confirmed in the downstream systems;
    - dashboards and alarms (failure rate, DLQ depth);
    - security review.
@@ -1103,7 +1107,7 @@ cd packages/workflow-runtime && npm install && npm test           # AWS stores (
 
 - The runtime Lambda of the [AWS target](#target-aws): an FSS submission consumer (the consumer
   template's Handler and `SubmissionProcessor`, modeled on the Marketo consumer) whose
-  `WorkflowProcessor` (submit type `workflow`, `config.workflow`) hands each submission to the
+  `WorkflowSubmitProcessor` (submit type `workflow`, `config.workflow`) hands each submission to the
   [workflow runtime](#workflow-runtime-package-aws-ready): a new submission starts the automation's
   active workflow; a review form's submission (`resumeToken`) continues the waiting run.
 - Triggered by the **SQS event source mapping** (decision D3): `Handler.processRecords()` answers
@@ -1118,16 +1122,18 @@ cd packages/workflow-runtime && npm install && npm test           # AWS stores (
 changes, results contract, settings, infrastructure, dependencies, DoD status, deploy commands).
 
 **Real or mocked**: real code for the resources in the Forms dev account; tested offline (fakes of
-DynamoDB and Secrets Manager, the form's submit configuration stubbed). Not deployed. The shared
-library is the garage-week build `1.7.0-garage.11` from Artifactory, which lacks the `workflow`
-type until the FSS patch is published, so a submit-configuration cache miss is retried.
+DynamoDB and Secrets Manager, the form's submit configuration stubbed), and **end to end against
+the dev resources** with the collector and this consumer running locally
+([steps](#local-end-to-end-with-verdaccio-per-create-submission-processor)). Not deployed. The
+shared library is `1.7.0-workflow.1` from a local Verdaccio registry (garage.11 + the `workflow`
+type) until the FSS team publishes a build with it.
 
 **Try it**:
 
 ```bash
 cd hackathon/aws/forms-workflow-service
-npm install   # needs Artifactory access in your ~/.npmrc (the FSS shared library)
-npm test      # 33 tests, then the coverage gate (lines ≥ 90, branches ≥ 85)
+npm install   # needs the local Verdaccio registry (the FSS shared library with workflow)
+npm test      # 35 tests, then the coverage gate (lines ≥ 90, branches ≥ 85)
 ```
 
 ### AWS workflow API: forms-workflow-api
@@ -1295,6 +1301,20 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Local end-to-end with Verdaccio (checkpoint, 2026-12-10)
+
+- The shared-library change redone per the consumer template's `create-submission-processor`
+  skill (`workflow` in both `baseValidator` arrays, `ProcessingConfig.WORKFLOW_SUBMISSION_TYPE`,
+  `WorkflowValidator`), published as `1.7.0-workflow.1` to a local Verdaccio registry
+  (`aws/verdaccio/config.yaml`), and the patch for the FSS team replaced.
+- `forms-workflow-service`: `WorkflowSubmitProcessor` in `workflow-submit-processor.js`, named as the
+  skill generates it; pinned to `1.7.0-workflow.1` (local `.npmrc`); the collector's file references
+  linked to their form fields; the template's dev server (`npm start`), with the service secret's
+  JSON and dev-only local tool targets; `scripts/local-e2e.mjs`. 35 tests.
+- Verified against the dev resources with the collector and consumer running locally: claim →
+  SNS → workflow queue → run with Bedrock → review link → review form → `COMPLETED`; a reused link
+  refused. All test items deleted ([steps](#local-end-to-end-with-verdaccio-per-create-submission-processor)).
 
 ### AWS demo services (checkpoint, 2026-12-10)
 
@@ -1779,7 +1799,7 @@ longer validate.
 |---|---|---|---|
 | `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm test` | `hackathon/packages/workflow-runtime/` | The runtime package: DynamoDB, S3 and Secrets Manager stores against in-memory fakes of the AWS clients, the runtime on them (concurrent duplicate deliveries, resume and single-use links, expiry, interrupted runs), tool scope, the engine adapter | `npm install` there (AWS SDK from registry.npmjs.org) |
-| `npm test` | `hackathon/aws/forms-workflow-service/` | The AWS workflow Lambda: processor, Handler (SQS records, FIFO stop, rejections, test runs), routing, and SNS-wrapped records end to end through `main()` and the runtime on AWS fakes; then the coverage gate | `npm install` there, with Artifactory access in `~/.npmrc` |
+| `npm test` | `hackathon/aws/forms-workflow-service/` | The AWS workflow Lambda: processor, Handler (SQS records, FIFO stop, rejections, test runs), routing, and SNS-wrapped records end to end through `main()` and the runtime on AWS fakes; then the coverage gate | `npm install` there, with the local Verdaccio registry ([how](#local-end-to-end-with-verdaccio-per-create-submission-processor)) |
 | `npm test` | `hackathon/aws/forms-workflow-demo-services/` | The demo services Lambdas: the Function URL adapter, the mock apps and Acme Fraud Check through Function URL events, settings from Secrets Manager (faked) | None (no dependencies) |
 | `npm test` | `hackathon/aws/forms-workflow-api/` | The AWS workflow API: IMS sign-in, connections into Secrets Manager, an automation tested (the workflow Lambda invocation) and activated (DynamoDB), runs, status and prefill, CORS and sites, both entry points (buffered and streaming); then the coverage gate | `npm install` there |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
@@ -2094,6 +2114,146 @@ documents live on the site and in DA.
   (`da:seed`, then **Activate**).
 - The previewed `/forms/claim` renders on the `agentic-forms` branch and submits to the gateway.
 - The `apps` sheet rows show the app on the Apps page.
+
+## Local end-to-end with Verdaccio (per create-submission-processor)
+
+The real Forms Submission Service path, with the two changed services running on the laptop and
+everything else in the **Forms dev account** (ap-south-1). Verified on 2026-12-10:
+
+```
+DA claim form (aem.page) ─► local collector :3100 ─► dev SNS form-submission.fifo
+  ─{"submit-route":["workflow"]}─► dev SQS form-submission-workflow.fifo ─► local consumer :3101
+  ─► dev DynamoDB (definition, run, status, review link), S3 (the photo), Bedrock (damage estimate)
+  ─► review link posted to a local inbox :3102 ─► review form submission ─► same path ─► COMPLETED
+```
+
+| Part | Real or stand-in |
+|---|---|
+| DA claim and review forms on `agentic-forms--forms-workflow--ravise5.aem.page` (`npm run da:seed`) | Real |
+| Collector (FSS `aem-forms-collector`, garage-week branch + the attachments patch) | Real code, **run locally** (dev server) |
+| Shared library with the `workflow` type | `1.7.0-workflow.1` from a **local Verdaccio** |
+| SNS topic, the SNS filter subscription, the workflow queue and DLQ, the FSS cache table, the three workflow tables, the attachments bucket, the service secret | Real dev resources; nothing created |
+| Consumer (`aws/forms-workflow-service`) | Real code, **run locally** (dev server), polled with `{"source":"aws.events"}` instead of the event source mapping |
+| Damage estimate | Real: Bedrock (Claude), the key from the service secret |
+| Slack notification of the review link | **Stand-in**: a no-auth local inbox, so no connection secret is created |
+| Fastly | **Not used**: the collector gets the decoded form path, as Fastly forwards `/adobe/forms/af/submit/{base64 path}` |
+| Form block posting to FSS | **Not used**: `scripts/local-e2e.mjs` posts what the form would (the form block's `workflow` action still posts to the gateway) |
+
+**Prerequisites**: Node 22+; AWS credentials for the Forms dev account in the default chain (KLAM
+in `~/.aws/credentials`), region ap-south-1; local clones of `aem-forms-shared` and
+`aem-forms-collector` with the patches prepared for the FSS team; the DA forms
+(`npm run da:seed`); free ports 3100 to 3102 and 4873.
+
+### 1. The shared library, per the skill
+
+The `create-submission-processor` skill of the consumer template, on branch
+`workflow-submission/patch-1`: `'workflow'` in `VALID_SUBMIT_TYPES` and `VALID_AEM_SUBMIT_TYPES`
+(`baseValidator.js`), `ProcessingConfig.WORKFLOW_SUBMISSION_TYPE` in `ALL_SUBMISSION_TYPES`, a
+`WorkflowValidator` (`super.validateAemSubmitConfig`, then `workflow.automationId` unless
+`resumeOnly`), registered in the validator factory, with tests. Differences from the skill:
+
+- **Base**: the branch (and the patch for the FSS team) is on `garageweek/2026-dec`, not main. The
+  package published to Verdaccio is the same change on the **1.7.0-garage.11** sources, which aren't
+  on that branch: only garage.11 reads DA-embedded forms (HTML-escaped JSON); garage.2's collector
+  answers 400 "Invalid form definition" for them.
+- **Verdaccio** has no Homebrew formula: it runs with `npx verdaccio@6`, with a config that keeps the
+  `@aemformssubmission` scope local (never proxied to npmjs), listens on 127.0.0.1 only and stores
+  in the git-ignored `.data/verdaccio/`.
+- **Publishing**: from the monorepo root with `-w` (the root package is the monorepo), and with a
+  temporary user config. The package's `publishConfig` and the scope registry in `~/.npmrc` both
+  point at Artifactory, so a plain `npm publish --registry …` could publish there.
+- The skill's validator template imports `BaseValidator`; the library's class is `baseValidator`.
+- The skill's step 5 (custom validation) is the `automationId`/`resumeOnly` check.
+
+### 2. Verdaccio and the package
+
+```bash
+cd hackathon
+npx --yes verdaccio@6 --config aws/verdaccio/config.yaml          # leave it running
+# once: a local publisher; its token goes to a separate file, never to ~/.npmrc
+PUBLISH_RC="$TMPDIR/verdaccio-publish.npmrc"; PW=$(openssl rand -hex 16)
+curl -s -X PUT -H 'content-type: application/json' -d "{\"name\":\"local-publisher\",\"password\":\"$PW\"}" \
+  http://127.0.0.1:4873/-/user/org.couchdb.user:local-publisher \
+  | node -e "process.stdin.on('data',d=>console.log('//localhost:4873/:_authToken='+JSON.parse(d).token))" > "$PUBLISH_RC"
+unset PW
+# in the aem-forms-shared checkout with the change, version 1.7.0-workflow.1:
+npm publish -w packages/aem-forms-submissionconfig-reader --userconfig "$PUBLISH_RC" \
+  --registry http://localhost:4873 --@aemformssubmission:registry=http://localhost:4873 --tag workflow
+npm view @aemformssubmission/aem-forms-submissionconfig-reader@1.7.0-workflow.1 version --registry http://localhost:4873
+```
+
+### 3. The collector, locally
+
+```bash
+cd <aem-forms-collector checkout: garageweek/2026-dec + the attachments patch>
+echo '@aemformssubmission:registry=http://localhost:4873/' > .npmrc && echo .npmrc >> .git/info/exclude
+npm install -E @aemformssubmission/aem-forms-submissionconfig-reader@1.7.0-workflow.1
+export AWS_REGION=ap-south-1; ACCT=$(aws sts get-caller-identity --query Account --output text)
+AWS_FORMS_SNS_TOPIC=arn:aws:sns:ap-south-1:$ACCT:form-submission.fifo \
+FORMS_SOURCE_LOCATION_CACHE=forms-source-location-cache \
+ATTACHMENTS_BUCKET=forms-workflow-attachments-$ACCT-ap-south-1 \
+WEBSERVER_PORT=3100 node test/dev/server.mjs
+```
+
+The dev server runs helix-universal in "simulate" mode: no collector secrets are loaded, and the
+Google and Azure settings of `params/` aren't needed for workflow forms. Variables set in the shell
+win over `params/dev-secrets.json` (which names the `-test` cache table).
+
+### 4. The consumer, locally
+
+```bash
+cd hackathon/aws/forms-workflow-service
+echo '@aemformssubmission:registry=http://localhost:4873/' > .npmrc     # git-ignored
+npm install && npm test
+export AWS_REGION=ap-south-1; ACCT=$(aws sts get-caller-identity --query Account --output text)
+SQS_QUEUE_NAME=arn:aws:sqs:ap-south-1:$ACCT:form-submission-workflow.fifo \
+ATTACHMENTS_BUCKET=forms-workflow-attachments-$ACCT-ap-south-1 \
+WEBSERVER_PORT=3101 WORKFLOW_ALLOW_LOCAL_TARGETS=true \
+SERVICE_SECRET_JSON="$(aws secretsmanager get-secret-value --secret-id /helix-deploy/vega/forms-workflow-service --query SecretString --output text)" \
+npm start
+```
+
+`SERVICE_SECRET_JSON` gives the dev server the settings the Lambda gets from the secret (LLM, test
+key); it's never logged. `WORKFLOW_ALLOW_LOCAL_TARGETS` lets this dev server, and only it, call the
+local inbox over http.
+
+### 5. Run the check
+
+In `hackathon/aws/forms-workflow-service`, with `AWS_REGION=ap-south-1`:
+
+```bash
+node scripts/local-e2e.mjs inbox                 # in its own terminal: the review inbox, :3102
+node scripts/local-e2e.mjs seed                  # automation auto_claims_fnol + connection review-inbox
+node scripts/local-e2e.mjs claim                 # Maya's claim + photo → 201, submissionId (SNS message id)
+node scripts/local-e2e.mjs poll                  # the consumer takes it from the queue: 1 success
+node scripts/local-e2e.mjs status <claim id>     # IN_REVIEW; damage estimate from Bedrock; link in the inbox
+node scripts/local-e2e.mjs review approve        # Ana's review with the link's token → 201
+node scripts/local-e2e.mjs poll                  # 1 success: the run continues
+node scripts/local-e2e.mjs status <claim id>     # COMPLETED, "Approved: $1,400."
+ATTACHMENTS_BUCKET=forms-workflow-attachments-$ACCT-ap-south-1 \
+  node scripts/local-e2e.mjs cleanup <claim id> <review id>
+```
+
+What happened on 2026-12-10:
+- The collector read the DA claim form on a cache miss through the patched library and cached
+  `submit_types: ["workflow"]`, `config.workflow: [{automationId: "auto_claims_fnol"}]`. It stored
+  the photo under `uploads/{host}/…` and published to SNS. The filter subscription delivered the
+  message to the workflow queue.
+- The consumer ran run #1042: Received, the damage estimate ($1,450, Claude on Bedrock; the SVG
+  demo photo had a working presigned URL but isn't sent to the LLM), and the review link posted to
+  the inbox.
+- The review form's submission took the same path. The run continued, and the claim became
+  `COMPLETED`, "Approved: $1,400."
+- Submitting the same link again was refused ("Resume link was already used") and dropped, not
+  retried. The queue and DLQ were empty afterwards.
+- `cleanup` deleted the check's submissions, run, review link, run counter, definition, connection,
+  photo and the two FSS cache entries.
+
+Still needed for the deployed path: the FSS team's garage build with `workflow` (then the deployed
+collector and the Lambda can pin it), the roles, and the deploys
+([status](#aws-deployment-status)). The demo's own connections (Acme Fraud Check, Slack, HubSpot)
+need their credentials in Secrets Manager, one secret per connection, which this check didn't
+create.
 
 ## Troubleshooting
 

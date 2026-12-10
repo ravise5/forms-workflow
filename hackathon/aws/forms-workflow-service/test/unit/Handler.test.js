@@ -109,19 +109,14 @@ describe('Handler: SQS event source mapping records', () => {
     assert.deepEqual((await throwing.handler.processRecords(throwing.context, [sqsRecord()])).batchItemFailures, [{ itemIdentifier: 'sqs-sns-1' }]);
   });
 
-  it('reads the submit configuration from the source on a cache miss (needs the shared library\'s workflow type)', async () => {
+  it('reads the submit configuration from the source on a cache miss (the shared library\'s workflow type)', async () => {
     const { handler, context, deps } = setup(undefined, { getFromDynamoDB: sinon.stub().resolves(null) });
     context.serviceInstanceManager = {};
     await handler.init(context);
     const { batchItemFailures } = await handler.processRecords(context, [sqsRecord()]);
-    if (ProcessingConfig.WORKFLOW_SUBMISSION_TYPE) {
-      assert.equal(deps.getSubmitConfiguration.callCount, 1);
-      assert.deepEqual(batchItemFailures, []);
-    } else {
-      // shared library 1.6.0: ProcessingConfig refuses 'workflow', so the message is retried
-      assert.equal(deps.getSubmitConfiguration.callCount, 0);
-      assert.deepEqual(batchItemFailures, [{ itemIdentifier: 'sqs-sns-1' }]);
-    }
+    assert.equal(deps.getSubmitConfiguration.callCount, 1);
+    assert.equal(deps.getSubmitConfiguration.firstCall.args[4].isSubmissionTypeAllowed(ProcessingConfig.WORKFLOW_SUBMISSION_TYPE), true);
+    assert.deepEqual(batchItemFailures, []);
   });
 
   it('fetches the form definition only for processors that use it', async () => {

@@ -12,7 +12,7 @@ Marketo consumer. This folder is ready to become its own repository; nothing her
 ```
 form submit → FSS collector → SNS form-submission.fifo (submit-route = workflow)
   → SQS form-submission-workflow.fifo → this Lambda (SQS event source mapping, decision D3)
-     Handler.processRecords → WorkflowProcessor.process → runtime.submit
+     Handler.processRecords → WorkflowSubmitProcessor.process → runtime.submit
        new submission: the automation's active definition (DynamoDB) → steps → run, status
        review form (resumeToken): the waiting run continues
 ```
@@ -45,7 +45,17 @@ Steps never run twice for a submission: see the runtime's
 
 ## Changes from the consumer template
 
-- `src/processor/WorkflowProcessor.js`, `src/runtime.js` (new), wired in `src/index.js`.
+- `src/processor/workflow-submit-processor.js` (`WorkflowSubmitProcessor`, named as the
+  `create-submission-processor` skill generates it: `getSubmissionType()` returns
+  `ProcessingConfig.WORKFLOW_SUBMISSION_TYPE`, `getConfigs()` reads
+  `submitConfig.config[getSubmissionType()]`), `src/runtime.js` (new), wired in `src/index.js`.
+- The collector's file references (`payload.attachments`: `{field, name, contentType, size, s3Key}`)
+  get ids, and each file field of the data references its files (`linkFiles`), so a workflow's
+  `input.photos` gets presigned URLs as on the gateway path.
+- `test/dev/server.mjs` (the template's dev server): also takes the service secret's JSON in
+  `SERVICE_SECRET_JSON`, since helix-shared-secrets loads nothing locally. With
+  `WORKFLOW_ALLOW_LOCAL_TARGETS=true`, and only there, tool calls may go to http and local addresses
+  (the laptop's mocks); the Lambda always refuses them.
 - `Handler.processRecords()`: the **SQS event source mapping** path. Lambda puts the queue's messages
   in `context.records`; the answer is `{batchItemFailures}`. Records are processed in order; at the
   first failure, it and every record after it are retried (FIFO). `index.js` routes records before
@@ -120,13 +130,14 @@ aws iam attach-role-policy --role-name vega-service-role-forms-workflow-consumer
 
 ## Dependencies
 
-- **Shared library** (`@aemformssubmission/aem-forms-submissionconfig-reader`): pinned to the
-  garage-week build `1.7.0-garage.11` (dist-tag `garage`) from Artifactory. `npm install` needs your
-  user-level `~/.npmrc` with the `@aemformssubmission` scope's registry and token; no `.npmrc` is
-  ever committed. That build registers rest, aep, azureblob, mailchimp, webhook, salesforce and
-  sharepointlist, but not `workflow` yet: a submit-configuration **cache miss** is retried until a
-  garage build with the `workflow` type is published (the FSS patch for `garageweek/2026-dec`); then
-  bump the pin. Reading the FSS cache (`forms-source-location-cache`) works with any build.
+- **Shared library** (`@aemformssubmission/aem-forms-submissionconfig-reader`): pinned to
+  **`1.7.0-workflow.1`**, published only to a **local Verdaccio registry**, as the consumer
+  template's `create-submission-processor` skill does: the garage-week build 1.7.0-garage.11 plus the
+  `workflow` submit type (`ProcessingConfig.WORKFLOW_SUBMISSION_TYPE`, `WorkflowValidator`).
+  `npm install` needs Verdaccio running and a git-ignored `.npmrc` here with
+  `@aemformssubmission:registry=http://localhost:4873/` ([how](../../README.md#local-end-to-end-with-verdaccio-per-create-submission-processor)).
+  Once the FSS team publishes a garage build with `workflow` to Artifactory, pin that and delete
+  the `.npmrc`. With 1.7.0-garage.11 (no `workflow`), a submit-configuration cache miss is retried.
 - **Lockfile**: not committed in this public repository, because it resolves the shared library
   from the internal registry. `npm install` creates it; the service's own repository commits it,
   like the template.
@@ -137,17 +148,20 @@ aws iam attach-role-policy --role-name vega-service-role-forms-workflow-consumer
 ## Tests
 
 ```bash
-npm install         # the shared library from Artifactory (your ~/.npmrc), the rest from npmjs
+npm install         # the shared library from the local Verdaccio (.npmrc here), the rest from npmjs
 npm test            # unit + integration with coverage, then the gate (lines ≥ 90, branches ≥ 85)
 ```
 
-- `test/unit`: `WorkflowProcessor` (statuses, site, resume, test runs), `Handler` (records, FIFO
-  stop, rejections, cache miss, single POST and test key, polling), `index` (routing, `queueSafe`),
-  `runtime` (which S3 keys get presigned URLs).
+- `test/unit`: `WorkflowSubmitProcessor` (statuses, site, resume, test runs, the collector's file
+  references), `Handler` (records, FIFO stop, rejections, cache miss, single POST and test key,
+  polling), `index` (routing, `queueSafe`), `runtime` (which S3 keys get presigned URLs, local
+  targets only in the dev server).
 - `test/integration/WorkflowService.test.js`: SNS-wrapped SQS records through `main()`, the Handler,
   the processor and the runtime on in-memory fakes of DynamoDB and Secrets Manager: a claim to its
   review, the review to approval, redeliveries, a used link, a throttled write retried.
 - No test calls AWS. The template's post-deploy test needs a deployed function and a real form.
+- Against the real Forms dev resources, with the collector and this consumer running locally:
+  `scripts/local-e2e.mjs` ([steps](../../README.md#local-end-to-end-with-verdaccio-per-create-submission-processor)).
 
 ## Becoming its own repository
 
@@ -161,7 +175,7 @@ template's CI workflows, release configuration, `.claude` skills, `DoD.md` and E
 |---|---|
 | Processor implemented and registered | Done |
 | Config and secrets, `wsk` filled | Code done; `ACCOUNT_ID` placeholders; service secret exists |
-| Tests, coverage gate, lint | Done (33 tests; lines 97.5 %, branches 91.6 %) |
+| Tests, coverage gate, lint | Done (35 tests; lines 97.4 %, branches 90.4 %); local end to end against dev AWS done |
 | SQS queue and DLQ, SNS filter subscription | Exist in dev |
 | Trigger | SQS event source mapping (D3): pending approval |
 | Execution role | Pending approval |

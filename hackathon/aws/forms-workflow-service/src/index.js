@@ -17,9 +17,9 @@ import { Response } from '@adobe/fetch';
 import { ServiceInstanceManager } from '@aemformssubmission/aem-forms-submissionconfig-reader';
 import Handler from './Handler.js';
 import bodyData from './support/body-data-wrapper.js';
-import { WorkflowProcessor } from './processor/WorkflowProcessor.js';
+import { WorkflowSubmitProcessor } from './processor/workflow-submit-processor.js';
 
-const PROCESSOR = new WorkflowProcessor();
+const PROCESSOR = new WorkflowSubmitProcessor();
 
 /**
  * The SQS event source mapping (decision D3): `context.records` holds the queue's messages. The

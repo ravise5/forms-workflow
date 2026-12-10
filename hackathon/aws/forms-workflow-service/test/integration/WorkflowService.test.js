@@ -11,7 +11,7 @@
  */
 /*
  * The Lambda end to end, offline: SQS records (SNS-wrapped, as the workflow queue delivers them)
- * through main(), the Handler, the WorkflowProcessor and the workflow runtime, on in-memory fakes
+ * through main(), the Handler, the WorkflowSubmitProcessor and the workflow runtime, on in-memory fakes
  * of DynamoDB and Secrets Manager. The form's submit configuration (the FSS cache) is stubbed.
  */
 import assert from 'assert';

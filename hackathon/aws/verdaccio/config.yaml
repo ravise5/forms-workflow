@@ -1,0 +1,24 @@
+# Local npm registry for the FSS shared library with the workflow submit type, as the consumer
+# template's create-submission-processor skill sets up (see hackathon/README.md, "Local end-to-end
+# with Verdaccio"). Paths are relative to this file; storage stays in the git-ignored .data/.
+storage: ../../.data/verdaccio/storage
+auth:
+  htpasswd:
+    file: ../../.data/verdaccio/htpasswd
+    max_users: 1
+uplinks:
+  npmjs:
+    url: https://registry.npmjs.org/
+packages:
+  # internal scope: served only from what's published here, never looked up on npmjs
+  '@aemformssubmission/*':
+    access: $all
+    publish: $authenticated
+    unpublish: $authenticated
+  '**':
+    access: $all
+    publish: $authenticated
+    proxy: npmjs
+# this machine only: the internal package isn't served to the network
+listen: 127.0.0.1:4873
+log: { type: stdout, format: pretty, level: http }

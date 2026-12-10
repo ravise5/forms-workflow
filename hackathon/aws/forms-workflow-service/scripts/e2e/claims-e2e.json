@@ -1,0 +1,64 @@
+{
+  "schema": "forms-workflow/v1",
+  "name": "Report a car claim: local e2e",
+  "description": "The local end-to-end check through the Forms Submission Service: assess the claim with the LLM, then an adjuster's review through the review form.",
+  "trigger": { "type": "form_submission" },
+  "inputs": {
+    "fullName": { "field": "fullName", "label": "Customer name" },
+    "email": { "field": "email", "label": "Customer email" },
+    "policyNumber": { "field": "policyNumber", "label": "Policy number" },
+    "incidentDate": { "field": "incidentDate", "label": "Incident date" },
+    "description": { "field": "description", "label": "What happened" },
+    "photos": { "field": "photos", "label": "Damage photos" }
+  },
+  "steps": [
+    {
+      "id": "start", "type": "update_status", "name": "Mark as processing", "status": "PROCESSING",
+      "publicMessage": "We're checking your claim and photos."
+    },
+    {
+      "id": "damage", "type": "ai_assess", "name": "Damage assessment", "task": "estimate_vehicle_damage", "mode": "auto",
+      "instructions": "Estimate the repair cost of the vehicle damage described by the customer and shown in the photos. Return estimate (USD number), summary (one sentence) and items (part, damage, cost).",
+      "input": { "description": "{{ input.description }}" },
+      "attachments": "{{ input.photos }}"
+    },
+    {
+      "id": "review", "type": "human_review", "name": "Adjuster review", "assignee": "Adjuster",
+      "form": "https://agentic-forms--forms-workflow--ravise5.aem.page/forms/review",
+      "prefill": {
+        "claimReference": "#{{ run.number }} ({{ submission.submissionId }})",
+        "claimantName": "{{ input.fullName }}",
+        "email": "{{ input.email }}",
+        "policyNumber": "{{ input.policyNumber }}",
+        "incidentDate": "{{ input.incidentDate }}",
+        "description": "{{ input.description }}",
+        "assessmentSummary": "{{ steps.damage.output.summary }}",
+        "assessmentEstimate": "{{ steps.damage.output.estimate }}",
+        "assessmentSource": "{{ steps.damage.source.label }}",
+        "photoLinks": "{{ input.photos | map: 'url' | join: '\\n' }}",
+        "approvedAmount": "{{ steps.damage.output.estimate }}"
+      },
+      "publicMessage": "An adjuster is reviewing your claim. We will update you here.",
+      "notify": {
+        "connection": "review-inbox", "action": "post_message",
+        "input": { "text": "Claim #{{ run.number }} needs review: {{ steps.damage.output.estimate | usd }} ({{ steps.damage.source.label }}). {{ link.url }}" }
+      },
+      "decisionField": "decision",
+      "ackMessage": "Decision recorded.",
+      "on": {
+        "approve": [{
+          "id": "approve_review", "type": "update_status", "name": "Approve", "status": "COMPLETED",
+          "publicMessage": "Approved: {{ review.data.approvedAmount | default: steps.damage.output.estimate | usd }}."
+        }],
+        "reject": [{
+          "id": "reject_review", "type": "update_status", "name": "Reject", "status": "REJECTED",
+          "publicMessage": "Your claim wasn't approved. {{ review.data.adjusterNotes }}"
+        }]
+      },
+      "otherwise": [{
+        "id": "more_info", "type": "update_status", "name": "Ask for more information", "status": "AWAITING_INPUT",
+        "publicMessage": "We need more information: {{ review.data.adjusterNotes }}"
+      }]
+    }
+  ]
+}
