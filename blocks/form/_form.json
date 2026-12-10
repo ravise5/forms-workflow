@@ -1,0 +1,159 @@
+{
+  "definitions": [
+    {
+      "title": "Adaptive Form",
+      "id": "form",
+      "plugins": {
+        "xwalk": {
+          "page": {
+            "resourceType": "fd/franklin/components/form/v1/form",
+            "template": {
+              "fieldType": "form",
+              "fd:version": "2.1"
+            }
+          }
+        }
+      }
+    },
+    {
+      "...": "./models/form-components/_*.json#/definitions"
+    },
+    { 
+      "...": "./components/accordion/_accordion.json#/definitions" 
+    },
+    { 
+      "...": "./components/modal/_modal.json#/definitions" 
+    },
+    { 
+      "...": "./components/password/_password.json#/definitions" 
+    },
+    { 
+      "...": "./components/rating/_rating.json#/definitions" 
+    },
+    { 
+      "...": "./components/tnc/_tnc.json#/definitions" 
+    },
+    { 
+      "...": "./components/wizard/_wizard.json#/definitions" 
+    }
+  ],
+  "models": [
+    {
+      "id": "form",
+      "fields": [
+        {
+          "component": "text",
+          "name": "customFunctionsPath",
+          "label": "Form Specific Custom Functions Path",
+          "valueType": "string"
+        },
+        {
+          "component": "select",
+          "name": "theme",
+          "label": "Theme",
+          "valueType": "string",
+          "description": "Select a theme from blocks/form/themes, or choose 'Custom path' to load your own stylesheet.",
+          "options": [
+            {
+              "name": "Default",
+              "value": ""
+            },
+            {
+              "name": "Dark",
+              "value": "dark"
+            },
+            {
+              "name": "Custom path…",
+              "value": "custom"
+            }
+          ]
+        },
+        {
+          "component": "text",
+          "name": "style",
+          "label": "Form Specific styles path",
+          "valueType": "string",
+          "condition": {
+            "or": [
+              {
+                "===": [
+                  {
+                    "var": "theme"
+                  },
+                  "custom"
+                ]
+              },
+              {
+                "and": [
+                  {
+                    "!": {
+                      "var": "theme"
+                    }
+                  },
+                  {
+                    "!!": {
+                      "var": "style"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "component": "text",
+          "name": "themeName",
+          "label": "Theme name",
+          "valueType": "string",
+          "description": "Optional. Adds the class theme-<name> to the form so your stylesheet can be scoped to .form.theme-<name>. Use lowercase letters, numbers and hyphens.",
+          "condition": {
+            "===": [
+              {
+                "var": "theme"
+              },
+              "custom"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "...": "./models/form-components/_*.json#/models"
+    },
+    {
+      "...": "./components/*/_*.json#/models"
+    }
+  ],
+  "filters": [
+    {
+      "id": "form",
+      "components": [
+        "captcha",
+        "checkbox",
+        "checkbox-group",
+        "date-input",
+        "drop-down",
+        "email",
+        "file-input",
+        "form-accordion",
+        "form-button",
+        "form-fragment",
+        "form-image",
+        "form-modal",
+        "form-reset-button",
+        "form-submit-button",
+        "number-input",
+        "panel",
+        "password",
+        "plain-text",
+        "radio-group",
+        "rating",
+        "telephone-input",
+        "text-input",
+        "tnc",
+        "wizard",
+        "range"
+      ]
+    }
+  ]
+}
