@@ -17,7 +17,7 @@ the demo), and agent steps use their tools. APIs with no MCP server (the insurer
 Everything runs locally with mock data. No secrets are committed; `.env` is generated locally.
 Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-labeling).
 
-**Contents**: [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
+**Contents**: [Overview: architecture, decisions, AWS status](#overview-architecture-decisions-and-aws-status) · [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
 
 **Quick start**: `cd hackathon && npm start` (Node 22+), open the printed app link and follow the
 [Demo walkthrough](#demo-walkthrough).
@@ -25,6 +25,198 @@ Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-lab
 > **Keeping this README current.** Every change on this branch updates this file in the same commit: the
 > feature under [Features](#features) (what it does, code, real or mocked, how to try it), the steps to
 > run it, and an entry in the [Changelog](#changelog).
+
+## Overview: architecture, decisions and AWS status
+
+What this project is, how it runs today (everything on a laptop), where it's going (the authored
+workflow runs in AWS after every form submit, through the Forms Submission Service, FSS), what was
+decided and why, and what exists in AWS so far. Details of each feature are under
+[Features](#features); what changed when is in the [Changelog](#changelog); the local services in
+depth are under [Architecture](#architecture).
+
+### Today: what runs where
+
+| Piece | Code | Runs today | Kind |
+|---|---|---|---|
+| **Form Automations app** (Automations, wizard and diagram, Connections, Runs) | `tools/form-automations/` | Browser: localhost, or inside Experience Workspace (`?ref=local`) | Frontend |
+| **Form block `workflow` submit action** (submit, status tracker, review form opened from its link) | `blocks/form/workflow.js`, `constant.js`, `form.js` | Browser, on the EDS site | Frontend |
+| **Demo forms** (claim, review) | `hackathon/demo/forms/`, or DA documents (`npm run da:seed`) | localhost:3001, or aem.page | Content |
+| **Gateway** (`:8787`), five jobs: submission intake and attachments; signed event delivery to the engine; status and resume API; admin API (automations, connections, credentials, generate, refine, validate, test runs, runs); credential broker for tool calls | `hackathon/gateway/` | Laptop (Node) | Backend |
+| **Engine** (`:8790`): interpreter, agent loop, run state (runs waiting for a review included) | `hackathon/engine/` on `hackathon/packages/workflow-runtime/` | Laptop (Node, state in a JSON file) | Backend: the workflow runtime |
+| Mock Slack, email, Salesforce, HubSpot, Acme Policy Admin; Acme Fraud Check MCP server | `hackathon/mocks/`, `hackathon/agents/` | Laptop | Demo-only backend |
+| LLM | Amazon Bedrock (Claude Opus 5.5, Anthropic Messages API) | AWS (external) | External |
+
+**Workflows are data.** A workflow (`forms-workflow/v1` JSON: steps, conditions, connection ids, no
+secrets, no code) isn't deployed as code. One runtime runs every workflow; **Activate** stores the
+definition where that runtime reads it.
+
+### Target: AWS
+
+```mermaid
+flowchart LR
+  subgraph Browser
+    APP[Form Automations app<br/>tools/form-automations]
+    FORM[EDS form block<br/>workflow action + tracker]
+  end
+  subgraph FSS["Forms Submission Service (existing)"]
+    EDGE[forms.adobe.com] --> COLL[Collector Lambda]
+    COLL --> SNS[(SNS form-submission.fifo)]
+    SNS -->|submit-route = spreadsheet, email, ...| OTHER[(other consumers' queues)]
+  end
+  subgraph NEW["New: forms-workflow"]
+    SNS -->|submit-route = workflow| Q[(form-submission-workflow.fifo<br/>+ DLQ)]
+    Q -->|SQS event source mapping| RT[forms-workflow-service Lambda<br/>runtime package]
+    API[forms-workflow-api Lambda<br/>admin, status, resume links]
+    DDB[(DynamoDB<br/>automations, runs, connections)]
+    S3[(S3 attachments)]
+    SM[(Secrets Manager<br/>connection credentials, settings)]
+  end
+  FORM -->|submit, actionName workflow| EDGE
+  COLL -.files.-> S3
+  RT --> DDB & S3 & SM
+  RT -->|tools| EXT[MCP servers, REST APIs]
+  RT -->|LLM| BR[Amazon Bedrock]
+  APP -->|IMS| API
+  FORM -->|status, review prefill| API
+  API --> DDB & SM
+  APP -->|fd:submit binding| DA[(DA content)]
+```
+
+- A form whose `fd:submit` action is `workflow` submits to FSS like any form. The collector
+  publishes it to SNS; the `workflow` route delivers it to `form-submission-workflow.fifo`, and the
+  queue triggers the **runtime Lambda** (`forms-workflow-service`, built on the FSS consumer
+  template). It reads the automation's active definition from DynamoDB, runs the steps (agents call
+  tools with credentials from Secrets Manager, and Bedrock), and stores the run, the status and any
+  review links in DynamoDB.
+- **Human review resumes by submission.** A `human_review` step stores the run as waiting and sends
+  the reviewer a link to an AEM review form. That form's submission carries a hidden `resumeToken`
+  and goes through FSS and the same queue like any other; the runtime claims the link (hashed,
+  single use, with an expiry) and continues the run. No process waits for days, no webhook.
+- The **workflow API Lambda** (`forms-workflow-api`) is the gateway's admin API (IMS sign-in) and
+  public status and review-prefill routes, on the same stores. Activate writes the definition
+  version to DynamoDB; Test runs the runtime.
+
+| Today (laptop) | Target (AWS) |
+|---|---|
+| Gateway submission intake | FSS collector (exists), plus attachment upload to S3 (new) |
+| Gateway → engine signed webhook | Gone: SNS → SQS → runtime Lambda reads the submission directly |
+| Engine interpreter and run state | `forms-workflow-service` Lambda (runtime package), state in DynamoDB |
+| Review wait and resume (`?resume=` on the gateway) | Run stored as waiting; the review form's submission carries `resumeToken` through FSS and the queue |
+| Gateway admin API, generate and refine, status and resume API | `forms-workflow-api` Lambda (IMS for admin; a status link for the tracker) |
+| Gateway credential broker | Inside the runtime Lambda (`tools.js`): credentials from Secrets Manager, the automation's tool scope kept |
+| Engine adapter `local` | Runtime engine adapter: Activate writes the definition version, Test runs the runtime, Runs read the runs table |
+
+### Decision log
+
+| When | Decision | Why |
+|---|---|---|
+| 12-07 | Engine-neutral event contract (CloudEvents 1.0, Standard Webhooks signing) and agent task contract (`decision, confidence, summary, fields, nextAction`) | Works with any engine; agents are interchangeable |
+| 12-07 | No n8n (licensing); Workfront Fusion not the engine | Fusion scenarios can't wait days for a review, need a separate licence and have a limited connector set |
+| 12-08 | LLM: Amazon Bedrock, Claude Opus 5.5 via the Anthropic Messages API; failures fall back to rules, labeled "rules (no AI)" | Opus 5.5 isn't on Bedrock's OpenAI-compatible routes; nothing is called AI that wasn't |
+| 12-08 | Workflow diagram with an editable review after Generate; Refine with follow-up instructions | User request |
+| 12-08 | No A2A: agent steps are an LLM tool-use loop over **MCP connections**; deterministic steps stay | "Agent nodes that can access third-party MCPs"; A2A was overkill |
+| 12-08 | Positioning: forms-native case flow (human steps are AEM forms; status and resume), not a general workflow engine | Honest comparison with n8n and Fusion |
+| 12-09 | **Custom REST connectors** configured by hand (no AI generation), plus **Import from cURL** | "A custom connector, not a generator" |
+| 12-09 | Services the description names but that aren't connected become **placeholder steps**, connected in place (MCP, REST connector or cURL) | User request |
+| 12-09 | Slack, Email and Salesforce are **REST presets**; `notify` and `create_record` became `call_action` | Two connection kinds only: MCP server and REST API |
+| 12-09 | Connections tab as a **catalog** (Option A) | User's choice of three mockups |
+| 12-09 | Generate, Refine and Test show **real progress phases** with Cancel | User request |
+| 12-10 | Experience Workspace site `ravise5/forms-workflow` (public); code on branch `agentic-forms`; app via `?ref=local` (Chrome won't let a public origin reach localhost); IMS client `darkalley` with an `adobe.com` allowlist | The user's site; public is fine for the hackathon |
+| 12-10 | AWS target: one runtime Lambda from the FSS consumer template; workflows are data; review resumes via a submission with `resumeToken` | Fits the FSS consumer model; no long-running processes |
+| 12-10 | D1 activated definitions in **DynamoDB**, via the workflow API | Published DA and aem.live content is public; definitions hold business rules (thresholds, prompts) |
+| 12-10 | D2 **Forms dev account** only | Hackathon; no production |
+| 12-10 | D3 **SQS event source mapping**, not the template's EventBridge one-minute poll | Near-instant tracker updates; the Handler gets a records path with partial batch failures |
+| 12-10 | D4 **Bedrock API key in Secrets Manager** | Works now; IAM-role access to Bedrock can replace it later |
+| 12-10 | D5 **real changes** to the FSS shared library, collector and edge routing, in dev | The `workflow` submit type must exist end to end |
+| 12-10 | DLQ after **5** receives (other consumers use 10) | A failing run shouldn't repeat side effects 10 times |
+| 12-10 | **One secret per connection**; service settings in `/helix-deploy/vega/{function}` loaded by `@adobe/helix-shared-secrets` | Least privilege, no read-modify-write races on a shared per-host secret; same convention as the collector |
+
+### AWS deployment status
+
+**Created in the Forms dev account** (ap-south-1), tagged `project=forms-workflow`, `env=dev`; no
+existing resource was changed:
+
+| Resource | Name | Settings |
+|---|---|---|
+| SQS FIFO | `form-submission-workflow.fifo` | Visibility 900 s, retention 4 days, max message 1 MB, SSE-SQS, redrive to the DLQ after 5 receives; only `form-submission.fifo` may send |
+| SQS FIFO (DLQ) | `form-submission-workflow-dlq.fifo` | Retention 4 days, SSE-SQS |
+| SNS subscription | `form-submission.fifo` → the workflow queue | `FilterPolicy {"submit-route":["workflow"]}`, raw message delivery off (SNS envelope, like the other consumers) |
+| DynamoDB | `forms-workflow-automations` | On demand; `pk`, `sk` (strings); GSI `gsi1` (`gsi1pk`, `gsi1sk`, all attributes) |
+| DynamoDB | `forms-workflow-runs` | On demand; `pk`, `sk`; GSI `gsi1`; TTL attribute `expiresAt` |
+| DynamoDB | `forms-workflow-connections` | On demand; `pk`, `sk` |
+| S3 | `forms-workflow-attachments-{account}-ap-south-1` | Private, owner-enforced, SSE-S3, objects expire after 7 days |
+| Secrets Manager | `/helix-deploy/vega/forms-workflow-service` | The runtime Lambda's settings (LLM API, base URL, model, key) |
+
+**DynamoDB key layout** (implemented by the runtime package's AWS store):
+
+| Table | Record | `pk` | `sk` | `gsi1pk` / `gsi1sk` |
+|---|---|---|---|---|
+| automations | automation (app) | `AUTOMATION#{id}` | `META` | `SITE#{org}/{site}` / `AUTOMATION#{id}` |
+| automations | active definition | `AUTOMATION#{id}` | `ACTIVE` | |
+| automations | definition version | `AUTOMATION#{id}` | `VERSION#{n}` | |
+| runs | submission, its claim, its run | `RUN#{submissionId}` | `SUBMISSION`, `EXEC`, `RUN` | run: `AUTOMATION#{id}` / `{startedAt}` |
+| runs | review link | `RESUME#{sha256(token)}` | `RESUME` | |
+| connections | connection, credential metadata, data table | `SITE#{org}/{site}` | `CONNECTION#{id}`, `SECRET#{id}`, `TABLE#{name}` | |
+
+Records with form data (submissions, runs, review links) expire through `expiresAt`.
+
+**Secrets conventions**: the runtime and API Lambdas read their settings from
+`/helix-deploy/vega/forms-workflow-service` and `/helix-deploy/vega/forms-workflow-api`
+(`@adobe/helix-shared-secrets` loads them into `ctx.env`, like the collector's). Connection
+credentials are **one secret per connection** at
+`/helix-deploy/vega/forms-workflow/connections/{org}/{site}/{connectionId}`: the API Lambda writes
+them, the runtime reads them, and IAM is scoped to that prefix.
+
+**Pending, needs approval at deploy time:**
+- IAM role `vega-service-role-forms-workflow-consumer`: the workflow queue; the three tables, plus
+  read on the FSS form-configuration cache; the attachments bucket; the two secret paths; logs.
+- The `/helix-deploy/vega/forms-workflow-api` secret.
+- Lambda `vega--forms-workflow-service`, and its SQS event source mapping (batch size 1 to 5,
+  `ReportBatchItemFailures`).
+- The API Lambda, with a Function URL or a route.
+
+**Blockers:**
+- An Artifactory token for `@aemformssubmission/*`, to install the FSS shared library.
+- New repositories for the runtime and API Lambdas.
+- The FSS team's release of the shared library with the `workflow` submit type, and a redeploy of
+  the dev collector. Until then no submission reaches the workflow queue.
+- Short-lived AWS credentials (KLAM) expire every few hours.
+
+**Remaining tasks, in order:**
+
+1. Runtime package review fixes: recoverable claims, atomic run numbers, bounded run size, credential cache.
+2. `forms-workflow-service`: the runtime Lambda from the consumer template (`WorkflowProcessor`,
+   SQS records path with partial batch failures, `processSinglePost` for test runs). Code in
+   `hackathon/aws/forms-workflow-service/`.
+3. `forms-workflow-api`: the gateway's admin, status and review routes as a Lambda on the AWS
+   stores, with a Function URL that streams Generate and Refine progress.
+4. FSS changes, as patches for the FSS team:
+   - shared library: `workflow` type and validator;
+   - collector: upload files to S3 and reference them in the message;
+   - edge: `workflow` in the supported types, and a route;
+   - infrastructure definitions.
+5. Demo services (mock apps, Acme Fraud Check MCP) as Lambda handlers with Function URLs: a Lambda
+   can't reach the laptop.
+6. Deploy (needs the approvals above):
+   - runtime Lambda and event source mapping;
+   - API Lambda;
+   - the app and form block pointing at AWS (the form posts to FSS; the tracker and review form use the API).
+7. End to end in dev:
+   - DA claim form → FSS → runtime → agent and tools → review form → resume → Approved;
+   - confirmed in the downstream systems;
+   - dashboards and alarms (failure rate, DLQ depth);
+   - security review.
+
+### Related work
+
+Other garage-week teams built FSS consumers in the same dev account: a **webhook consumer** (posts
+the submission JSON to a URL) and an **OpenAPI-based REST consumer** (calls one operation of a stored
+spec, with credentials per form host). This project is the orchestration layer on top: agent steps,
+branching, human review through AEM forms, status and resume. We don't depend on either. Our REST
+connector stays compatible where it's cheap: basic credentials have the same shape
+(`{username, password}`); an API key is one value (theirs: `{value}`); OAuth client credentials use
+`clientId`/`clientSecret` (theirs: `client_id`/`client_secret`, plus `scope` and `token_auth`, which
+our connector has as connector settings). Importing an operation from their stored spec isn't built.
 
 ## Features
 
@@ -990,6 +1182,13 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Architecture, decisions and AWS status (docs only, 2026-12-10)
+
+- New [Overview](#overview-architecture-decisions-and-aws-status) near the top: what runs where
+  today, the AWS target architecture and the today → target mapping, the decision log with reasons,
+  the resources in the Forms dev account (with the DynamoDB key layout and secrets conventions),
+  pending approvals, blockers, the remaining tasks, and related work by other teams.
 
 ### Portable workflow runtime (checkpoint, 2026-12-10)
 
