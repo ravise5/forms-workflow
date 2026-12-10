@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import { createAwsStores } from '../src/aws/index.js';
 import { createRuntimeEngineAdapter } from '../src/engine-adapter.js';
 import { readAction, readRestConfig } from '../src/rest.js';
-import { createWorkflowRuntime, SubmissionRejected } from '../src/runtime.js';
+import {
+  boundRun, createWorkflowRuntime, MAX_RUN_BYTES, SubmissionRejected,
+} from '../src/runtime.js';
 import { permissionsOf, toolScope } from '../src/tools.js';
 import { fakeDynamo, fakeS3, fakeSecretsManager } from './fake-aws.js';
 
@@ -39,9 +41,23 @@ const DEFINITION = {
   ],
 };
 
-async function setup({ now } = {}) {
+/** The store, failing once on the first call of `method` for a key starting with `prefix`. */
+function flaky(kv, method, prefix) {
+  let armed = false;
+  const wrapped = Object.create(kv);
+  wrapped[method] = (key, ...rest) => {
+    if (armed && String(key).startsWith(prefix)) {
+      armed = false;
+      return Promise.reject(Object.assign(new Error('ProvisionedThroughputExceededException'), { name: 'ProvisionedThroughputExceededException' }));
+    }
+    return kv[method](key, ...rest);
+  };
+  return { kv: wrapped, arm: () => { armed = true; } };
+}
+
+async function setup({ now, fail } = {}) {
   const clients = { dynamodb: fakeDynamo(), s3: fakeS3(), secretsManager: fakeSecretsManager() };
-  const stores = createAwsStores({ WORKFLOW_TABLE: 'forms-workflow', ATTACHMENTS_BUCKET: 'attachments' }, clients);
+  const stores = createAwsStores({ ATTACHMENTS_BUCKET: 'attachments', WORKFLOW_SITE: 'ravise5/forms-workflow' }, { clients });
   const posted = [];
   const fetchImpl = async (url, init) => {
     posted.push({ url, headers: Object.fromEntries(new Headers(init.headers)), body: JSON.parse(init.body) });
@@ -60,13 +76,14 @@ async function setup({ now } = {}) {
       name: 'post_message', method: 'POST', path: '/messages', body: { text: '{{text}}' }, params: [{ name: 'text', type: 'string', required: true }],
     })],
   });
+  const faulty = fail ? flaky(stores.kv, ...fail) : null;
   const runtime = createWorkflowRuntime({
-    kv: stores.kv, secrets: stores.secrets, fetchImpl, ...(now && { now }),
+    kv: faulty?.kv || stores.kv, secrets: stores.secrets, fetchImpl, ...(now && { now }),
   });
   await runtime.definitions.put('auto_expenses', { definition: DEFINITION });
   await runtime.definitions.setActive('auto_expenses', true);
   return {
-    runtime, stores, clients, posted,
+    runtime, stores, clients, posted, arm: faulty?.arm,
   };
 }
 
@@ -113,19 +130,88 @@ test('a redelivery after the function stopped mid-run fails the run instead of r
   let clock = Date.parse('2026-12-10T00:00:00Z');
   const { runtime, stores } = await setup({ now: () => clock });
   // as left by a function that stopped while running: claimed, run started, never finished
-  await stores.kv.create('exec:msg-9', {});
+  await stores.kv.create('exec:msg-9', { state: 'executing', owner: 'claim_other' });
   await stores.kv.put('submission:msg-9', {
-    id: 'msg-9', status: 'PROCESSING', executionRef: 'run_9', history: [], audit: [],
+    id: 'msg-9', status: 'PROCESSING', executionRef: 'msg-9', history: [], audit: [],
   });
-  await stores.kv.put('run:run_9', {
-    id: 'run_9', number: 9, automationId: 'auto_expenses', status: 'running', leaseUntil: new Date(clock + 60000).toISOString(), steps: [],
+  await stores.kv.put('run:msg-9', {
+    id: 'msg-9', number: 9, automationId: 'auto_expenses', status: 'running', leaseUntil: new Date(clock + 60000).toISOString(), steps: [],
   });
   const early = await runtime.submit({ submissionId: 'msg-9', automationId: 'auto_expenses', data: {} });
-  assert.deepEqual([early.outcome, early.status], ['duplicate', 'running'], 'still within its lease: left alone');
+  assert.deepEqual([early.outcome, early.status, early.pending], ['duplicate', 'running', true], 'still within its lease: retry later');
   clock += 120000;
   const late = await runtime.submit({ submissionId: 'msg-9', automationId: 'auto_expenses', data: {} });
-  assert.deepEqual([late.outcome, late.status], ['duplicate', 'failed']);
+  assert.deepEqual([late.outcome, late.status, late.pending], ['duplicate', 'failed', false]);
   assert.equal((await runtime.getStatus('msg-9')).status, 'FAILED');
+  // claimed by an invocation that stopped before any step ran: taken over once the claim's lease is over
+  await stores.kv.create('exec:msg-10', { state: 'claimed', owner: 'claim_gone', leaseUntil: new Date(clock + 60000).toISOString() });
+  assert.equal((await runtime.submit({ submissionId: 'msg-10', automationId: 'auto_expenses', data: {} })).pending, true);
+  clock += 2 * 60000;
+  assert.deepEqual((await runtime.submit({ submissionId: 'msg-10', automationId: 'auto_expenses', data: {} })).status, 'waiting');
+});
+
+test('a start that failed before any step ran is retried by the next delivery', async () => {
+  let clock = Date.parse('2026-12-10T00:00:00Z');
+  const { runtime, posted, arm } = await setup({ now: () => clock, fail: ['put', 'run:'] });
+  const input = { submissionId: 'msg-1', automationId: 'auto_expenses', data: { amount: 9 } };
+  arm();
+  await assert.rejects(runtime.submit(input), /ProvisionedThroughput/);
+  assert.equal(posted.length, 0, 'nothing ran');
+  assert.equal((await runtime.submit(input)).pending, true, 'a delivery right away waits for the claim');
+  clock += 3 * 60000;
+  const retried = await runtime.submit(input);
+  assert.deepEqual([retried.outcome, retried.status], ['started', 'waiting']);
+  assert.equal(posted.length, 1);
+  assert.ok((await runtime.getRun('msg-1')).number > 1041, 'a failed attempt may leave a gap in the numbers');
+});
+
+test('a review that failed before the run continued is retried, and keeps its link', async () => {
+  let clock = Date.parse('2026-12-10T00:00:00Z');
+  const { runtime, posted, arm } = await setup({ now: () => clock, fail: ['update', 'run:'] });
+  await runtime.submit({ submissionId: 'msg-1', automationId: 'auto_expenses', data: { amount: 9 } });
+  const token = tokenOf(posted);
+  const review = { submissionId: 'msg-2', resumeToken: token, data: { decision: 'approve', note: 'ok' } };
+  arm();
+  await assert.rejects(runtime.submit(review), /ProvisionedThroughput/);
+  assert.equal((await runtime.getStatus('msg-1')).status, 'IN_REVIEW', 'the run still waits');
+  await assert.rejects(runtime.submit({ ...review, submissionId: 'msg-3' }), (e) => e.status === 410, 'the link is this review\'s');
+  clock += 3 * 60000;
+  const resumed = await runtime.submit(review);
+  assert.deepEqual([resumed.outcome, resumed.status], ['resumed', 'succeeded']);
+  assert.equal((await runtime.getStatus('msg-1')).status, 'COMPLETED');
+});
+
+test('a review refused after it was stored shows why on its tracker', async () => {
+  const { runtime, stores, posted } = await setup();
+  await runtime.submit({ submissionId: 'msg-1', automationId: 'auto_expenses', data: { amount: 9 } });
+  const token = tokenOf(posted);
+  // another review continued the run between this one's checks and its claim on the run
+  const original = stores.kv.update.bind(stores.kv);
+  let raced = false;
+  stores.kv.update = async (key, fn) => {
+    if (!raced && key === 'run:msg-1') {
+      raced = true;
+      await original(key, (r) => ({ ...r, status: 'running', resumedBy: 'msg-other' }));
+    }
+    return original(key, fn);
+  };
+  await assert.rejects(runtime.submit({ submissionId: 'msg-2', resumeToken: token, data: {} }), (e) => e.status === 409);
+  const status = await runtime.getStatus('msg-2');
+  assert.deepEqual([status.status, status.publicMessage], ['REJECTED', "The run isn't waiting for a review (it's running)"]);
+});
+
+test('runs too big for a DynamoDB item are stored trimmed', () => {
+  const huge = 'x'.repeat(200 * 1024);
+  const run = {
+    id: 'r', steps: [{ stepId: 'a', toolCalls: [{ result: huge }, { result: huge }] }], vars: { steps: { a: { output: { note: 'kept' } } }, input: { name: 'Maya' } },
+  };
+  const stored = boundRun(run);
+  assert.ok(new TextEncoder().encode(JSON.stringify(stored)).length <= MAX_RUN_BYTES);
+  assert.equal(stored.trimmed, true);
+  assert.match(stored.steps[0].toolCalls[0].result, /… \[trimmed\]$/);
+  assert.deepEqual(stored.vars, run.vars, 'variables are kept when the traces are enough');
+  assert.equal(run.steps[0].toolCalls[0].result.length, huge.length, 'the run being executed is untouched');
+  assert.equal(boundRun({ id: 'small', steps: [] }).trimmed, undefined);
 });
 
 test('tool scope: a workflow may only call the tools its definition names', () => {
@@ -153,7 +239,7 @@ test('the engine adapter: activate writes the definition; test runs work before 
   assert.deepEqual(created, { workflowId: 'auto_new', webhookUrl: null, version: 1 });
   assert.equal((await engine.updateWorkflow('auto_new', { name: 'New', definition: DEFINITION })).version, 2);
   const { runId } = await engine.testRun('auto_new', { data: { submissionId: 'test-1', data: { amount: 3 } } });
-  assert.match(runId, /^run_/);
+  assert.equal(runId, 'test-1', 'a run is named after the submission that started it');
   const run = await engine.getRun(runId);
   assert.equal(run.test, true);
   assert.equal(run.version, 2);

@@ -17,7 +17,7 @@ submissions. The same code runs on a laptop (the hackathon demo) and in AWS (the
 | `definition.js`, `migrate.js`, `diff.js`, `expressions.js` | Definition schema and validation, migration of older definitions, step-level diffs, `{{ templates }}` and conditions. |
 | `engine-adapter.js` | The gateway's engine adapter on the runtime: Activate writes the definition into the store the runtime reads (decision D1). |
 | `store.js`, `file-store.js`, `secrets.js`, `stores.js` | Local stores: records in memory or in a folder, credentials encrypted with a master key. |
-| `aws/` | AWS stores: records in DynamoDB, attachments in S3, credentials in Secrets Manager. Needs the AWS SDK (`npm install` here). |
+| `aws/` | AWS stores for the Forms dev account's resources: records in three DynamoDB tables, attachments in S3, one Secrets Manager secret per connection. Needs the AWS SDK (`npm install` here). |
 | `url-check.js`, `util.js`, `own.js`, `crypto-box.js` | Outbound URL checks (no private addresses), helpers. |
 
 The core modules use only Web APIs and Node built-ins. The laptop demo imports them by path, so
@@ -27,10 +27,10 @@ The core modules use only Web APIs and Node built-ins. The laptop demo imports t
 
 ```js
 import { createWorkflowRuntime, createLlm, SubmissionRejected } from '@forms-workflow/runtime';
-import { createAwsStores, withSecretEnv } from '@forms-workflow/runtime/aws';
+import { createAwsStores } from '@forms-workflow/runtime/aws';
 
-const env = await withSecretEnv(process.env, secretsManagerClient); // LLM_API_KEY_SECRET_ID → LLM_API_KEY
-const { kv, secrets, blobs } = createAwsStores(env);
+// LLM settings: context.env, from /helix-deploy/vega/{function} (helix-shared-secrets)
+const { kv, secrets, blobs } = createAwsStores(env, { site: 'ravise5/forms-workflow' });
 const runtime = createWorkflowRuntime({
   kv, secrets, llm: createLlm(env),
   attachmentUrl: (a) => (a.s3Key ? blobs.url(null, { s3Key: a.s3Key }) : a.url),
@@ -45,6 +45,7 @@ try {
     formPath,
   });
   // outcome: started | resumed | duplicate (a redelivery: nothing ran twice)
+  // duplicate with pending: the first delivery may still be running: retry later
 } catch (e) {
   if (e instanceof SubmissionRejected) { /* permanent: unknown or paused automation, bad link. Don't retry. */ }
   else throw e;            // transient: let the queue retry
@@ -53,39 +54,61 @@ try {
 
 ## Records
 
-All in one key/value store (one DynamoDB table in AWS, partition key `pk` = record type, sort
-key `sk` = id), in the shapes the gateway uses, so the workflow API and the app read them as is.
+Record keys (`type:id`) are the gateway's, so the workflow API and the app read them as is. The
+memory and file stores keep them in one map; the DynamoDB store (`aws/dynamodb.js`) maps them to the
+three tables in the Forms dev account:
 
-| Key | What | Kept |
-|---|---|---|
-| `workflow:{automationId}` | Activated definitions: `definition`, `version`, earlier `definitions`, `active` | Always |
-| `submission:{id}` | Status, public message, history, audit of tool calls, form data (never the resume token) | `RECORD_TTL_DAYS` (30) |
-| `exec:{submissionId}` | Idempotency: created once, with a conditional put | `RECORD_TTL_DAYS` |
-| `run:{runId}` | The run: steps (trace), variables, waiting state, lease | `RECORD_TTL_DAYS` |
-| `resume:{sha256(token)}` | Review links: hashed, single use, expiry (7 days max) | Until a day after expiry |
-| `connection:{id}`, `secret:{id}` | Connections and credential metadata (values in Secrets Manager) | Always |
-| `counter:runs` | Run numbers (claim numbers in the demo) | Always |
+| Key | Table | `pk` | `sk` | Notes |
+|---|---|---|---|---|
+| `automation:{id}` | `forms-workflow-automations` | `AUTOMATION#{id}` | `META` | `gsi1`: `SITE#{org}/{site}`, `AUTOMATION#{id}` (listing) |
+| `workflow:{id}` | `forms-workflow-automations` | `AUTOMATION#{id}` | `ACTIVE` | the current definition, its version, `active` |
+| `workflow-version:{id}/{n}` | `forms-workflow-automations` | `AUTOMATION#{id}` | `VERSION#{n}` | each version's definition (runs show the one they ran) |
+| `generation:{id}`, `refinement:{id}` | `forms-workflow-automations` | `GENERATION#{id}`, `REFINEMENT#{id}` | same as pk prefix | the app's drafts |
+| `submission:{id}` | `forms-workflow-runs` | `RUN#{submissionId}` | `SUBMISSION` | status, history, audit, form data (never the resume token); TTL |
+| `exec:{id}` | `forms-workflow-runs` | `RUN#{submissionId}` | `EXEC` | the claim: `claimed` (with a short lease), then `executing`; TTL |
+| `run:{id}` | `forms-workflow-runs` | `RUN#{submissionId}` | `RUN` | the run (id = the submission that started it); `gsi1`: `AUTOMATION#{id}`, `{startedAt}`; TTL |
+| `resume:{sha256(token)}` | `forms-workflow-runs` | `RESUME#{hash}` | `RESUME` | review links: single use, expiry; TTL a day after expiry |
+| `counter:runs` | `forms-workflow-runs` | `COUNTER#runs` | `COUNTER` | run numbers, a number attribute incremented atomically |
+| `connection:{id}`, `secret:{id}`, `table:{name}` | `forms-workflow-connections` | `SITE#{org}/{site}` | `CONNECTION#{id}`, `SECRET#{id}`, `TABLE#{name}` | per site; credential values are in Secrets Manager |
+
+Each item holds the record as JSON (`json`), a `version` for optimistic updates, `type`, and
+`expiresAt` (epoch seconds, `RECORD_TTL_DAYS`, default 30) on records with form data. Credentials
+are one secret per connection: `/helix-deploy/vega/forms-workflow/connections/{org}/{site}/{connectionId}`.
 
 ## Delivery guarantees
 
-- **At most once per submission.** `exec:{submissionId}` is created with a conditional put before
-  anything runs. A redelivered message finds it and runs nothing (`outcome: 'duplicate'`).
-- **A run that stopped mid-way isn't run again.** A run that stopped mid-way (the function timed out
-  or crashed) is past its lease (`leaseSeconds`, 15 minutes) on the next delivery. It's marked
-  failed and the submitter sees "Our team will contact you". Steps may have had side effects, so
-  repeating them isn't safe. Set the queue's visibility timeout above the longest run, so a slow run
-  isn't redelivered while it's still going.
-- **Review links work once.** The link is claimed atomically (`usedAt`). A second submission with
-  the same token is refused (410) and so is an expired one.
+- **Steps run at most once per submission.** Before anything runs, the submission is claimed
+  (`exec:{id}`, a conditional put). A redelivery of a submission whose run started executing runs
+  nothing (`outcome: 'duplicate'`).
+- **A failure before any step ran is retried.** A claim that never reached `executing` (a store
+  error, a throttled call) is taken over by the next delivery once its short lease (2 minutes) is
+  over, so the queue's retry does the work. A review's link and its waiting run stay reserved for
+  that review submission meanwhile.
+- **A run that stopped mid-way isn't run again.** A run still `running` past its lease
+  (`leaseSeconds`, at least the function's timeout) is marked failed, and the submitter sees "Our
+  team will contact you"; its steps may have had side effects. A redelivery inside the lease is
+  `pending`: the consumer retries it later.
+- **Review links work once.** Everything that can refuse a review (unknown, used or expired link,
+  a run that isn't waiting) is checked before anything is stored. The link is then claimed
+  atomically and the run moves from `waiting` to `running` with a conditional update, so two
+  reviews can't both continue it; a review refused after it was stored shows `REJECTED` with the
+  reason.
+- **Runs fit a DynamoDB item.** Above 350 KB, long strings in step traces (tool results, HTTP
+  bodies), then in step outputs, are cut and the run is marked `trimmed`. Form data isn't cut.
+- **Credentials apply at once.** The Secrets Manager store reads a credential's metadata on every
+  use and its value when it changed, so a rotation or deletion in the workflow API reaches the
+  runtime on the next call.
 - Tool calls carry idempotency keys (`{submissionId}:{stepId}`) for APIs that drop duplicates.
 
 ## Tests
 
 ```bash
 npm install                    # the AWS SDK, from registry.npmjs.org
-npm test                       # node:test: AWS stores against in-memory fakes of the clients,
-                               # the runtime on them (duplicates, resume, expiry, interrupted runs),
-                               # tool scope, the engine adapter
+npm test                       # node:test: the DynamoDB key layout, conditional writes, atomic
+                               # counters, listing, S3, Secrets Manager (naming, rotation, restore),
+                               # all against in-memory fakes of the clients; the runtime on them:
+                               # concurrent duplicates, resume and single-use links, expiry,
+                               # retries after transient failures, interrupted runs, trimmed runs
 ```
 
 `hackathon/test/runtime.test.js` (`npm test` in `hackathon/`) runs the demo's claims workflow

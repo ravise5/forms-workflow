@@ -7,10 +7,13 @@
  *   kv       records: get, put, create (conditional), update (atomic), delete, list(prefix)
  *   secrets  connection credentials: get(id) → metadata, reveal(id) → value
  * Records (the gateway's shapes, so the status API and the app read either):
- *   workflow:{automationId}   activated definitions: {definition, version, definitions{}, active}
+ *   workflow:{automationId}   the current definition, its version and whether it's active
+ *   workflow-version:{automationId}/{n}   each version's definition (runs show the one they ran)
  *   submission:{id}           status, publicMessage, history, audit, data (no resume token)
- *   exec:{submissionId}       idempotency: created once per submission (conditional put)
- *   run:{runId}               the run: status, steps (trace), vars, waiting state, lease
+ *   exec:{submissionId}       the claim: created once per submission (conditional put), then
+ *                             `executing` once steps may have side effects
+ *   run:{submissionId}        the run, by the id of the submission that started it: status,
+ *                             steps (trace), vars, waiting state, lease
  *   resume:{sha256(token)}    resume links: hashed, single use, with an expiry
  *
  * Human review: a human_review step creates a resume link and the run waits. The review form's
@@ -33,8 +36,11 @@ export const STATUSES = ['QUEUED', 'DELIVERED', 'PROCESSING', 'AWAITING_INPUT', 
 export const STEP_STATUSES = ['PROCESSING', 'AWAITING_INPUT', 'IN_REVIEW', 'COMPLETED', 'REJECTED', 'FAILED'];
 export const RESUME_TTL_SECONDS = 7 * 24 * 3600;
 const MAX_AUDIT = 100;
-const MAX_VERSIONS = 20;
 const FIRST_RUN_NUMBER = 1041;
+// how long a claim may wait for its run to start executing; after that, another delivery takes over
+const CLAIM_SECONDS = 120;
+// DynamoDB items are at most 400 KB: run traces are trimmed above this
+export const MAX_RUN_BYTES = 350 * 1024;
 const FAILED_MESSAGE = "We couldn't finish processing automatically. Our team will contact you.";
 
 /**
@@ -70,6 +76,31 @@ export function publicStatus(record) {
 }
 
 const clip = (text, max) => String(text ?? '').slice(0, max);
+const bytes = (value) => new TextEncoder().encode(JSON.stringify(value)).length;
+
+/** Cuts strings longer than `limit` anywhere in a value. */
+function cut(value, limit) {
+  if (typeof value === 'string') return value.length > limit ? `${value.slice(0, limit)}… [trimmed]` : value;
+  if (Array.isArray(value)) return value.map((v) => cut(v, limit));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, cut(v, limit)]));
+  return value;
+}
+
+/**
+ * The run as stored: within `max` bytes (a DynamoDB item holds 400 KB). Long strings are cut in the
+ * step traces first (tool results, HTTP bodies), then in step outputs; `trimmed` says so. Form
+ * data isn't cut. The run being executed keeps everything.
+ */
+export function boundRun(run, max = MAX_RUN_BYTES) {
+  if (bytes(run) <= max) return run;
+  const attempts = [
+    ...[4000, 1000, 200].map((limit) => ({ ...run, steps: cut(run.steps, limit), trimmed: true })),
+    ...[2000, 300].map((limit) => ({
+      ...run, steps: cut(run.steps, 200), vars: { ...run.vars, steps: cut(run.vars?.steps, limit) }, trimmed: true,
+    })),
+  ];
+  return attempts.find((attempt) => bytes(attempt) <= max) || attempts.at(-1);
+}
 
 /**
  * @param {Object} options
@@ -83,7 +114,8 @@ const clip = (text, max) => String(text ?? '').slice(0, max);
  * @param {Function} [options.fetchImpl]
  * @param {Function} [options.now]
  * @param {Function} [options.log] - log(message, details); never given tokens, credentials or form data
- * @param {number} [options.leaseSeconds] - How long a run may take before a redelivery counts it as interrupted
+ * @param {number} [options.leaseSeconds] - How long a run may take before a redelivery counts it as
+ *   interrupted: at least the function's timeout; the queue's visibility timeout must be longer
  */
 export function createWorkflowRuntime({
   kv,
@@ -104,10 +136,8 @@ export function createWorkflowRuntime({
     secrets, checkUrl, checkHost, fetchImpl, now,
   });
 
-  async function nextRunNumber() {
-    await kv.create('counter:runs', { value: FIRST_RUN_NUMBER });
-    return (await kv.update('counter:runs', (c) => ({ value: c.value + 1 }))).value;
-  }
+  // an atomic increment (DynamoDB ADD): no contention between concurrent starts
+  const nextRunNumber = () => kv.increment('counter:runs', FIRST_RUN_NUMBER);
 
   // --- definitions (activated in the workflow API, read here) ---
 
@@ -116,29 +146,33 @@ export function createWorkflowRuntime({
       return kv.get(`workflow:${automationId}`);
     },
 
-    /** Saves a new version of an automation's workflow. Keeps the earlier ones for older runs. */
+    /** The definition of one version (what a run executed), or the current one. */
+    async version(automationId, version) {
+      const record = version ? await kv.get(`workflow-version:${automationId}/${version}`) : null;
+      return record?.definition || (await kv.get(`workflow:${automationId}`))?.definition || null;
+    },
+
+    /** Saves a new version of an automation's workflow; earlier versions stay for older runs. */
     async put(automationId, { name, definition, forms }) {
       const errors = validateDefinition(definition);
       if (errors.length) throw new HttpError(400, 'invalid_definition', errors.join('; '));
       const key = `workflow:${automationId}`;
       const at = iso(now());
-      const record = {
-        id: automationId, name: name || definition.name, active: false, version: 0, definitions: {}, createdAt: at,
-      };
-      await kv.create(key, record);
-      return kv.update(key, (current) => {
-        const version = current.version + 1;
-        const kept = Object.entries(current.definitions || {}).sort(([a], [b]) => Number(b) - Number(a)).slice(0, MAX_VERSIONS - 1);
-        return {
-          ...current,
-          name: name || definition.name,
-          definition,
-          definitions: Object.fromEntries([[String(version), definition], ...kept]),
-          version,
-          ...(forms && { forms }),
-          updatedAt: at,
-        };
+      await kv.create(key, {
+        id: automationId, name: name || definition.name, active: false, version: 0, createdAt: at,
       });
+      const record = await kv.update(key, (current) => ({
+        ...current,
+        name: name || definition.name,
+        definition,
+        version: current.version + 1,
+        ...(forms && { forms }),
+        updatedAt: at,
+      }));
+      await kv.put(`workflow-version:${automationId}/${record.version}`, {
+        automationId, version: record.version, definition, createdAt: at,
+      });
+      return record;
     },
 
     async setActive(automationId, active) {
@@ -215,7 +249,7 @@ export function createWorkflowRuntime({
   // --- runs ---
 
   async function saveRun(run) {
-    await kv.put(`run:${run.id}`, run);
+    await kv.put(`run:${run.id}`, boundRun(run));
   }
 
   /** The interpreter's side effects, for one run. */
@@ -325,14 +359,33 @@ export function createWorkflowRuntime({
   }
 
   /**
-   * Stores the submission (or takes over one the workflow API created, e.g. for a test run) and
-   * claims it for execution. Returns null when it was claimed before (a redelivery).
+   * Claims a submission for this invocation: {owner}, or {existing} when another delivery has it.
+   * A claim whose run never started executing (the invocation failed before any step ran) is taken
+   * over once its short lease is over, so a retry after a transient error does the work.
    */
-  async function claim(input, { automationId, type, resumeOf = null }) {
+  async function claimExec(submissionId) {
+    const owner = randomId('claim', 12);
+    const leaseUntil = iso(now() + CLAIM_SECONDS * 1000);
+    if (await kv.create(`exec:${submissionId}`, {
+      submissionId, at: iso(now()), state: 'claimed', owner, leaseUntil,
+    })) return { owner };
+    const current = await kv.update(`exec:${submissionId}`, (e) => (e.state === 'claimed' && Date.parse(e.leaseUntil) < now()
+      ? {
+        ...e, owner, leaseUntil, attempts: (e.attempts || 1) + 1,
+      } : e));
+    return current?.owner === owner ? { owner } : { existing: current };
+  }
+
+  /** From here on steps may have side effects: a redelivery never repeats them. */
+  async function markExecuting(submissionId, owner) {
+    const exec = await kv.update(`exec:${submissionId}`, (e) => (e.owner === owner ? { ...e, state: 'executing', executingAt: iso(now()) } : e));
+    if (exec?.owner !== owner) throw new Error('Another delivery took over this submission');
+  }
+
+  /** Stores the submission, or keeps the one already there (a retry, or a test run the workflow API created). */
+  async function saveSubmission(input, { automationId, type, resumeOf = null }) {
     const at = iso(now());
     const { submissionId } = input;
-    const claimed = await kv.create(`exec:${submissionId}`, { submissionId, at });
-    if (!claimed) return null;
     const fresh = {
       id: submissionId,
       type,
@@ -354,28 +407,46 @@ export function createWorkflowRuntime({
       updatedAt: at,
     };
     if (!await kv.create(`submission:${submissionId}`, fresh)) {
-      // created by the workflow API (test runs): keep its record
       await kv.update(`submission:${submissionId}`, (r) => ({ ...r, resumeOf: r.resumeOf || resumeOf }));
     }
     return kv.get(`submission:${submissionId}`);
   }
 
-  /** A redelivered submission: the run already happened, or was interrupted (then it fails). */
-  async function redelivered(submissionId) {
+  /** Rejects a submission that was already stored, so its tracker shows why. */
+  async function refuse(submissionId, error) {
+    await kv.update(`submission:${submissionId}`, (r) => transition({ ...r, publicMessage: clip(error.message, 300) }, 'REJECTED', iso(now())))
+      .catch(() => {});
+    throw error;
+  }
+
+  /**
+   * A redelivered submission. A claim that hasn't started executing, or a run inside its lease,
+   * may still be going (another invocation): `pending`, so the queue retries later. A run past its
+   * lease was interrupted: it fails, it isn't repeated (its steps may have had side effects).
+   * Finished or waiting runs: nothing to do.
+   */
+  async function redelivered(submissionId, exec) {
+    if (exec?.state !== 'executing') {
+      return {
+        outcome: 'duplicate', submissionId, runId: null, status: 'claimed', pending: true,
+      };
+    }
     const submission = await kv.get(`submission:${submissionId}`);
     const run = submission?.executionRef ? await kv.get(`run:${submission.executionRef}`) : null;
-    if (run?.status === 'running' && run.leaseUntil && Date.parse(run.leaseUntil) < now()) {
-      // never re-run steps that may have had side effects: fail the run instead
-      run.status = 'failed';
-      run.error = 'The run was interrupted (the workflow function stopped before it finished)';
-      run.finishedAt = iso(now());
-      run.leaseUntil = null;
-      await saveRun(run);
-      await updateSubmission(submissionId, { status: 'FAILED', publicMessage: FAILED_MESSAGE }).catch(() => {});
-      log('interrupted run marked failed', { runId: run.id, submissionId });
+    const interrupted = !run || (run.status === 'running' && Date.parse(run.leaseUntil) < now());
+    if (interrupted) {
+      if (run) {
+        Object.assign(run, {
+          status: 'failed', error: 'The run was interrupted (the workflow function stopped before it finished)', finishedAt: iso(now()), leaseUntil: null,
+        });
+        await saveRun(run);
+      }
+      if (submission) await updateSubmission(submissionId, { status: 'FAILED', publicMessage: FAILED_MESSAGE }).catch(() => {});
+      log('interrupted submission marked failed', { runId: run?.id || null, submissionId });
     }
+    const status = interrupted ? 'failed' : run.status;
     return {
-      outcome: 'duplicate', submissionId, runId: run?.id || null, status: run?.status || null,
+      outcome: 'duplicate', submissionId, runId: run?.id || null, status, pending: status === 'running',
     };
   }
 
@@ -413,66 +484,94 @@ export function createWorkflowRuntime({
     };
   }
 
+  /** A submission whose run already executed: a redelivery, whatever changed since. */
+  async function executed(submissionId) {
+    const prior = await kv.get(`exec:${submissionId}`);
+    return prior?.state === 'executing' ? redelivered(submissionId, prior) : null;
+  }
+
   async function start(input) {
-    const { automationId } = input;
+    const { automationId, submissionId } = input;
+    const done = await executed(submissionId);
+    if (done) return done;
     const workflow = typeof automationId === 'string' ? await definitions.get(automationId) : null;
     if (!workflow?.definition) throw new SubmissionRejected(404, 'automation_not_found', `No workflow is set up for automation "${automationId}"`);
     if (!workflow.active && !input.test) throw new SubmissionRejected(409, 'automation_inactive', `The workflow of automation "${automationId}" isn't active`);
-    const submission = await claim(input, { automationId, type: 'created' });
-    if (!submission) return redelivered(input.submissionId);
-    const number = await nextRunNumber();
+    const { owner, existing } = await claimExec(submissionId);
+    if (!owner) return redelivered(submissionId, existing);
+    const submission = await saveSubmission(input, { automationId, type: 'created' });
+    // a retry after a failed start keeps the run (and its number) it got before
+    const before = await kv.get(`run:${submissionId}`);
     const run = {
-      id: `run_${number}_${now().toString(36)}`,
-      number,
+      // one run per submission that starts one: the run's id is the submission's
+      id: submissionId,
+      number: before?.number ?? await nextRunNumber(),
       automationId,
       workflowId: automationId,
       workflowName: workflow.name,
       version: workflow.version,
-      submissionId: input.submissionId,
+      submissionId,
       test: Boolean(input.test),
       status: 'running',
-      startedAt: iso(now()),
+      startedAt: before?.startedAt || iso(now()),
       leaseUntil: iso(now() + leaseSeconds * 1000),
       steps: [],
     };
-    await saveRun(run);
-    await kv.update(`submission:${input.submissionId}`, (r) => transition({ ...r, executionRef: run.id }, 'PROCESSING', iso(now())));
-    input.onStart?.({ runId: run.id });
-    log(`starting ${run.id}${run.test ? ' (test)' : ''}`, { submissionId: input.submissionId, automationId });
     const attachments = await attachmentsWithUrls(input.attachments);
+    await saveRun(run);
+    await kv.update(`submission:${submissionId}`, (r) => transition({ ...r, executionRef: run.id }, 'PROCESSING', iso(now())));
+    await markExecuting(submissionId, owner);
+    input.onStart?.({ runId: run.id });
+    log(`starting ${run.id}${run.test ? ' (test)' : ''}`, { submissionId, automationId });
     await execute(run, {
       definition: workflow.definition,
       event: eventFor(submission, { automationId, attachments, data: linkData(input.data, attachments) }),
       submission,
     });
     return {
-      outcome: 'started', submissionId: input.submissionId, runId: run.id, status: run.status,
+      outcome: 'started', submissionId, runId: run.id, status: run.status,
     };
   }
 
   async function resume(input, token) {
+    const { submissionId } = input;
+    const done = await executed(submissionId);
+    if (done) return done;
+    // everything that can refuse the review is checked before anything is stored
     const { key, link } = await openResumeLink(token);
-    if (link.usedAt && link.resumedSubmissionId !== input.submissionId) {
+    if (link.usedAt && link.resumedSubmissionId !== submissionId) {
       throw new SubmissionRejected(410, 'resume_link_used', 'Resume link was already used');
     }
     const original = await kv.get(`submission:${link.submissionId}`);
-    const run = link.runId ? await kv.get(`run:${link.runId}`) : null;
-    if (!original || !run) throw new SubmissionRejected(404, 'run_not_found', 'The workflow run of this review no longer exists');
-    const submission = await claim(input, { automationId: original.automationId, type: 'resumed', resumeOf: original.id });
-    if (!submission) return redelivered(input.submissionId);
-    const used = await kv.update(key, (l) => (l.usedAt ? l : { ...l, usedAt: iso(now()), resumedSubmissionId: input.submissionId }));
-    if (used.resumedSubmissionId !== input.submissionId) throw new SubmissionRejected(410, 'resume_link_used', 'Resume link was already used');
-    if (run.status !== 'waiting') throw new SubmissionRejected(409, 'run_not_waiting', `The run isn't waiting for a review (it's ${run.status})`);
-    const workflow = await definitions.get(run.automationId);
-    const definition = workflow?.definitions?.[String(run.version)] || workflow?.definition;
+    const found = link.runId ? await kv.get(`run:${link.runId}`) : null;
+    if (!original || !found) throw new SubmissionRejected(404, 'run_not_found', 'The workflow run of this review no longer exists');
+    const ours = (r) => r.status === 'running' && r.resumedBy === submissionId;
+    if (found.status !== 'waiting' && !ours(found)) {
+      throw new SubmissionRejected(409, 'run_not_waiting', `The run isn't waiting for a review (it's ${found.status})`);
+    }
+    const definition = await definitions.version(found.automationId, found.version);
     if (!definition) throw new SubmissionRejected(404, 'automation_not_found', 'The workflow of this run no longer exists');
-    run.status = 'running';
-    run.leaseUntil = iso(now() + leaseSeconds * 1000);
-    await saveRun(run);
-    await kv.update(`submission:${input.submissionId}`, (r) => transition({ ...r, executionRef: run.id }, 'PROCESSING', iso(now())));
-    input.onStart?.({ runId: run.id });
-    log(`resuming ${run.id}`, { submissionId: input.submissionId, resumeOf: original.id });
+
+    const { owner, existing } = await claimExec(submissionId);
+    if (!owner) return redelivered(submissionId, existing);
+    const submission = await saveSubmission(input, { automationId: original.automationId, type: 'resumed', resumeOf: original.id });
+    const used = await kv.update(key, (l) => (l.usedAt ? l : { ...l, usedAt: iso(now()), resumedSubmissionId: submissionId }));
+    if (used.resumedSubmissionId !== submissionId) {
+      return refuse(submissionId, new SubmissionRejected(410, 'resume_link_used', 'Resume link was already used'));
+    }
+    // waiting → running, only once: a concurrent review of the same run is refused
+    const run = await kv.update(`run:${found.id}`, (r) => (r.status === 'waiting' || ours(r)
+      ? {
+        ...r, status: 'running', resumedBy: submissionId, leaseUntil: iso(now() + leaseSeconds * 1000),
+      } : r));
+    if (!ours(run)) {
+      return refuse(submissionId, new SubmissionRejected(409, 'run_not_waiting', `The run isn't waiting for a review (it's ${run.status})`));
+    }
     const attachments = await attachmentsWithUrls(input.attachments);
+    await kv.update(`submission:${submissionId}`, (r) => transition({ ...r, executionRef: run.id }, 'PROCESSING', iso(now())));
+    await markExecuting(submissionId, owner);
+    input.onStart?.({ runId: run.id });
+    log(`resuming ${run.id}`, { submissionId, resumeOf: original.id });
     await execute(run, {
       definition,
       event: eventFor(submission, { automationId: run.automationId, attachments, data: linkData(input.data, attachments) }),
@@ -480,7 +579,7 @@ export function createWorkflowRuntime({
       submission,
     });
     return {
-      outcome: 'resumed', submissionId: input.submissionId, runId: run.id, status: run.status, resumeOf: original.id,
+      outcome: 'resumed', submissionId, runId: run.id, status: run.status, resumeOf: original.id,
     };
   }
 
@@ -499,7 +598,8 @@ export function createWorkflowRuntime({
      * @param {string} [input.formPath]
      * @param {boolean} [input.test]
      * @param {Function} [input.onStart] - Called with {runId} once the run is stored, before it runs
-     * @returns {Promise<{outcome: 'started'|'resumed'|'duplicate', submissionId, runId, status}>}
+     * @returns {Promise<{outcome: 'started'|'resumed'|'duplicate', submissionId, runId, status, pending?}>}
+     *   pending: a duplicate whose first delivery may still be running; retry it later
      * @throws {SubmissionRejected} Permanently unprocessable (don't retry)
      */
     async submit(input) {
@@ -528,17 +628,17 @@ export function createWorkflowRuntime({
     async getRun(runId) {
       const run = typeof runId === 'string' ? await kv.get(`run:${runId}`) : null;
       if (!run) return null;
-      const workflow = await definitions.get(run.automationId);
       const { vars, waiting, ...rest } = run;
       return {
         ...rest,
         waitingFor: waiting ? { stepId: waiting.step.id, name: waiting.step.name } : null,
-        definition: workflow?.definitions?.[String(run.version)] || workflow?.definition || null,
+        definition: await definitions.version(run.automationId, run.version),
       };
     },
 
     async listRuns({ automationId, limit = 50 } = {}) {
-      const runs = (await kv.list('run:')).filter((r) => !automationId || r.automationId === automationId);
+      // by automation: an index query in DynamoDB (gsi1); the memory and file stores filter
+      const runs = (await kv.list('run:', { automationId, limit })).filter((r) => !automationId || r.automationId === automationId);
       return runs.sort((a, b) => b.number - a.number).slice(0, limit).map((r) => ({
         id: r.id,
         number: r.number,

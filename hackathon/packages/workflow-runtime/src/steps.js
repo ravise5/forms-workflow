@@ -135,16 +135,23 @@ export function createAssessor({ llm, fetchImpl = (...args) => fetch(...args), l
   };
 }
 
-/** Lookup in a JSON data table ({key, rows}) from the tables directory. */
-export function createLookup(tablesDir) {
+/**
+ * Lookup in a JSON data table ({key, rows}): from a folder of `{table}.json` files, or from a
+ * loader, async (table) → {key, rows} or null (e.g. `table:{name}` records in DynamoDB).
+ */
+export function createLookup(source) {
+  const load = typeof source === 'function'
+    ? source
+    : async (table) => JSON.parse(await readFile(join(source, `${table}.json`), 'utf8'));
   return async function lookup(table, key) {
     if (!/^[a-z0-9_-]+$/i.test(table)) throw new Error(`Invalid table name "${table}"`);
     let data;
     try {
-      data = JSON.parse(await readFile(join(tablesDir, `${table}.json`), 'utf8'));
+      data = await load(table);
     } catch (e) {
-      throw new Error(`Table "${table}" not found`);
+      data = null;
     }
+    if (!data || !Array.isArray(data.rows)) throw new Error(`Table "${table}" not found`);
     const wanted = String(key ?? '').trim().toUpperCase();
     const row = data.rows.find((r) => String(r[data.key]).toUpperCase() === wanted);
     return {

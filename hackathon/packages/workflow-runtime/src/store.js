@@ -25,6 +25,14 @@ export default class MemoryStore {
     this.onChange?.(this);
   }
 
+  /** Adds one to a counter (starting from `start`) and returns the new value, atomically. */
+  async increment(key, start = 0) {
+    const value = (this.records.get(key)?.value ?? start) + 1;
+    this.records.set(key, { value });
+    this.onChange?.(this);
+    return value;
+  }
+
   /** Stores `value` only if `key` doesn't exist (a conditional put). Returns whether it did. */
   async create(key, value) {
     if (this.records.has(key)) return false;

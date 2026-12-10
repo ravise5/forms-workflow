@@ -154,8 +154,10 @@ existing resource was changed:
 | automations | automation (app) | `AUTOMATION#{id}` | `META` | `SITE#{org}/{site}` / `AUTOMATION#{id}` |
 | automations | active definition | `AUTOMATION#{id}` | `ACTIVE` | |
 | automations | definition version | `AUTOMATION#{id}` | `VERSION#{n}` | |
-| runs | submission, its claim, its run | `RUN#{submissionId}` | `SUBMISSION`, `EXEC`, `RUN` | run: `AUTOMATION#{id}` / `{startedAt}` |
+| runs | submission, its claim, its run (a run's id is the submission that started it) | `RUN#{submissionId}` | `SUBMISSION`, `EXEC`, `RUN` | run: `AUTOMATION#{id}` / `{startedAt}` |
+| runs | run numbers | `COUNTER#runs` | `COUNTER` | |
 | runs | review link | `RESUME#{sha256(token)}` | `RESUME` | |
+| automations | generated and refined drafts (app) | `GENERATION#{id}`, `REFINEMENT#{id}` | `GENERATION`, `REFINEMENT` | |
 | connections | connection, credential metadata, data table | `SITE#{org}/{site}` | `CONNECTION#{id}`, `SECRET#{id}`, `TABLE#{name}` | |
 
 Records with form data (submissions, runs, review links) expire through `expiresAt`.
@@ -184,7 +186,8 @@ them, the runtime reads them, and IAM is scoped to that prefix.
 
 **Remaining tasks, in order:**
 
-1. Runtime package review fixes: recoverable claims, atomic run numbers, bounded run size, credential cache.
+1. ~~Runtime package review fixes: recoverable claims, atomic run numbers, bounded run size,
+   credential cache; the Forms dev table layout.~~ Done.
 2. `forms-workflow-service`: the runtime Lambda from the consumer template (`WorkflowProcessor`,
    SQS records path with partial batch failures, `processSinglePost` for test runs). Code in
    `hackathon/aws/forms-workflow-service/`.
@@ -1041,8 +1044,9 @@ grep -c "$(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)" .data/store.json   
   the AWS Lambdas use the same code.
 - `createWorkflowRuntime()` processes a submission directly: no engine server, no webhook, no
   signed event. It's what the AWS workflow Lambda calls for each queued submission:
-  - **idempotent on `submissionId`**: a conditional put (`exec:{id}`) before anything runs, so a
-    redelivered message runs nothing twice; a run interrupted mid-way (past its lease) is marked
+  - **idempotent on `submissionId`**: a claim (`exec:{id}`, a conditional put) before anything
+    runs, so steps never run twice; a failure before any step ran is retried by the next delivery
+    (the claim is taken over after 2 minutes); a run interrupted mid-way (past its lease) is marked
     failed rather than repeated;
   - **resume by submission**: the review form's submission carries `resumeToken` (a hidden field);
     the runtime claims the link once (hashed at rest, expiry) and continues the waiting run;
@@ -1050,9 +1054,10 @@ grep -c "$(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)" .data/store.json   
     records, so the status API and the app read them as is;
   - permanent problems (unknown or paused automation, a used or expired link) throw
     `SubmissionRejected`, so a queue consumer drops the message instead of retrying it.
-- Stores are injected: memory, files (`.data/`), or AWS (DynamoDB records in one table, S3
-  attachments, Secrets Manager credentials, `RECORD_TTL_DAYS` expiry on records with form data).
-  `withSecretEnv` reads values such as the Bedrock API key from Secrets Manager (decision D4).
+- Stores are injected: memory, files (`.data/`), or AWS: the three DynamoDB tables of the Forms dev
+  account ([key layout](#aws-deployment-status)), S3 attachments, and one Secrets Manager secret per
+  connection. Runs are trimmed to fit a DynamoDB item, run numbers are atomic counters, and
+  credential rotations apply at once ([guarantees](packages/workflow-runtime/README.md#delivery-guarantees)).
 - `createRuntimeEngineAdapter()` is the gateway's engine adapter on the runtime: Activate writes
   the definition version into the store the runtime reads (decision D1), test runs execute in the
   runtime. The AWS workflow API uses it; the laptop demo keeps the local engine.
@@ -1064,9 +1069,9 @@ grep -c "$(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)" .data/store.json   
 `expressions.js`, `secrets.js`, `store.js`, `file-store.js`. Tests: `test/runtime.test.js` (the
 claims workflow end to end on the file stores), `packages/workflow-runtime/test/`.
 
-**Real or mocked**: the runtime and the stores are real code. The AWS stores are tested against
-in-memory fakes of the DynamoDB, S3 and Secrets Manager clients; nothing has run in AWS yet (no
-AWS access).
+**Real or mocked**: the runtime and the stores are real code, written for the resources that exist
+in the Forms dev account. They're tested against in-memory fakes of the DynamoDB, S3 and Secrets
+Manager clients; nothing has run against AWS yet.
 
 **Try it**:
 
@@ -1182,6 +1187,24 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Runtime review fixes and the Forms dev table layout (checkpoint, 2026-12-10)
+
+- The AWS store maps records to the three DynamoDB tables in the Forms dev account
+  (`forms-workflow-automations`, `-runs`, `-connections`) with the agreed `pk`/`sk`/`gsi1` layout and
+  TTL ([key layout](#aws-deployment-status)); one store per site. Definition versions are separate
+  items; a run's id is the id of the submission that started it.
+- Connection credentials: one secret per connection at
+  `/helix-deploy/vega/forms-workflow/connections/{org}/{site}/{connectionId}`; a reused name (a
+  credential replaced or re-added) is restored and updated.
+- Review fixes: a failure before any step ran is retried by the next delivery instead of leaving
+  the submission queued (claims with a short lease, taken over); reviews are checked before
+  anything is stored, and the run moves from waiting to running conditionally, so a failed review
+  submission keeps its link and a concurrent one is refused with `REJECTED` on its tracker; run
+  numbers are an atomic counter; runs are trimmed to fit a DynamoDB item; a rotated or deleted
+  credential applies at once; listing an automation's runs queries `gsi1` with a limit; claims get a
+  TTL.
+- `createLookup` also takes a loader (data tables in DynamoDB, `table:{name}`).
 
 ### Architecture, decisions and AWS status (docs only, 2026-12-10)
 

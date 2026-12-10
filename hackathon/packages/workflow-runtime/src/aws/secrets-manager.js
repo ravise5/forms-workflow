@@ -1,12 +1,14 @@
 /*
  * Connection credentials in AWS Secrets Manager, with the secret store interface of secrets.js
- * (create, rotate, reveal, get, list, delete). Each credential is one secret, named
- * `{prefix}{id}`; its metadata (name, kind, owner, masked value, who changed it) is a
- * `secret:{id}` record in the record store, so listing never reads secret values.
+ * (create, rotate, reveal, get, list, delete). One secret per connection:
+ *   {prefix}connections/{org}/{site}/{connectionId}   e.g. /helix-deploy/vega/forms-workflow/connections/ravise5/forms-workflow/hubspot
+ * (other owners: {prefix}secrets/{org}/{site}/{id}). The metadata (name, kind, owner, masked value,
+ * who changed it) is a `secret:{id}` record in the record store, so listing never reads values.
+ * The workflow API writes credentials; the workflow Lambda only reads them.
  * reveal() caches values for a minute, so a run's tool calls don't each read Secrets Manager.
  */
 import {
-  CreateSecretCommand, DeleteSecretCommand, GetSecretValueCommand, PutSecretValueCommand,
+  CreateSecretCommand, DeleteSecretCommand, GetSecretValueCommand, PutSecretValueCommand, RestoreSecretCommand,
 } from '@aws-sdk/client-secrets-manager';
 import { own } from '../own.js';
 import { maskCredential, SECRET_KINDS } from '../secrets.js';
@@ -16,19 +18,43 @@ import {
 
 const MAX_LENGTH = 8192;
 const CACHE_MS = 60 * 1000;
+export const DEFAULT_SECRETS_PREFIX = '/helix-deploy/vega/forms-workflow/';
+const SAFE = /[^\w/+=.@-]/g;
 
 /**
  * @param {Object} options
  * @param {Object} options.client - SecretsManagerClient
  * @param {Object} options.kv - Record store, for the metadata
- * @param {string} [options.prefix] - Secret name prefix, e.g. "forms-workflow/dev/"
+ * @param {string} options.site - "{org}/{site}"
+ * @param {string} [options.prefix] - Secret name prefix (default /helix-deploy/vega/forms-workflow/)
  * @param {string} [options.kmsKeyId] - KMS key for new secrets (default: the account's aws/secretsmanager key)
  */
 export function createSecretsManagerStore({
-  client, kv, prefix = 'forms-workflow/', kmsKeyId, now = () => Date.now(),
+  client, kv, site, prefix = DEFAULT_SECRETS_PREFIX, kmsKeyId, now = () => Date.now(),
 }) {
   const key = (id) => `secret:${id}`;
   const cache = new Map();
+  const nameFor = (id, owner) => (owner?.type === 'connection' && owner.id
+    ? `${prefix}connections/${site}/${owner.id}`
+    : `${prefix}secrets/${site}/${id}`).replace(SAFE, '-');
+
+  /** Creates the secret, or reuses one of that name (e.g. a connection's earlier, deleted credential). */
+  async function store(secretName, value, { description, owner }) {
+    try {
+      await client.send(new CreateSecretCommand({
+        Name: secretName,
+        SecretString: value,
+        Description: String(description || '').slice(0, 2048),
+        ...(kmsKeyId && { KmsKeyId: kmsKeyId }),
+        Tags: [{ Key: 'owner', Value: `${owner?.type || 'unknown'}:${owner?.id || ''}`.slice(0, 256) }, { Key: 'site', Value: site }],
+      }));
+    } catch (e) {
+      if (e?.name === 'InvalidRequestException' && /deletion/i.test(e.message || '')) {
+        await client.send(new RestoreSecretCommand({ SecretId: secretName }));
+      } else if (e?.name !== 'ResourceExistsException') throw e;
+      await client.send(new PutSecretValueCommand({ SecretId: secretName, SecretString: value }));
+    }
+  }
 
   function check(value, kind) {
     if (typeof value !== 'string' || !value.trim() || value.length > MAX_LENGTH) {
@@ -45,19 +71,13 @@ export function createSecretsManagerStore({
       const plain = check(value, kind);
       const id = randomId('sec', 16);
       const at = iso(now());
-      const secretName = `${prefix}${id}`;
-      await client.send(new CreateSecretCommand({
-        Name: secretName,
-        SecretString: plain,
-        Description: String(name || '').slice(0, 2048),
-        ...(kmsKeyId && { KmsKeyId: kmsKeyId }),
-        Tags: [{ Key: 'owner', Value: `${owner?.type || 'unknown'}:${owner?.id || ''}`.slice(0, 256) }],
-      }));
+      const secretName = nameFor(id, owner);
+      await store(secretName, plain, { description: name, owner });
       const record = {
         id, name, kind, owner, secretName, masked: maskCredential(plain, kind), createdAt: at, updatedAt: at, updatedBy: user || null,
       };
       await kv.put(key(id), record);
-      cache.set(id, { value: plain, until: now() + CACHE_MS });
+      cache.set(id, { value: plain, version: at, until: now() + CACHE_MS });
       return record;
     },
 
@@ -66,19 +86,27 @@ export function createSecretsManagerStore({
       if (!existing) throw new HttpError(404, 'secret_not_found', 'Secret not found');
       const plain = check(value, existing.kind);
       await client.send(new PutSecretValueCommand({ SecretId: existing.secretName, SecretString: plain }));
-      cache.set(id, { value: plain, until: now() + CACHE_MS });
-      return kv.update(key(id), (r) => ({
+      const updated = await kv.update(key(id), (r) => ({
         ...r, masked: maskCredential(plain, r.kind), updatedAt: iso(now()), updatedBy: user || null,
       }));
+      cache.set(id, { value: plain, version: updated.updatedAt, until: now() + CACHE_MS });
+      return updated;
     },
 
+    /**
+     * The value, read fresh when the credential changed or was deleted: the metadata (one record
+     * read) decides, so a rotation or deletion in the workflow API applies to the next call.
+     */
     async reveal(id) {
-      const cached = id && cache.get(id);
-      if (cached && cached.until > now()) return cached.value;
       const record = id && await kv.get(key(id));
-      if (!record) return null;
+      if (!record) {
+        cache.delete(id);
+        return null;
+      }
+      const cached = cache.get(id);
+      if (cached && cached.version === record.updatedAt && cached.until > now()) return cached.value;
       const { SecretString } = await client.send(new GetSecretValueCommand({ SecretId: record.secretName }));
-      cache.set(id, { value: SecretString, until: now() + CACHE_MS });
+      cache.set(id, { value: SecretString, version: record.updatedAt, until: now() + CACHE_MS });
       return SecretString;
     },
 
