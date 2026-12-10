@@ -188,9 +188,9 @@ them, the runtime reads them, and IAM is scoped to that prefix.
 
 1. ~~Runtime package review fixes: recoverable claims, atomic run numbers, bounded run size,
    credential cache; the Forms dev table layout.~~ Done.
-2. `forms-workflow-service`: the runtime Lambda from the consumer template (`WorkflowProcessor`,
-   SQS records path with partial batch failures, `processSinglePost` for test runs). Code in
-   `hackathon/aws/forms-workflow-service/`.
+2. ~~`forms-workflow-service`: the runtime Lambda from the consumer template (`WorkflowProcessor`,
+   SQS records path with partial batch failures, `processSinglePost` for test runs).~~ Code done
+   ([details](#aws-workflow-lambda-forms-workflow-service)); deploy pending.
 3. `forms-workflow-api`: the gateway's admin, status and review routes as a Lambda on the AWS
    stores, with a Function URL that streams Generate and Refine progress.
 4. FSS changes, as patches for the FSS team:
@@ -1081,6 +1081,40 @@ node --test test/runtime.test.js                                  # the claims w
 cd packages/workflow-runtime && npm install && npm test           # AWS stores (fakes), idempotency, resume
 ```
 
+### AWS workflow Lambda: forms-workflow-service
+
+**What it does**
+
+- The runtime Lambda of the [AWS target](#target-aws): an FSS submission consumer (the consumer
+  template's Handler and `SubmissionProcessor`, modeled on the Marketo consumer) whose
+  `WorkflowProcessor` (submit type `workflow`, `config.workflow`) hands each submission to the
+  [workflow runtime](#workflow-runtime-package-aws-ready): a new submission starts the automation's
+  active workflow; a review form's submission (`resumeToken`) continues the waiting run.
+- Triggered by the **SQS event source mapping** (decision D3): `Handler.processRecords()` answers
+  `{batchItemFailures}`, stops at the first failure (FIFO), never retries rejections, and a
+  wrapper fails the invocation on any other answer so a batch is never dropped by mistake. The
+  template's EventBridge polling and single POST still work; a POST can run a **test** of a named
+  automation with a shared key.
+- Settings from `/helix-deploy/vega/forms-workflow-service` via `@adobe/helix-shared-secrets`; one
+  runtime per site (`{ref}--{site}--{org}.aem.page`); files as presigned S3 URLs.
+
+**Code**: `aws/forms-workflow-service/` ([README](aws/forms-workflow-service/README.md): template
+changes, results contract, settings, infrastructure, dependencies, DoD status, deploy commands).
+
+**Real or mocked**: real code for the resources in the Forms dev account; tested offline (fakes of
+DynamoDB and Secrets Manager, the form's submit configuration stubbed). Not deployed: the shared
+library (no Artifactory token) is installed from a local clone (`vendor/`, never committed) and
+lacks the `workflow` type until the FSS patch is released, so a submit-configuration cache miss is
+retried.
+
+**Try it**:
+
+```bash
+cd hackathon/aws/forms-workflow-service
+npm run vendor:shared -- /path/to/aem-forms-shared && npm install --registry=https://registry.npmjs.org/
+npm test   # 30 tests, then the coverage gate (lines ≥ 90, branches ≥ 85)
+```
+
 ### Engine and interpreter
 
 **What it does**
@@ -1187,6 +1221,16 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### AWS workflow Lambda (checkpoint, 2026-12-10)
+
+- `aws/forms-workflow-service/` ([details](#aws-workflow-lambda-forms-workflow-service)): the
+  runtime Lambda from the FSS consumer template, with a `WorkflowProcessor`, the SQS event source
+  mapping path (`batchItemFailures`, FIFO stop at the first failure), a `REJECTED` result for
+  messages that mustn't be retried, test runs through `processSinglePost`, settings from
+  `/helix-deploy/vega/forms-workflow-service`. 30 tests, coverage 97.9 % lines, 91.5 % branches.
+- `npm run lint` in `hackathon/` uses `hackathon/.eslintignore` (skips `node_modules/`, `vendor/`,
+  coverage) instead of `--no-ignore`.
 
 ### Runtime review fixes and the Forms dev table layout (checkpoint, 2026-12-10)
 
@@ -1605,10 +1649,11 @@ longer validate.
 |---|---|---|---|
 | `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm test` | `hackathon/packages/workflow-runtime/` | The runtime package: DynamoDB, S3 and Secrets Manager stores against in-memory fakes of the AWS clients, the runtime on them (concurrent duplicate deliveries, resume and single-use links, expiry, interrupted runs), tool scope, the engine adapter | `npm install` there (AWS SDK from registry.npmjs.org) |
+| `npm test` | `hackathon/aws/forms-workflow-service/` | The AWS workflow Lambda: processor, Handler (SQS records, FIFO stop, rejections, test runs), routing, and SNS-wrapped records end to end through `main()` and the runtime on AWS fakes; then the coverage gate | `npm run vendor:shared -- <aem-forms-shared clone>` and `npm install` there |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s documents, IMS sign-in, the site in the header, DA forms in the wizard, Activate writing the automation id into the DA document and previewing it, the form block rendering the document as aem.page delivers it, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
-| `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/` | Root `npm install` |
+| `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
 | `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |

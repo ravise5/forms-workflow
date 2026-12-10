@@ -1,0 +1,59 @@
+{
+  "name": "@adobe/forms-workflow-service",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AEM Forms submission consumer that runs agentic form workflows (forms-workflow/v1) after a form is submitted",
+  "main": "src/index.js",
+  "type": "module",
+  "scripts": {
+    "test:unit": "c8 mocha --spec 'test/unit/*.test.js' --exit",
+    "test:integration": "c8 --no-clean mocha --spec 'test/integration/*.test.js' --exit",
+    "test:coverage": "c8 mocha --spec 'test/*/*.test.js' --exit",
+    "coverage:check": "c8 check-coverage",
+    "test": "npm run test:coverage && npm run coverage:check",
+    "vendor:shared": "sh scripts/vendor-shared-lib.sh",
+    "build": "hedy -v",
+    "deploy": "hedy -v --deploy --test",
+    "deploy-ci": "hedy -v --deploy --test --pkgVersion=ci$CIRCLE_BUILD_NUM -l ci --cleanup-ci 24h"
+  },
+  "wsk": {
+    "nodeVersion": 22,
+    "target": "aws",
+    "name": "vega/forms-workflow-service@${version}",
+    "aws-create-routes": "true",
+    "aws-deploy-bucket": "vega-services",
+    "aws-region": "ap-south-1",
+    "aws-role": "arn:aws:iam::ACCOUNT_ID:role/forms-workflow-service-role",
+    "testUrl": "/_status_check/healthcheck.json",
+    "params-file": "env/params.env",
+    "dev": {
+      "params-file": "env/params-dev.env"
+    },
+    "memory": 2048,
+    "timeout": 600000,
+    "fastlyServiceId!important": ""
+  },
+  "mocha": {
+    "require": "test/setup-env.js",
+    "reporter": "spec"
+  },
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@adobe/fetch": "4.1.8",
+    "@adobe/helix-shared-body-data": "^2.0.1",
+    "@adobe/helix-shared-process-queue": "3.0.4",
+    "@adobe/helix-shared-secrets": "2.2.8",
+    "@adobe/helix-shared-wrap": "2.0.2",
+    "@adobe/helix-status": "10.1.2",
+    "@adobe/helix-universal-logger": "2.0.17",
+    "@aemformssubmission/aem-forms-submissionconfig-reader": "file:vendor/aem-forms-submissionconfig-reader",
+    "@aws-sdk/client-secrets-manager": "^3.700.0",
+    "@forms-workflow/runtime": "file:../../packages/workflow-runtime",
+    "busboy": "^1.6.0"
+  },
+  "devDependencies": {
+    "c8": "10.1.2",
+    "mocha": "10.4.0",
+    "sinon": "^19.0.2"
+  }
+}

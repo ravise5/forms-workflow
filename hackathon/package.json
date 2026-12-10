@@ -21,7 +21,7 @@
     "smoke": "node scripts/smoke.js",
     "smoke:browser": "node scripts/browser-smoke.js",
     "smoke:ew": "node scripts/ew-smoke.js",
-    "lint": "cd .. && npx eslint --no-ignore hackathon --ext .js,.json",
+    "lint": "cd .. && npx eslint --ignore-path hackathon/.eslintignore hackathon --ext .js,.json",
     "reset": "node -e \"require('node:fs').rmSync('.data', { recursive: true, force: true })\""
   }
 }

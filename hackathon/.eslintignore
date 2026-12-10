@@ -1,0 +1,5 @@
+# hackathon lint (npm run lint in hackathon/): everything but installed or generated files
+**/node_modules/
+**/vendor/
+**/coverage/
+**/.data/

@@ -1,0 +1,6 @@
+node_modules/
+vendor/
+coverage/
+junit/
+.npmrc
+.env
