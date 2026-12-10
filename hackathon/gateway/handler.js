@@ -19,23 +19,22 @@
  *   *     /admin/...                         admin    config API for the Form Automations app
  * Engine calls use the engine key of the automation that owns the submission.
  */
-import { createLlm } from '../lib/llm.js';
-import { own } from '../lib/own.js';
+import { createLlm } from '../packages/workflow-runtime/src/llm.js';
 import { isWebhookSecret, signHeaders } from '../lib/webhooks.js';
 import { createAdminApi } from './admin.js';
 import { createAuthenticator } from './auth.js';
 import { createAutomations } from './automations.js';
-import {
-  checkResolvedHost, checkTargetUrl, isFormAllowed, normalizeFormPath,
-} from './config.js';
-import { createConnections, toolAllowed } from './connections.js';
+import { isFormAllowed, normalizeFormPath } from './config.js';
+import { createConnections } from './connections.js';
 import { createEngineAdapter } from './engines/index.js';
 import { createGenerator } from './generator/index.js';
 import {
   base64Url, bearerToken, HttpError, hmac, iso, isPlainObject, json, parseOrigins, randomId, readJson,
   safeEqual, sha256, sleep,
 } from './http.js';
-import { createSecretStore } from './secrets.js';
+import { createSecretStore } from '../packages/workflow-runtime/src/secrets.js';
+import { toolScope } from '../packages/workflow-runtime/src/tools.js';
+import { checkResolvedHost, checkTargetUrl } from '../packages/workflow-runtime/src/url-check.js';
 
 export { HttpError } from './http.js';
 
@@ -649,11 +648,7 @@ export async function createGateway({
   }
 
   /** Tools of an MCP connection that this automation may use (from its definition). */
-  function allowedTools(automation, connectionId) {
-    const policy = own(automation.toolPolicy, connectionId);
-    if (!policy) throw new HttpError(403, 'connection_not_allowed', 'This automation may not use that connection');
-    return (name) => policy.all || policy.allow.includes(name) || (Array.isArray(policy.deny) && toolAllowed({ mode: 'except', names: policy.deny }, name));
-  }
+  const allowedTools = (automation, connectionId) => toolScope(automation.toolPolicy, connectionId);
 
   async function listTools(request, url, connectionId) {
     const { automation } = await authorizeEngine(request, url.searchParams.get('submissionId'));

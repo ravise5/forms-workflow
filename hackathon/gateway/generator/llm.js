@@ -1,12 +1,12 @@
 /*
- * LLM-backed workflow generation (opt-in, see lib/llm.js). The model gets the workflow schema,
+ * LLM-backed workflow generation (opt-in, see packages/workflow-runtime/src/llm.js). The model gets the workflow schema,
  * the registered agents and connections, the form's fields and an example, and must return a
  * forms-workflow/v1 definition. Its output is validated like any other definition and checked
  * against what's actually registered; anything invalid is rejected, not repaired silently.
  */
-import { LlmError } from '../../lib/llm.js';
-import { isPlaceholder, validateDefinition, walkSteps } from '../../workflow/definition.js';
-import { migrated } from '../../workflow/migrate.js';
+import { LlmError } from '../../packages/workflow-runtime/src/llm.js';
+import { isPlaceholder, validateDefinition, walkSteps } from '../../packages/workflow-runtime/src/definition.js';
+import { migrated } from '../../packages/workflow-runtime/src/migrate.js';
 import { PRESET_IDS, presetFor } from '../presets.js';
 import { generateFromTemplate } from './claim-triage.js';
 import { DEMO_CONNECTIONS, DEMO_FORM, DEMO_PROMPT } from './demo.js';

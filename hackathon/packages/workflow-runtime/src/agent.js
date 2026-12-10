@@ -6,9 +6,10 @@
  * Agent steps need an LLM: without one, or when a call fails, they fail with an AgentError and the
  * interpreter applies the step's onError (no rule-based imitation of the agent).
  */
-import { extractJsonObject, LlmError, llmFailureReason } from '../lib/llm.js';
-import { AGENT_DEFAULTS, NEXT_ACTIONS } from '../workflow/definition.js';
+import { extractJsonObject, LlmError, llmFailureReason } from './llm.js';
+import { AGENT_DEFAULTS, NEXT_ACTIONS } from './definition.js';
 import { imageParts } from './steps.js';
+import { toolAllowed } from './tools.js';
 
 export const SUBMIT_TOOL = 'submit_result';
 const MAX_EXTRA_TURNS = 3;
@@ -30,13 +31,6 @@ function toolName(connection, tool, taken) {
   for (let n = 2; taken.has(name); n += 1) name = `${base.slice(0, 57)}_${n}`;
   taken.add(name);
   return name;
-}
-
-function toolAllowed(filter, name) {
-  const names = Array.isArray(filter?.names) ? filter.names : [];
-  if (filter?.mode === 'selected') return names.includes(name);
-  if (filter?.mode === 'except') return !names.includes(name);
-  return true;
 }
 
 function resultSchema(fields = {}) {

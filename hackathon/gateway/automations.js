@@ -2,8 +2,8 @@
  * Automation registry: config-file automations (read-only, env references) plus automations
  * created in the Form Automations app (stored records, secret-store references).
  */
-import { collectReferences } from '../workflow/definition.js';
-import { migrated } from '../workflow/migrate.js';
+import { migrated } from '../packages/workflow-runtime/src/migrate.js';
+import { permissionsOf } from '../packages/workflow-runtime/src/tools.js';
 import { isEnvRef, parseAutomations, resolveRef } from './config.js';
 
 const SECRET_PREFIX = 'secret:';
@@ -11,7 +11,7 @@ const SECRET_PREFIX = 'secret:';
 export function createAutomations({
   config, store, secrets, env, presetOf = () => null,
 }) {
-  // definitions written for the old app connections are read in today's form (workflow/migrate.js)
+  // definitions written for the old app connections are read in today's form (packages/workflow-runtime/src/migrate.js)
   const current = (record) => (record?.definition ? { ...record, definition: migrated(record.definition, { presetOf }) } : record);
   const statics = parseAutomations(config);
   const key = (id) => `automation:${id}`;
@@ -23,23 +23,11 @@ export function createAutomations({
     return isEnvRef(value) ? resolveRef(value, env) : value;
   }
 
-  /**
-   * Connections and MCP tools the automation may use, from its definition (both sources).
-   * toolPolicy: {<connection>: {all, allow: [names], deny: [names]}}, the union over its steps.
-   */
+  /** Connections and tools the automation may use, from its definition (tools.js). */
   function permissions(automation) {
-    const refs = collectReferences(automation.definition);
-    const toolPolicy = {};
-    refs.tools.forEach(({ connection, tool, filter }) => {
-      const policy = toolPolicy[connection] || { all: false, allow: [], deny: null };
-      if (tool) policy.allow.push(tool);
-      else if (filter.mode === 'selected') policy.allow.push(...filter.names);
-      else if (filter.mode === 'except') policy.deny = policy.deny ? policy.deny.filter((n) => filter.names.includes(n)) : [...filter.names];
-      else policy.all = true;
-      toolPolicy[connection] = policy;
-    });
+    const { connectionIds, toolPolicy } = permissionsOf(automation.definition);
     return {
-      connectionIds: [...new Set([...refs.connections, ...(automation.source === 'config' ? automation.connections || [] : [])])],
+      connectionIds: [...new Set([...connectionIds, ...(automation.source === 'config' ? automation.connections || [] : [])])],
       toolPolicy,
     };
   }

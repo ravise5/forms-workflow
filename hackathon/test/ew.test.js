@@ -4,8 +4,8 @@ import { test } from 'node:test';
 import { createAuthenticator, readClaims } from '../gateway/auth.js';
 import { createGateway } from '../gateway/handler.js';
 import { parseOrigins } from '../gateway/http.js';
-import MemoryStore from '../gateway/store.js';
-import { generateKey } from '../lib/crypto-box.js';
+import MemoryStore from '../packages/workflow-runtime/src/store.js';
+import { generateKey } from '../packages/workflow-runtime/src/crypto-box.js';
 
 const NOW = Date.parse('2026-03-02T10:00:00Z');
 const ENV = {

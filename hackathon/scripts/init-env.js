@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { generateKey } from '../lib/crypto-box.js';
+import { generateKey } from '../packages/workflow-runtime/src/crypto-box.js';
 import { generateSecret } from '../lib/webhooks.js';
 import { HACKATHON_DIR } from '../lib/node.js';
 

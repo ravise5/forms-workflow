@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { server as acme } from '../agents/acme-fraud-check/mcp.js';
 import { createGateway } from '../gateway/handler.js';
-import MemoryStore from '../gateway/store.js';
-import { createSecretStore } from '../gateway/secrets.js';
+import MemoryStore from '../packages/workflow-runtime/src/store.js';
+import { createSecretStore } from '../packages/workflow-runtime/src/secrets.js';
 import { DEMO_FORM, DEMO_PROMPT } from '../gateway/generator/demo.js';
-import { generateKey } from '../lib/crypto-box.js';
-import { LlmError } from '../lib/llm.js';
+import { generateKey } from '../packages/workflow-runtime/src/crypto-box.js';
+import { LlmError } from '../packages/workflow-runtime/src/llm.js';
 import { createMockApps } from '../mocks/apps.js';
 
 const ENV = {

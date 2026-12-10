@@ -9,7 +9,7 @@
  *     step with the connector's actions as tools.
  * Inputs it can't map are left empty; the workflow's requirements ask for them.
  */
-import { isPlaceholder, walkSteps } from '../../workflow/definition.js';
+import { isPlaceholder, walkSteps } from '../../packages/workflow-runtime/src/definition.js';
 import { HttpError } from '../http.js';
 import { actionForSentence, actionInput } from './claim-triage.js';
 

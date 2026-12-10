@@ -87,7 +87,7 @@ opened from a review link."
 
 **Code**: `gateway/handler.js` (runtime routes; Web APIs only, so it could run as an edge worker),
 `gateway/server.js` (Node adapter), `gateway/admin.js`, `gateway/automations.js`,
-`gateway/config.js`, `gateway/store.js`, `gateway/file-store.js`, `lib/webhooks.js`. Tests:
+`gateway/config.js`, `packages/workflow-runtime/src/store.js`, `packages/workflow-runtime/src/file-store.js`, `lib/webhooks.js`. Tests:
 `test/gateway.test.js`, `test/webhooks.test.js`.
 
 **Real or mocked**: real; a local stand-in for the Forms Submission Service workflow consumer and
@@ -165,7 +165,7 @@ after generation are marked.
 (shell, routing, SDK detection, sign-in), `api.js`, `dom.js`, `views/automations.js`,
 `views/wizard.js`, `views/connections.js`, `views/runs.js`, `form-automations.css`. Server side:
 `gateway/admin.js`, `gateway/connections.js`, `gateway/generator/` (`index.js`, `claim-triage.js`,
-`llm.js`, `services.js`, `demo.js`), `lib/mcp-client.js`, `scripts/static-server.js`
+`llm.js`, `services.js`, `demo.js`), `packages/workflow-runtime/src/mcp-client.js`, `scripts/static-server.js`
 (`/dev-content/…` for local forms).
 Tests: `test/admin.test.js`, `scripts/smoke.js`, `scripts/browser-smoke.js`.
 
@@ -339,11 +339,11 @@ LLM tool-use loop over the tools of MCP servers that an admin connected once.
   `onError: continue` is marked **Failed, continued**. "Calls made through the gateway" lists every
   MCP tool call.
 
-**Code**: `engine/agent.js` (the loop), `engine/interpreter.js` (agent executor, escalation,
-`onError`), `lib/llm.js` (`chat()` with tools), `lib/mcp-client.js`, `lib/mcp-server.js` (for the
+**Code**: `packages/workflow-runtime/src/agent.js` (the loop), `packages/workflow-runtime/src/interpreter.js` (agent executor, escalation,
+`onError`), `packages/workflow-runtime/src/llm.js` (`chat()` with tools), `packages/workflow-runtime/src/mcp-client.js`, `lib/mcp-server.js` (for the
 mocks), `gateway/connections.js` (MCP connections, `toolAllowed`), `gateway/handler.js` (broker
 routes), `gateway/automations.js` (`permissions()`: connections and tool policy from the
-definition), `workflow/definition.js` (`checkAgentStep`, `escalationTarget`), app:
+definition), `packages/workflow-runtime/src/definition.js` (`checkAgentStep`, `escalationTarget`), app:
 `views/connections.js`, `views/step-editor.js`, `views/diagram.js`, `views/runs.js`,
 `views/wizard.js`. Tests: `test/llm.test.js`, `test/interpreter.test.js`, `test/engine.test.js`,
 `test/admin.test.js`, `test/workflow.test.js`, `test/fraud-agent.test.js`,
@@ -452,10 +452,10 @@ No AI generates or runs them.
 - **Runs**: click the step for the request (masked), response and output. "Calls made through the
   gateway" lists **REST action** and **REST tool** calls with method and status.
 
-**Code**: `gateway/rest.js` (configuration, actions, requests, OAuth token cache, cURL import),
+**Code**: `packages/workflow-runtime/src/rest.js` (configuration, actions, requests, OAuth token cache, cURL import),
 `gateway/connections.js` (`rest` connections), `gateway/handler.js` (broker),
-`gateway/admin.js` (routes, suggestion), `engine/interpreter.js` (`call_action`),
-`engine/engine.js` (`callAction`), `workflow/definition.js`, `gateway/generator/claim-triage.js`,
+`gateway/admin.js` (routes, suggestion), `packages/workflow-runtime/src/interpreter.js` (`call_action`),
+`engine/engine.js` (`callAction`), `packages/workflow-runtime/src/definition.js`, `gateway/generator/claim-triage.js`,
 `gateway/generator/llm.js`, `gateway/generator/services.js`, `mocks/apps.js` (Acme Policy Admin);
 app: `views/rest-connector.js`, `views/connections.js`, `views/step-editor.js`,
 `views/workflow-edit.js`, `views/diagram.js`, `views/runs.js`, `views/wizard.js`. Tests:
@@ -530,7 +530,7 @@ Nothing to do for the demo: restart `npm start`.
     `{"type": "rest", "preset": …}`.
 - **Workflows**: definitions are migrated when they're loaded or received (saved automations,
   the pre-configured workflow, the app's validate, refine and save calls, LLM output, run details)
-  by `workflow/migrate.js`: a `notify` on an Email connector → `call_action send_email`, on a
+  by `packages/workflow-runtime/src/migrate.js`: a `notify` on an Email connector → `call_action send_email`, on a
   Slack connector → `post_message` (a `link` becomes `<link|label>`); `create_record` →
   `call_action create_record {object, fields}`; the old review `notify: {to, subject, text,
   linkText}` → `{action, input}` with `{{ link.url }}` in the text. The gateway decides Email or
@@ -544,9 +544,9 @@ Nothing to do for the demo: restart `npm start`.
   engine) fails validation with "…steps were replaced by call_action with the Email preset's
   send_email…".
 
-**Code**: `gateway/presets.js`, `workflow/migrate.js`, `gateway/connections.js`
-(`migrateLegacy`, `preset`), `gateway/generator/messages.js`, `workflow/definition.js`,
-`engine/interpreter.js`, `mocks/apps.js`, `scripts/seed.js`, `workflows/claims-triage.json`; app:
+**Code**: `gateway/presets.js`, `packages/workflow-runtime/src/migrate.js`, `gateway/connections.js`
+(`migrateLegacy`, `preset`), `gateway/generator/messages.js`, `packages/workflow-runtime/src/definition.js`,
+`packages/workflow-runtime/src/interpreter.js`, `mocks/apps.js`, `scripts/seed.js`, `workflows/claims-triage.json`; app:
 `views/connections.js`, `views/rest-connector.js`, `views/step-editor.js`,
 `views/workflow-edit.js`. Tests: `test/workflow.test.js`, `test/interpreter.test.js`,
 `test/admin.test.js`, `test/refine.test.js`, smoke tests.
@@ -623,7 +623,7 @@ first action. Parsing only: nothing is sent while importing, and no AI is involv
 - Checked against real-world shapes: Mailtrap's sandbox send, Resend's `POST /emails`, and a
   form-encoded Twilio-style `POST /2010-04-01/Accounts/{sid}/Messages.json` with `-u SID:TOKEN`.
 
-**Code**: `gateway/rest.js` (`readCurl`, `parseCurl`, `inferConnector`, `credentialFromCurl`,
+**Code**: `packages/workflow-runtime/src/rest.js` (`readCurl`, `parseCurl`, `inferConnector`, `credentialFromCurl`,
 `parseCurlConnector`, form bodies in `buildRequest`), `gateway/connections.js`
 (`importCurlConnector`, `curl` consent in `createRest`), `gateway/admin.js`, `mocks/apps.js`
 (Mailtrap-style endpoint); app: `views/rest-connector.js` (`curlConnectorForm`, `actionEditor`),
@@ -674,8 +674,8 @@ leaves it out.
 
 **Code**: `gateway/generator/bind.js`, `gateway/generator/claim-triage.js`,
 `gateway/generator/refine.js`, `gateway/generator/llm.js` (prompt rule, reference check),
-`gateway/admin.js` (`automations/bind`), `workflow/definition.js` (`isPlaceholder`,
-requirements), `engine/interpreter.js` (guard); app: `views/wizard.js` (bind in place),
+`gateway/admin.js` (`automations/bind`), `packages/workflow-runtime/src/definition.js` (`isPlaceholder`,
+requirements), `packages/workflow-runtime/src/interpreter.js` (guard); app: `views/wizard.js` (bind in place),
 `views/diagram.js`, `views/step-editor.js`, `views/workflow-editor.js`, `views/workflow-edit.js`.
 Tests: `test/workflow.test.js`, `test/refine.test.js`, `test/admin.test.js`,
 `../test/unit/form-automations-editor.test.js`, `scripts/smoke.js`, `scripts/browser-smoke.js`.
@@ -730,9 +730,9 @@ prompt rule and were checked live (see the changelog).
 **Code**: `../tools/form-automations/views/diagram.js` (layout, rendering, run overlay),
 `views/workflow-edit.js` (pure edit operations), `views/step-editor.js` (side panel),
 `views/workflow-editor.js` (editor, validation, undo, refine), `views/runs.js`, `views/wizard.js`,
-`views/automations.js`. Server side: `workflow/definition.js` (`validateDefinitionDetailed`),
-`workflow/diff.js`, `gateway/generator/refine.js`, `gateway/generator/llm.js` (`refineWithLlm`),
-`gateway/admin.js`, `engine/interpreter.js` (trace), `engine/engine.js` (definition versions).
+`views/automations.js`. Server side: `packages/workflow-runtime/src/definition.js` (`validateDefinitionDetailed`),
+`packages/workflow-runtime/src/diff.js`, `gateway/generator/refine.js`, `gateway/generator/llm.js` (`refineWithLlm`),
+`gateway/admin.js`, `packages/workflow-runtime/src/interpreter.js` (trace), `engine/engine.js` (definition versions).
 Tests: `test/workflow.test.js`, `test/refine.test.js`, `test/admin.test.js`,
 `test/interpreter.test.js`, `../test/unit/form-automations-editor.test.js`,
 `scripts/browser-smoke.js`.
@@ -788,7 +788,7 @@ Generating with Claude on Bedrock takes 25 to 40 s, so **Generate workflow**, **
   gliding.
 
 **Code**: `gateway/admin.js` (`progressive`: JSON or NDJSON), `gateway/generator/index.js`
-(phases, expected time, cancellation), `gateway/generator/llm.js`, `lib/llm.js` (`signal`),
+(phases, expected time, cancellation), `gateway/generator/llm.js`, `packages/workflow-runtime/src/llm.js` (`signal`),
 `lib/node.js` (`serveHandler` streams NDJSON and aborts `request.signal` when the client goes
 away); app: `api.js` (`stream`), `views/progress.js`, `views/wizard.js`,
 `views/workflow-editor.js`, `form-automations.css`. Tests: `test/admin.test.js`,
@@ -825,7 +825,7 @@ panel shows; to see it anyway, throttle the network in the browser's dev tools (
   secrets in it.
 - Resume tokens are stored hashed, and masked (`resume=••••`) in run traces.
 
-**Code**: `gateway/secrets.js`, `lib/crypto-box.js`, `gateway/connections.js`,
+**Code**: `packages/workflow-runtime/src/secrets.js`, `packages/workflow-runtime/src/crypto-box.js`, `gateway/connections.js`,
 `gateway/config.js`, `engine/engine.js`. Tests: `test/secrets.test.js`, `test/admin.test.js`,
 `test/engine.test.js`.
 
@@ -837,6 +837,51 @@ text (`npm run smoke:browser` also checks that no secret from `.env` reaches the
 ```bash
 cd hackathon
 grep -c "$(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)" .data/store.json   # prints 0
+```
+
+### Workflow runtime package (AWS-ready)
+
+**What it does**
+
+- `packages/workflow-runtime/` holds everything that runs a workflow: the interpreter, agent steps,
+  `ai_assess` and `lookup`, MCP and REST tool calls with stored credentials, the per-automation tool
+  scope, LLM APIs, definitions, validation and migration. The laptop demo (gateway and engine) and
+  the AWS Lambdas use the same code.
+- `createWorkflowRuntime()` processes a submission directly: no engine server, no webhook, no
+  signed event. It's what the AWS workflow Lambda calls for each queued submission:
+  - **idempotent on `submissionId`**: a conditional put (`exec:{id}`) before anything runs, so a
+    redelivered message runs nothing twice; a run interrupted mid-way (past its lease) is marked
+    failed rather than repeated;
+  - **resume by submission**: the review form's submission carries `resumeToken` (a hidden field);
+    the runtime claims the link once (hashed at rest, expiry) and continues the waiting run;
+  - status, public message, history and an audit of tool calls in the gateway's submission
+    records, so the status API and the app read them as is;
+  - permanent problems (unknown or paused automation, a used or expired link) throw
+    `SubmissionRejected`, so a queue consumer drops the message instead of retrying it.
+- Stores are injected: memory, files (`.data/`), or AWS (DynamoDB records in one table, S3
+  attachments, Secrets Manager credentials, `RECORD_TTL_DAYS` expiry on records with form data).
+  `withSecretEnv` reads values such as the Bedrock API key from Secrets Manager (decision D4).
+- `createRuntimeEngineAdapter()` is the gateway's engine adapter on the runtime: Activate writes
+  the definition version into the store the runtime reads (decision D1), test runs execute in the
+  runtime. The AWS workflow API uses it; the laptop demo keeps the local engine.
+
+**Code**: `packages/workflow-runtime/src/` (see its [README](packages/workflow-runtime/README.md)):
+`runtime.js`, `engine-adapter.js`, `tools.js`, `stores.js`, `aws/dynamodb.js`, `aws/s3.js`,
+`aws/secrets-manager.js`, `aws/index.js`; moved there unchanged: `interpreter.js`, `agent.js`,
+`steps.js`, `llm.js`, `mcp-client.js`, `rest.js`, `definition.js`, `migrate.js`, `diff.js`,
+`expressions.js`, `secrets.js`, `store.js`, `file-store.js`. Tests: `test/runtime.test.js` (the
+claims workflow end to end on the file stores), `packages/workflow-runtime/test/`.
+
+**Real or mocked**: the runtime and the stores are real code. The AWS stores are tested against
+in-memory fakes of the DynamoDB, S3 and Secrets Manager clients; nothing has run in AWS yet (no
+AWS access).
+
+**Try it**:
+
+```bash
+cd hackathon
+node --test test/runtime.test.js                                  # the claims workflow through the runtime
+cd packages/workflow-runtime && npm install && npm test           # AWS stores (fakes), idempotency, resume
 ```
 
 ### Engine and interpreter
@@ -862,8 +907,8 @@ grep -c "$(grep '^MOCK_EMAIL_API_KEY=' .env | cut -d= -f2-)" .data/store.json   
   management API above; workflow secrets encrypted with `ENGINE_MASTER_KEY`) or `fusion` (a
   documented stub).
 
-**Code**: `engine/interpreter.js`, `engine/agent.js`, `engine/engine.js`, `engine/steps.js` (assessment and lookup),
-`engine/server.js`, `workflow/definition.js`, `lib/expressions.js`, `gateway/engines/index.js`,
+**Code**: `packages/workflow-runtime/src/interpreter.js`, `packages/workflow-runtime/src/agent.js`, `engine/engine.js`, `packages/workflow-runtime/src/steps.js` (assessment and lookup),
+`engine/server.js`, `packages/workflow-runtime/src/definition.js`, `packages/workflow-runtime/src/expressions.js`, `gateway/engines/index.js`,
 `gateway/engines/local.js`, `gateway/engines/fusion.js`, `workflows/claims-triage.json`. Tests:
 `test/interpreter.test.js`, `test/engine.test.js`, `test/workflow.test.js`.
 
@@ -894,7 +939,7 @@ Calls made by the wizard's **Test** carry a test flag (`_meta`), and the mocks m
 | Inbox | http://localhost:8792/ | Ana's view of everything the mocks received: Slack messages with review links, emails, Salesforce cases, HubSpot contacts and Acme Policy Admin calls, with the tool that made each and [TEST] marks (`/api/messages` as JSON). Kept in memory, so it's cleared when the services restart. |
 | Demo connections | `scripts/seed.js` | On every start, creates the Slack, Email and Salesforce REST presets (pointing at the mocks) and the **Acme Fraud Check** MCP connection ("connected by Acme admin") through the admin API, so their credentials go through the secret store, and discovers the MCP tools. Existing connections are left alone. HubSpot and Acme Policy Admin aren't seeded: you add them in Act 1. |
 | Policy table | `demo/data/policies.json` | Lookup table: `P-88231` (Maya, active, $500 deductible), `P-10442` (active, $250), `P-66666` (active; on the fraud check's watchlist), `P-30017` (lapsed). |
-| Damage estimator | `engine/steps.js` | Used by `ai_assess` when no LLM is configured or the call fails: prices keywords in the description (bumper $2,200, tail light $1,200, windshield $450, mirror $350, door $900; otherwise $800). Photos aren't analyzed. Labeled "Rule-based estimator (no AI)". |
+| Damage estimator | `packages/workflow-runtime/src/steps.js` | Used by `ai_assess` when no LLM is configured or the call fails: prices keywords in the description (bumper $2,200, tail light $1,200, windshield $450, mirror $350, door $900; otherwise $800). Photos aren't analyzed. Labeled "Rule-based estimator (no AI)". |
 | Scripted test LLM | `scripts/scripted-llm.js` | **Tests only**, never used by `npm start`. A deterministic stand-in labeled `scripted-test-llm`: in agent steps it calls every allowed tool once with arguments taken from the input by name, then submits a result copied from a tool result that has a decision. Generation requests get HTTP 400. `npm run smoke` and `npm run smoke:browser` run it as an OpenAI-compatible server. |
 | Demo forms and pages | `demo/` | Claim form (`forms/claim.json`, `claim.html`), review form (`forms/review.json`, `review.html`), sample photos (`photos/`), an index page at http://localhost:3001/hackathon/demo/. |
 | Claim PDF | — | Not built; the generator says so when asked. |
@@ -933,7 +978,7 @@ Nothing is presented as AI unless an LLM actually ran.
 - The claim tracker's step is "Automated review", which is true either way.
 
 **Code**: `../tools/form-automations/dom.js` (`generatorBadge`, `sourceBadge`),
-`views/diagram.js` (`assessLabel`), `views/workflow-editor.js` (`refinedBadge`), `engine/steps.js`
+`views/diagram.js` (`assessLabel`), `views/workflow-editor.js` (`refinedBadge`), `packages/workflow-runtime/src/steps.js`
 (`RULES_SOURCE`), `gateway/admin.js` (server-set `generatedBy` and refinements).
 
 **Try it**: the header's platform chip and its popover, the banner after **Generate
@@ -945,6 +990,25 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Portable workflow runtime (checkpoint, 2026-12-10)
+
+- New package `packages/workflow-runtime/` ([details](#workflow-runtime-package-aws-ready)): the
+  interpreter, agent steps, tools, LLM, REST, MCP client, definitions and stores moved out of
+  `lib/`, `workflow/`, `engine/` and `gateway/` (`git mv`, imports updated). The gateway and the
+  engine use it; the laptop demo works as before (no restart needed for it, nothing to install).
+- `createWorkflowRuntime()`: submissions without an engine server or webhook. Idempotent on
+  `submissionId` (conditional put), resume with `resumeToken` in the review form's data (hashed,
+  single use, expiry), interrupted runs failed rather than repeated, `SubmissionRejected` for
+  messages that mustn't be retried.
+- AWS stores: DynamoDB (one table, optimistic updates, TTL), S3 attachments (presigned URLs),
+  Secrets Manager credentials and environment values (the Bedrock API key). Tested against fakes of
+  the AWS clients; not deployed.
+- `createRuntimeEngineAdapter()`: Activate and test runs on the runtime, for the AWS workflow API.
+- Tool calls (MCP sessions, REST actions with credentials, tool scope) are one module,
+  `tools.js`, used by the gateway's broker and by the runtime.
+- Fix: the review link (with its resume token) was kept unmasked in a run's variables, so the local
+  engine's `.data/engine/state.json` held it; runs now store it masked, like their traces.
 
 ### Experience Workspace (checkpoint, 2026-12-09)
 
@@ -1035,7 +1099,7 @@ contain its own hash, `git log -- hackathon/README.md` shows which commit added 
   process), the elapsed time, rotating tips, a skeleton diagram while generating, Cancel (Stop
   watching for test runs), and Retry on error. Fast rule-based answers show no panel;
   `prefers-reduced-motion` turns the animations off.
-- Cancelling aborts the LLM call on the gateway (`request.signal` → `lib/llm.js`); a cancelled
+- Cancelling aborts the LLM call on the gateway (`request.signal` → `packages/workflow-runtime/src/llm.js`); a cancelled
   call doesn't fall back to the rules.
 - `serveHandler` streams NDJSON responses and aborts the request's signal when the client goes
   away.
@@ -1122,7 +1186,7 @@ contain its own hash, `git log -- hackathon/README.md` shows which commit added 
   filter (all, selected, all except), output fields (agent task contract), max tool calls, timeout
   and `onError` (`human_review` by default, `continue`, `fail`). `needs_human` and
   `request_more_info` hand the run to the review step. Without an LLM it's never faked.
-- Native tool calling in `lib/llm.js` for `openai-chat`, `anthropic-messages` and
+- Native tool calling in `packages/workflow-runtime/src/llm.js` for `openai-chat`, `anthropic-messages` and
   `bedrock-converse`.
 - MCP connections: register a URL with no auth, Bearer or custom headers; discover and test tools.
   The engine calls tools only through new gateway broker routes, scoped to the connections and
@@ -1317,7 +1381,8 @@ longer validate.
 
 | Command | Where | What it covers | Needs |
 |---|---|---|---|
-| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
+| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
+| `npm test` | `hackathon/packages/workflow-runtime/` | The runtime package: DynamoDB, S3 and Secrets Manager stores against in-memory fakes of the AWS clients, the runtime on them (concurrent duplicate deliveries, resume and single-use links, expiry, interrupted runs), tool scope, the engine adapter | `npm install` there (AWS SDK from registry.npmjs.org) |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s documents, IMS sign-in, the site in the header, DA forms in the wizard, Activate writing the automation id into the DA document and previewing it, the form block rendering the document as aem.page delivers it, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
@@ -1907,10 +1972,20 @@ list and call MCP tools, and other steps run REST actions, through the gateway's
 routes, which inject the stored credentials and allow only what the automation's definition uses. The browser never receives a stored secret: the API
 returns masked values and secret ids only.
 
+In AWS (decided: definitions in DynamoDB, the Forms dev account, an SQS event source mapping, the
+Bedrock API key in Secrets Manager, real FSS changes in dev) the same runtime package runs in the
+workflow Lambda: the FSS collector publishes the submission, SNS routes it (`submit-route` =
+`workflow`) to a FIFO queue, and the Lambda calls `createWorkflowRuntime().submit()`, which reads
+the active definition from DynamoDB, calls tools with credentials from Secrets Manager, and stores
+the run, the status and review links in DynamoDB. There's no webhook and no engine key: the review
+form's submission (with `resumeToken`) comes through the same queue. The workflow API (the
+gateway's admin and status routes on the same stores) activates definitions with
+`createRuntimeEngineAdapter()`.
+
 ### Workflow definitions
 
 App-created automations and the pre-configured one are `forms-workflow/v1` JSON definitions
-(`workflow/definition.js`), run by the generic interpreter (`engine/interpreter.js`):
+(`packages/workflow-runtime/src/definition.js`), run by the generic interpreter (`packages/workflow-runtime/src/interpreter.js`):
 
 | Step | Does |
 |---|---|
@@ -1924,7 +1999,7 @@ App-created automations and the pre-configured one are `forms-workflow/v1` JSON 
 | `human_review` | Creates a prefilled resume link, sends it to a reviewer (a REST action, `notify: {connection, action, input}`, or an MCP tool, `notify: {connection, tool, arguments}`; `{{ link.url }}` is the link), waits; continues with `on[<decision>]`, then the steps after it |
 | `notify`, `create_record` | Retired: migrated to `call_action` on the Email, Slack or Salesforce preset when a definition is loaded, and as a run executes them ([migration](#migrating-from-app-connections)) |
 
-Values use a small expression language (`lib/expressions.js`): `{{ steps.damage.output.estimate | usd }}`,
+Values use a small expression language (`packages/workflow-runtime/src/expressions.js`): `{{ steps.damage.output.estimate | usd }}`,
 `{{ review.data.approvedAmount | default: steps.damage.output.estimate }}`,
 `{{ escalation.reason }}` (why an agent handed the run over), `{{ link.url }}` (the review link, in
 an MCP review request). No `eval`; roots and
@@ -2001,7 +2076,7 @@ masked values only.
 | GET | `runs?automationId=&limit=`, `runs/{submissionId}` | Run list; detail with the engine run, trace and definition |
 
 `changes` lists, per step, whether it was added, removed, moved or changed, with the settings'
-before and after values (`workflow/diff.js`). `generatedBy` and refinement labels come from the
+before and after values (`packages/workflow-runtime/src/diff.js`). `generatedBy` and refinement labels come from the
 gateway's own records, not from the client.
 
 The local web server adds `/dev-content/list` and `/dev-content/source/{path}` (same token), a
@@ -2073,7 +2148,7 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
    `POST /resume-links`). Parameters (threshold, connection ids, tools, review form URL) come from a
    data store keyed by automationId, or from the event. Agent steps need an LLM tool-use loop:
    Fusion would need an AI agent module that can call those broker routes as tools, or the gateway
-   would have to host the loop (`engine/agent.js`) behind a route; neither is built or verified.
+   would have to host the loop (`packages/workflow-runtime/src/agent.js`) behind a route; neither is built or verified.
    Fusion has no "wait for form": route `submission.resumed` (same webhook, router on `type`)
    and look up the claim by `correlation.resumeOf`.
 3. Check whether Fusion's `sha256()` accepts a base64-decoded HMAC key; if not, verify signatures in a

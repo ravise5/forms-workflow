@@ -1,14 +1,14 @@
 // Runs the local workflow engine on Node.
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { createLlm } from '../lib/llm.js';
+import { createLlm } from '../packages/workflow-runtime/src/llm.js';
 import {
   createLogger, HACKATHON_DIR, loadEnv, readJsonFile, requireEnv, serveHandler, writeJsonFile,
 } from '../lib/node.js';
-import { walkSteps } from '../workflow/definition.js';
+import { walkSteps } from '../packages/workflow-runtime/src/definition.js';
 import { createEngine } from './engine.js';
-import { createAgentRunner } from './agent.js';
-import { createAssessor, createLookup } from './steps.js';
+import { createAgentRunner } from '../packages/workflow-runtime/src/agent.js';
+import { createAssessor, createLookup } from '../packages/workflow-runtime/src/steps.js';
 
 loadEnv();
 const log = createLogger('engine');

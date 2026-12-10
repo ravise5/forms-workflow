@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createGateway } from '../gateway/handler.js';
-import MemoryStore from '../gateway/store.js';
-import { generateKey } from '../lib/crypto-box.js';
+import MemoryStore from '../packages/workflow-runtime/src/store.js';
+import { generateKey } from '../packages/workflow-runtime/src/crypto-box.js';
 import { generateSecret, verify } from '../lib/webhooks.js';
 
 const ENV = {

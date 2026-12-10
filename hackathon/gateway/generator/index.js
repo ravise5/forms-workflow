@@ -6,7 +6,7 @@
  * Requests may carry `onPhase(phase)`, told what is actually happening (for the app's progress
  * panel), and `signal`: a cancelled request stops the LLM call and doesn't fall back.
  */
-import { llmFailureReason } from '../../lib/llm.js';
+import { llmFailureReason } from '../../packages/workflow-runtime/src/llm.js';
 import { HttpError } from '../http.js';
 import { generateFromTemplate, TEMPLATE } from './claim-triage.js';
 import { generateWithLlm, refineWithLlm } from './llm.js';

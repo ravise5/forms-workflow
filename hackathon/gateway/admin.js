@@ -32,14 +32,14 @@
  *   POST   automations/{id}/activate | automations/{id}/deactivate
  *   GET    runs?automationId=&limit=     GET runs/{submissionId}
  */
-import { llmStatus } from '../lib/llm.js';
+import { llmStatus } from '../packages/workflow-runtime/src/llm.js';
 import { generateSecret } from '../lib/webhooks.js';
 import {
   checkRequirements, collectReferences, RULE_ASSESS_TASKS, validateDefinition,
   validateDefinitionDetailed,
-} from '../workflow/definition.js';
-import { diffDefinitions } from '../workflow/diff.js';
-import { migrated } from '../workflow/migrate.js';
+} from '../packages/workflow-runtime/src/definition.js';
+import { diffDefinitions } from '../packages/workflow-runtime/src/diff.js';
+import { migrated } from '../packages/workflow-runtime/src/migrate.js';
 import { normalizeFormPath } from './config.js';
 import { bindPlaceholder } from './generator/bind.js';
 import { detectServices } from './generator/services.js';
@@ -132,7 +132,7 @@ export function createAdminApi({
 
   const llmInfo = llm ? { configured: true, model: llm.model, api: llm.api } : { configured: false };
 
-  // definitions written for the old app connections, in today's form (workflow/migrate.js)
+  // definitions written for the old app connections, in today's form (packages/workflow-runtime/src/migrate.js)
   const currentForm = (definition) => migrated(definition, { presetOf: (id) => connections.presetOf(id) });
 
   async function availability() {

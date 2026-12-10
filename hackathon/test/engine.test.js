@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { server as acme } from '../agents/acme-fraud-check/mcp.js';
-import { createAgentRunner } from '../engine/agent.js';
+import { createAgentRunner } from '../packages/workflow-runtime/src/agent.js';
 import { createEngine } from '../engine/engine.js';
 import { createScriptedLlm } from '../scripts/scripted-llm.js';
-import { createAssessor } from '../engine/steps.js';
-import { generateKey } from '../lib/crypto-box.js';
+import { createAssessor } from '../packages/workflow-runtime/src/steps.js';
+import { generateKey } from '../packages/workflow-runtime/src/crypto-box.js';
 import { generateSecret, signHeaders } from '../lib/webhooks.js';
 
 const definition = JSON.parse(readFileSync(new URL('../workflows/claims-triage.json', import.meta.url), 'utf8'));

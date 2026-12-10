@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   checkExpression, evaluateCondition, render,
-} from '../lib/expressions.js';
+} from '../packages/workflow-runtime/src/expressions.js';
 import {
   checkRequirements, escalationTarget, validateDefinition, validateDefinitionDetailed,
-} from '../workflow/definition.js';
+} from '../packages/workflow-runtime/src/definition.js';
 import { generateFromTemplate } from '../gateway/generator/claim-triage.js';
 import {
   DEMO_CONNECTIONS, DEMO_FORM, DEMO_PROMPT, HUBSPOT_CONNECTION,
@@ -278,7 +278,7 @@ test('placeholders are connected in place: MCP tools, or a REST action as a call
 });
 
 test('definitions written for the old app connections are migrated to call_action on the REST presets', async () => {
-  const { migrateDefinition } = await import('../workflow/migrate.js');
+  const { migrateDefinition } = await import('../packages/workflow-runtime/src/migrate.js');
   const legacy = {
     schema: 'forms-workflow/v1',
     name: 'Old',

@@ -10,7 +10,7 @@
  * (e.g. "add a note to the claim in Acme Policy Admin"); the policy check uses a REST connector's
  * policy action when one is connected, instead of the mock policy table.
  */
-import { SCHEMA } from '../../workflow/definition.js';
+import { SCHEMA } from '../../packages/workflow-runtime/src/definition.js';
 import {
   emailStep, presetConnection, reviewNotify,
 } from './messages.js';

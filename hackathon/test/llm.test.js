@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   createLlm, extractJsonObject, LlmError, llmFailureReason,
-} from '../lib/llm.js';
+} from '../packages/workflow-runtime/src/llm.js';
 
 const BASE = { LLM_API_KEY: 'k', LLM_MODEL: 'model-x' };
 const PHOTO = { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } };

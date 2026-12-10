@@ -2,7 +2,7 @@
  * REST presets: Slack, Email and Salesforce as ready-made custom REST connectors (base URL, auth
  * and actions filled in). They replace the old fixed "app connections": the workflow steps that
  * used them (notify, create_record) are call_action steps on these actions now (see
- * workflow/migrate.js). With MOCKS_URL set, the presets point at the local mocks; otherwise at the
+ * packages/workflow-runtime/src/migrate.js). With MOCKS_URL set, the presets point at the local mocks; otherwise at the
  * real services, where the base URL may need your instance.
  *   slack       Slack Web API, Bearer bot token: post_message (chat.postMessage)
  *   email       an HTTP email API, Bearer API key: send_email

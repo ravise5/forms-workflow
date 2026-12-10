@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkResolvedHost, checkTargetUrl } from '../gateway/config.js';
+import { checkResolvedHost, checkTargetUrl } from '../packages/workflow-runtime/src/url-check.js';
 import {
   actionTool, buildRequest, createTokenCache, credentialFromCurl, executeAction, parseCurl,
   parseCurlConnector, readAction, readRestConfig,
-} from '../gateway/rest.js';
+} from '../packages/workflow-runtime/src/rest.js';
 
 const checkUrl = (url) => checkTargetUrl(url, { allowLocal: false });
 const connection = (overrides = {}) => ({

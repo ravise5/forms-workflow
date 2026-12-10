@@ -5,7 +5,7 @@
  *   mcp                       an MCP server (Streamable HTTP) whose tools agent steps can use;
  *                             engines list and call its tools through
  *                             GET /connections/{id}/tools and POST /connections/{id}/tools/{tool}
- *   rest                      a custom REST connector (rest.js): base URL, auth and actions an
+ *   rest                      a custom REST connector (runtime package rest.js): base URL, auth, actions an
  *                             admin defines. call_action steps run an action
  *                             (POST /connections/{id}/actions/{action}); agent steps use the
  *                             actions as tools, through the same routes as MCP tools. Slack,
@@ -15,41 +15,24 @@
  * gateway starts (migrateLegacy).
  * The gateway adds the credential to every request.
  */
-import { connectMcp } from '../lib/mcp-client.js';
-import { own } from '../lib/own.js';
+import { own } from '../packages/workflow-runtime/src/own.js';
 import { HttpError, iso, isPlainObject } from './http.js';
 import { PRESET_IDS, presetFor, presetFromLegacy } from './presets.js';
 import {
-  actionTool, createTokenCache, credentialFromCurl, curlOrigin, executeAction, parseCurl, parseCurlConnector, readAction,
-  readActions, readRestConfig,
-} from './rest.js';
+  actionTool, createTokenCache, credentialFromCurl, curlOrigin, parseCurl, parseCurlConnector, readAction, readActions,
+  readRestConfig,
+} from '../packages/workflow-runtime/src/rest.js';
+import {
+  createToolExecutor, MAX_TOOLS, readTool,
+} from '../packages/workflow-runtime/src/tools.js';
 
 export const AUTH_TYPES = ['none', 'bearer', 'headers'];
 const HEADER_NAME = /^[a-z0-9][a-z0-9-]{0,59}$/i;
 // headers the gateway sets itself, or that would let a credential pose as something else
 const RESERVED_HEADERS = new Set(['content-type', 'accept', 'host', 'content-length', 'mcp-session-id', 'mcp-protocol-version']);
-const MAX_TOOLS = 100;
-const MAX_RESULT = 20000;
 
 const slug = (text) => String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
   .slice(0, 40);
-
-/** Keeps what's useful about a tool, and bounds its size. */
-function readTool(tool) {
-  return {
-    name: String(tool.name).slice(0, 120),
-    title: tool.title ? String(tool.title).slice(0, 200) : null,
-    description: String(tool.description || '').slice(0, 1000),
-    inputSchema: isPlainObject(tool.inputSchema) ? tool.inputSchema : { type: 'object', properties: {} },
-  };
-}
-
-/** Truncates big tool results, so traces and model prompts stay bounded. */
-export function boundResult(value) {
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
-  if ((text || '').length <= MAX_RESULT) return value;
-  return { truncated: true, text: text.slice(0, MAX_RESULT) };
-}
 
 // the old app connection types, migrated to REST presets
 const LEGACY_TYPES = ['slack', 'email', 'salesforce'];
@@ -120,6 +103,10 @@ export function createConnections({
   tokens = createTokenCache({ now }),
 }) {
   const key = (id) => `connection:${id}`;
+  // MCP sessions and REST calls with the stored credentials (shared with the workflow runtime)
+  const executor = createToolExecutor({
+    secrets, checkUrl, checkHost, fetchImpl, now, tokens,
+  });
   // connection id → the REST preset it was made from, for migrating old workflow steps
   const presets = new Map();
 
@@ -277,28 +264,6 @@ export function createConnections({
     return present(await store.update(key(record.id), () => next));
   }
 
-  /** Runs a REST action with the stored credential: {ok, status, output, error, request (masked), response, durationMs}. */
-  async function runRest(record, actionName, input, { test = false, idempotencyKey } = {}) {
-    const action = (record.actions || []).find((a) => a.name === actionName);
-    if (!action) throw new HttpError(404, 'action_not_found', `"${record.name}" has no action "${actionName}"`);
-    const credential = record.credentialId ? await secrets.get(record.credentialId) : null;
-    const secret = record.auth.type === 'none' ? null : await secrets.reveal(record.credentialId);
-    return executeAction({
-      connection: record,
-      action,
-      input,
-      secret,
-      secretVersion: credential?.updatedAt || '',
-      checkUrl,
-      checkHost,
-      fetchImpl,
-      tokens,
-      idempotencyKey,
-      test,
-      now,
-    });
-  }
-
   function readUrl(value) {
     let url;
     try {
@@ -358,28 +323,6 @@ export function createConnections({
     return secrets.create({
       name: `${record.name}: ${credential.label}`, kind: credential.kind, owner: { type: 'connection', id: record.id }, value: credential.value, user: user?.name,
     });
-  }
-
-  async function mcpSession(record) {
-    const blocked = checkUrl(record.url) || await checkHost(new URL(record.url).hostname);
-    if (blocked) throw new HttpError(400, 'blocked_target', `MCP server URL refused: ${blocked}`);
-    let headers = {};
-    if (record.auth?.type !== 'none') {
-      const secret = await secrets.reveal(record.credentialId);
-      if (!secret) throw new HttpError(409, 'not_connected', `Connection "${record.name}" has no credential`);
-      headers = record.auth.type === 'bearer' ? { authorization: `Bearer ${secret}` } : JSON.parse(secret);
-    }
-    return connectMcp(record.url, { headers, fetchImpl });
-  }
-
-  /** Runs `use(session)` in an MCP session, and ends the session afterwards. */
-  async function withMcp(record, use) {
-    const mcp = await mcpSession(record);
-    try {
-      return await use(mcp);
-    } finally {
-      await mcp.close();
-    }
   }
 
   /**
@@ -589,7 +532,7 @@ export function createConnections({
       let server;
       let tools;
       try {
-        await withMcp(record, async (mcp) => {
+        await executor.withMcp(record, async (mcp) => {
           server = mcp.serverInfo;
           tools = (await mcp.listTools()).slice(0, MAX_TOOLS).map(readTool);
         });
@@ -655,10 +598,10 @@ export function createConnections({
 
     /**
      * Runs a REST action for a workflow step.
-     * @returns {Promise<Object>} See rest.js executeAction
+     * @returns {Promise<Object>} See executeAction in the runtime package's rest.js
      */
     async runAction(id, actionName, input, options = {}) {
-      return runRest(await load(id, 'rest'), actionName, input, options);
+      return executor.runAction(await load(id, 'rest'), actionName, input, options);
     },
 
     /**
@@ -666,31 +609,9 @@ export function createConnections({
      * @param {Object} [options] - {test: marks the call as part of a test run (MCP _meta)}
      * @returns {Promise<{isError: boolean, result, durationMs: number}>}
      */
-    async callTool(id, tool, args, { test = false, idempotencyKey } = {}) {
+    async callTool(id, tool, args, options = {}) {
       const found = await load(id);
-      if (found.type === 'rest') {
-        // an agent's tool call: HTTP failures are the tool's answer, so the agent can react
-        if (args !== undefined && args !== null && !isPlainObject(args)) throw new HttpError(400, 'invalid_body', 'arguments must be an object');
-        const outcome = await runRest(found, tool, args || {}, { test, idempotencyKey });
-        return {
-          isError: !outcome.ok,
-          result: outcome.ok ? outcome.output : { error: outcome.error, status: outcome.status, body: outcome.response?.body ?? null },
-          durationMs: outcome.durationMs,
-          http: { method: outcome.request.method, url: outcome.request.url, status: outcome.status },
-        };
-      }
-      const record = await load(id, 'mcp');
-      if (typeof tool !== 'string' || !tool) throw new HttpError(400, 'invalid_body', 'tool is required');
-      if (args !== undefined && args !== null && !isPlainObject(args)) throw new HttpError(400, 'invalid_body', 'arguments must be an object');
-      const started = now();
-      let outcome;
-      try {
-        outcome = await withMcp(record, (mcp) => mcp.callTool(tool, args || {}, { meta: test ? { 'com.adobe.forms/test': true } : undefined }));
-      } catch (e) {
-        if (e instanceof HttpError) throw e;
-        throw new HttpError(502, 'tool_call_failed', `${record.name}: ${e.message}`);
-      }
-      return { isError: outcome.isError, result: boundResult(outcome.result), durationMs: now() - started };
+      return executor.callTool(found.type === 'rest' ? found : await load(id, 'mcp'), tool, args, options);
     },
 
     /** Test call from the app; remembers the outcome. REST: the exact request (masked) and the response. */
@@ -699,7 +620,7 @@ export function createConnections({
       if (found.type === 'rest') {
         let result;
         try {
-          result = await runRest(found, tool, args || {}, { test: true });
+          result = await executor.runAction(found, tool, args || {}, { test: true });
         } catch (e) {
           await store.update(key(id), (r) => ({
             ...r,
@@ -742,12 +663,4 @@ export function createConnections({
 
   };
   return api;
-}
-
-/** Whether a tool filter ({mode: all | selected | except, names}) lets a tool through. */
-export function toolAllowed(filter, name) {
-  const names = Array.isArray(filter?.names) ? filter.names : [];
-  if (filter?.mode === 'selected') return names.includes(name);
-  if (filter?.mode === 'except') return !names.includes(name);
-  return true;
 }

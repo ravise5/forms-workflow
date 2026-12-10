@@ -4,7 +4,9 @@
  * (e.g. a KV namespace or Durable Object for records and an object bucket for blobs).
  *
  * `update(key, fn)` must apply `fn` atomically; the in-memory version does so because it
- * never awaits between reading and writing. `list(prefix)` maps to a prefix listing (KV list).
+ * never awaits between reading and writing. `create(key, value)` is a conditional put (only if
+ * the key doesn't exist): it's what makes processing a submission idempotent. `list(prefix)`
+ * maps to a prefix listing (KV list, or a DynamoDB query on the record type).
  */
 export default class MemoryStore {
   constructor({ records = {}, onChange } = {}) {
@@ -21,6 +23,14 @@ export default class MemoryStore {
   async put(key, value) {
     this.records.set(key, structuredClone(value));
     this.onChange?.(this);
+  }
+
+  /** Stores `value` only if `key` doesn't exist (a conditional put). Returns whether it did. */
+  async create(key, value) {
+    if (this.records.has(key)) return false;
+    this.records.set(key, structuredClone(value));
+    this.onChange?.(this);
+    return true;
   }
 
   async update(key, fn) {

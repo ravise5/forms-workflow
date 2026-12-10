@@ -8,20 +8,14 @@
  *
  * Secrets use the Standard Webhooks format: `whsec_` + base64 key bytes.
  */
+import { base64ToBytes, bytesToBase64 } from '../packages/workflow-runtime/src/util.js';
+
 const encoder = new TextEncoder();
 const SECRET_PREFIX = 'whsec_';
 
 export class WebhookVerificationError extends Error {}
 
-export function base64ToBytes(value) {
-  return Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
-}
-
-export function bytesToBase64(bytes) {
-  let binary = '';
-  new Uint8Array(bytes).forEach((b) => { binary += String.fromCharCode(b); });
-  return btoa(binary);
-}
+export { base64ToBytes, bytesToBase64 };
 
 export function isWebhookSecret(secret) {
   if (typeof secret !== 'string' || !secret.startsWith(SECRET_PREFIX)) return false;

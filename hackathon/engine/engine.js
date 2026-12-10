@@ -11,11 +11,11 @@
  * Workflow secrets (webhook secret, engine key) are encrypted at rest with ENGINE_MASTER_KEY.
  * Connections and agent credentials never reach the engine: steps call them through the gateway.
  */
-import { createCryptoBox } from '../lib/crypto-box.js';
-import { isSafeKey, own } from '../lib/own.js';
+import { createCryptoBox } from '../packages/workflow-runtime/src/crypto-box.js';
+import { isSafeKey, own } from '../packages/workflow-runtime/src/own.js';
 import { verify } from '../lib/webhooks.js';
-import { validateDefinition } from '../workflow/definition.js';
-import { resumeRun, startRun } from './interpreter.js';
+import { validateDefinition } from '../packages/workflow-runtime/src/definition.js';
+import { resumeRun, startRun } from '../packages/workflow-runtime/src/interpreter.js';
 
 const MAX_RUNS = 300;
 const MAX_SEEN = 500;
@@ -77,7 +77,7 @@ function definitionOf(workflow, run) {
  * @param {Object} options.state - Persisted state ({counter, workflows, runs})
  * @param {Function} options.save - Persists state
  * @param {Object} options.env
- * @param {Object} options.steps - {assess, lookup} implementations (engine/steps.js)
+ * @param {Object} options.steps - {assess, lookup} implementations (packages/workflow-runtime/src/steps.js)
  * @param {Object} [options.staticWorkflow] - Pre-configured workflow served at /webhook
  */
 export async function createEngine({

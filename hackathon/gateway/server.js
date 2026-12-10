@@ -3,7 +3,7 @@ import { lookup } from 'node:dns/promises';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createGateway } from './handler.js';
-import FileStore from './file-store.js';
+import FileStore from '../packages/workflow-runtime/src/file-store.js';
 import {
   createLogger, HACKATHON_DIR, loadEnv, serveHandler,
 } from '../lib/node.js';

@@ -4,7 +4,7 @@
  * edits are kept, and reports which sentences it understood. Anything it doesn't understand is
  * reported as "not handled"; nothing is guessed.
  */
-import { walkSteps } from '../../workflow/definition.js';
+import { walkSteps } from '../../packages/workflow-runtime/src/definition.js';
 import { caseStep, crmStep, splitSentences } from './claim-triage.js';
 import {
   presetConnection, presetOf, reviewMessage, reviewNotify,

@@ -4,11 +4,11 @@
  *   Agent steps (requests with tools): calls each available tool once, with arguments taken from
  *   the step's input by name, then calls submit_result with a result built from the tool results
  *   (a tool result with decision/confidence/nextAction, such as the fraud check's, is passed on).
- *   ai_assess "estimate_vehicle_damage" (no tools): the keyword estimate from engine/steps.js.
+ *   ai_assess "estimate_vehicle_damage" (no tools): the keyword estimate from packages/workflow-runtime/src/steps.js.
  *   Anything else (e.g. workflow generation): HTTP 400, so callers fall back to their rules.
  * In-process: createScriptedLlm(); over HTTP (OpenAI Chat Completions): startScriptedLlmServer().
  */
-import { estimateDamageByRules } from '../engine/steps.js';
+import { estimateDamageByRules } from '../packages/workflow-runtime/src/steps.js';
 import { createLogger, serveHandler } from '../lib/node.js';
 
 export const SCRIPTED_MODEL = 'scripted-test-llm';
@@ -90,7 +90,7 @@ function scriptedResult(tools, messages) {
   };
 }
 
-/** One scripted turn in the common message format of lib/llm.js. */
+/** One scripted turn in the common message format of packages/workflow-runtime/src/llm.js. */
 export function scriptedTurn({ messages, tools = [] }) {
   if (!tools.length) {
     const input = readInput(messages);
@@ -116,7 +116,7 @@ export function scriptedTurn({ messages, tools = [] }) {
   };
 }
 
-/** In-process provider with the lib/llm.js interface (chat, completeJson). */
+/** In-process provider with the packages/workflow-runtime/src/llm.js interface (chat, completeJson). */
 export function createScriptedLlm({ host = 'scripted.test' } = {}) {
   return {
     configured: true,

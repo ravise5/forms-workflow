@@ -44,8 +44,8 @@
  */
 import {
   checkCondition, checkExpression, listExpressions,
-} from '../lib/expressions.js';
-import { own } from '../lib/own.js';
+} from './expressions.js';
+import { own } from './own.js';
 
 export const SCHEMA = 'forms-workflow/v1';
 export const ENGINE_STATUSES = ['PROCESSING', 'AWAITING_INPUT', 'IN_REVIEW', 'COMPLETED', 'REJECTED', 'FAILED'];

@@ -11,9 +11,9 @@
  */
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { LlmError, llmFailureReason } from '../lib/llm.js';
-import { own } from '../lib/own.js';
-import { bytesToBase64 } from '../lib/webhooks.js';
+import { LlmError, llmFailureReason } from './llm.js';
+import { own } from './own.js';
+import { bytesToBase64 } from './util.js';
 
 export const RULES_SOURCE = { type: 'rules', label: 'Rule-based estimator (no AI)' };
 

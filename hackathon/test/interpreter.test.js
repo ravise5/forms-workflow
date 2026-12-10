@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { server as acme } from '../agents/acme-fraud-check/mcp.js';
-import { AgentError, createAgentRunner } from '../engine/agent.js';
-import { resumeRun, startRun } from '../engine/interpreter.js';
-import { createAssessor, estimateDamageByRules, RULE_TASKS } from '../engine/steps.js';
-import { createLlm } from '../lib/llm.js';
+import { AgentError, createAgentRunner } from '../packages/workflow-runtime/src/agent.js';
+import { resumeRun, startRun } from '../packages/workflow-runtime/src/interpreter.js';
+import { createAssessor, estimateDamageByRules, RULE_TASKS } from '../packages/workflow-runtime/src/steps.js';
+import { createLlm } from '../packages/workflow-runtime/src/llm.js';
 import { createScriptedLlm } from '../scripts/scripted-llm.js';
-import { RULE_ASSESS_TASKS } from '../workflow/definition.js';
+import { RULE_ASSESS_TASKS } from '../packages/workflow-runtime/src/definition.js';
 
 const definition = JSON.parse(readFileSync(new URL('../workflows/claims-triage.json', import.meta.url), 'utf8'));
 const POLICIES = {

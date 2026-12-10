@@ -60,6 +60,7 @@ blocks/form/
 
 tools/form-automations.html + tools/form-automations/ — EW "Form Automations" app (DA App SDK)
 hackathon/                            — Standalone Node package: workflow gateway, local engine, mocks
+hackathon/packages/workflow-runtime/  — Portable workflow runtime (interpreter, agents, tools, stores incl. AWS)
 ```
 
 ## Detailed Context Files

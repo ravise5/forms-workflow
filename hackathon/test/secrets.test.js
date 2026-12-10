@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createCryptoBox, generateKey, maskSecret } from '../lib/crypto-box.js';
-import { createSecretStore } from '../gateway/secrets.js';
-import MemoryStore from '../gateway/store.js';
+import { createCryptoBox, generateKey, maskSecret } from '../packages/workflow-runtime/src/crypto-box.js';
+import { createSecretStore } from '../packages/workflow-runtime/src/secrets.js';
+import MemoryStore from '../packages/workflow-runtime/src/store.js';
 
 test('encrypts with AES-GCM bound to the record', async () => {
   const box = await createCryptoBox(generateKey());

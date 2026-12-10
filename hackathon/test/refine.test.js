@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { refineWithRules } from '../gateway/generator/refine.js';
-import { validateDefinition } from '../workflow/definition.js';
-import { describeDiff, diffDefinitions } from '../workflow/diff.js';
+import { validateDefinition } from '../packages/workflow-runtime/src/definition.js';
+import { describeDiff, diffDefinitions } from '../packages/workflow-runtime/src/diff.js';
 
 const claims = () => JSON.parse(readFileSync(new URL('../workflows/claims-triage.json', import.meta.url), 'utf8'));
 // the REST presets, under other ids

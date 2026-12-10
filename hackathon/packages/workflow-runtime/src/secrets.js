@@ -3,9 +3,9 @@
  * SECRETS_MASTER_KEY, bound to their record id. The admin API only ever returns metadata and a
  * masked value; reveal() is for the gateway itself, when it calls a third party.
  */
-import { createCryptoBox, maskSecret } from '../lib/crypto-box.js';
-import { own } from '../lib/own.js';
-import { HttpError, iso, randomId } from './http.js';
+import { createCryptoBox, maskSecret } from './crypto-box.js';
+import { own } from './own.js';
+import { HttpError, iso, randomId } from './util.js';
 
 export const SECRET_KINDS = {
   'api-key': { label: 'API key' },

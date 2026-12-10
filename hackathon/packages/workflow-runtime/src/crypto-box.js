@@ -4,7 +4,7 @@
  * The additional authenticated data binds a ciphertext to its record, so a ciphertext copied
  * to another record doesn't decrypt.
  */
-import { base64ToBytes, bytesToBase64 } from './webhooks.js';
+import { base64ToBytes, bytesToBase64 } from './util.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

@@ -14,7 +14,7 @@
  *     an idempotency header.
  * Pure functions, so they can be tested and reused by any runtime.
  */
-import { HttpError, isPlainObject, sleep } from './http.js';
+import { HttpError, isPlainObject, sleep } from './util.js';
 import { maskCredential } from './secrets.js';
 
 export const REST_AUTH_TYPES = ['none', 'api_key', 'bearer', 'basic', 'oauth2'];

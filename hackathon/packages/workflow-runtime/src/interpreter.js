@@ -24,13 +24,13 @@
  * Steps in the old app connection form (notify, create_record) of runs that started before the
  * REST presets are migrated as they run (workflow/migrate.js).
  */
-import { evaluateCondition, render } from '../lib/expressions.js';
-import { own } from '../lib/own.js';
-import { migrateStep } from '../workflow/migrate.js';
+import { evaluateCondition, render } from './expressions.js';
+import { own } from './own.js';
+import { migrateStep } from './migrate.js';
 import {
   ACTION_DEFAULTS, AGENT_DEFAULTS, continuationAfter, ESCALATING_ACTIONS, escalationTarget, isPlaceholder,
   walkSteps,
-} from '../workflow/definition.js';
+} from './definition.js';
 
 const clean = (value) => Object.fromEntries(Object.entries(value)
   .filter(([, v]) => v !== undefined && v !== null && v !== ''));
@@ -301,7 +301,8 @@ const EXECUTORS = {
         connection: step.notify.connection, action: step.notify.action, input: maskLinks(input), status: result.status,
       };
     }
-    ctx.vars.steps[step.id] = { output: { link: link.url, expiresAt: link.expiresAt } };
+    // run variables are stored with the run: keep the bearer link out of them too
+    ctx.vars.steps[step.id] = { output: { link: maskLink(link.url), expiresAt: link.expiresAt } };
     return {
       detail: `Waiting for ${step.assignee || 'a reviewer'} (link sent via ${step.notify.connection})`,
       waiting: { step, continuation: [] },
