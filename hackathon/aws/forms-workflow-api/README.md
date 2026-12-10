@@ -127,6 +127,9 @@ npx hedy -v --deploy --target aws --aws-region ap-south-1 --aws-deploy-bucket he
 aws lambda create-function-url-config --function-name vega--forms-workflow-api:<alias> --auth-type NONE
 aws lambda add-permission --function-name vega--forms-workflow-api:<alias> --statement-id url \
   --action lambda:InvokeFunctionUrl --principal '*' --function-url-auth-type NONE
+# public Function URLs need both permissions (since October 2025), else they answer 403
+aws lambda add-permission --function-name vega--forms-workflow-api:<alias> --statement-id url-invoke \
+  --action lambda:InvokeFunction --principal '*' --invoked-via-function-url
 ```
 
 Then point the app at the Function URL: its "Gateway URL" field (https URLs are accepted), or the

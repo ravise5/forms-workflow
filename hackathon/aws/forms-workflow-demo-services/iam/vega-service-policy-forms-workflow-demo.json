@@ -1,0 +1,26 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/forms-workflow-demo-mocks",
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/forms-workflow-demo-mocks:*",
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/forms-workflow-demo-acme-fraud",
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/forms-workflow-demo-acme-fraud:*"
+      ]
+    },
+    {
+      "Sid": "MockCredentials",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:/helix-deploy/vega/forms-workflow-demo-??????"
+    }
+  ]
+}

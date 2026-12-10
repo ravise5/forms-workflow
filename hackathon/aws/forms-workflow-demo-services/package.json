@@ -1,0 +1,15 @@
+{
+  "name": "@adobe/forms-workflow-demo-services",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The demo's mock apps and the Acme Fraud Check MCP server as Lambda functions behind Function URLs",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\"",
+    "package": "node scripts/package.js"
+  },
+  "license": "Apache-2.0"
+}

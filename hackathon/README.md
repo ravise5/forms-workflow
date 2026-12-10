@@ -105,6 +105,7 @@ flowchart LR
 | Gateway admin API, generate and refine, status and resume API | `forms-workflow-api` Lambda (IMS for admin; a status link for the tracker) |
 | Gateway credential broker | Inside the runtime Lambda (`tools.js`): credentials from Secrets Manager, the automation's tool scope kept |
 | Engine adapter `local` | Runtime engine adapter: Activate writes the definition version, Test runs the runtime, Runs read the runs table |
+| Mocks (`:8792`) and the Acme Fraud Check MCP server (`:8791`) | Two demo Lambdas behind Function URLs ([demo services](#aws-demo-services-mocks-and-acme-fraud-check)): `MOCKS_URL` and `ACME_FRAUD_MCP_URL` |
 
 ### Decision log
 
@@ -179,6 +180,10 @@ create roles):
 - Then: Lambda `vega--forms-workflow-service` and its SQS event source mapping (batch size 1 to 5,
   `ReportBatchItemFailures`); Lambda `vega--forms-workflow-api` with a Function URL. Deploys use the
   dev deploy bucket `helix-deploy-bucket-{account}` (`vega-services` also exists).
+- Not yet requested: the demo services (role `vega-service-role-forms-workflow-demo`, secret
+  `/helix-deploy/vega/forms-workflow-demo` with the mock credentials, functions
+  `forms-workflow-demo-mocks` and `forms-workflow-demo-acme-fraud` with public Function URLs), then
+  `MOCKS_URL` and `ACME_FRAUD_MCP_URL` in the API's secret.
 
 **Blockers:**
 - New repositories for the runtime and API Lambdas.
@@ -208,8 +213,9 @@ create roles):
      browser, and a `/adobe/forms/af/workflow/*` route to the API Lambda;
    - infrastructure definitions: queue, DLQ, SNS filter subscription, event source mapping, bucket,
      tables, roles.
-5. Demo services (mock apps, Acme Fraud Check MCP) as Lambda handlers with Function URLs: a Lambda
-   can't reach the laptop.
+5. ~~Demo services (mock apps, Acme Fraud Check MCP) as Lambda handlers with Function URLs: a Lambda
+   can't reach the laptop.~~ Code done ([details](#aws-demo-services-mocks-and-acme-fraud-check));
+   deploy pending (role, the `/helix-deploy/vega/forms-workflow-demo` secret, two functions).
 6. Deploy (needs the approvals above):
    - runtime Lambda and event source mapping;
    - API Lambda;
@@ -1154,6 +1160,35 @@ Lambda and IMS. Not deployed.
 cd hackathon/aws/forms-workflow-api && npm install --registry=https://registry.npmjs.org/ && npm test
 ```
 
+### AWS demo services: mocks and Acme Fraud Check
+
+**What it does**
+
+- The [mock apps](#mock-agents-and-services) (Slack, Email, Salesforce, HubSpot, Acme Policy Admin,
+  Ana's inbox) and the customer-owned **Acme Fraud Check** MCP server as two Lambda functions behind
+  Function URLs, because a workflow Lambda can't reach the laptop. Same code as on the laptop; a
+  small adapter runs a fetch handler behind a Function URL.
+- Their URLs become `MOCKS_URL` and `ACME_FRAUD_MCP_URL` in the workflow API's settings, so the
+  REST presets, the "Ready to connect" suggestions and the connections point at them.
+- The mock credentials come from one secret (`/helix-deploy/vega/forms-workflow-demo`); each is
+  required, since the URLs are public. The inbox stays in memory, so the mocks function runs with
+  reserved concurrency 1; every call is also logged to CloudWatch.
+
+**Code**: `aws/forms-workflow-demo-services/` ([README](aws/forms-workflow-demo-services/README.md):
+functions, settings, role, deploy commands, connecting them); `agents/acme-fraud-check/handler.js`
+(the fraud server's routes, shared by the Node server and the Lambda).
+
+**Real or mocked**: the services are mocks (mock data, no AI); the Lambda packaging is real, tested
+offline with Function URL events. Not deployed.
+
+**Try it**:
+
+```bash
+cd hackathon/aws/forms-workflow-demo-services
+npm test          # both handlers through Function URL events
+npm run package   # the zip both functions deploy
+```
+
 ### Engine and interpreter
 
 **What it does**
@@ -1260,6 +1295,17 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### AWS demo services (checkpoint, 2026-12-10)
+
+- `aws/forms-workflow-demo-services/` ([details](#aws-demo-services-mocks-and-acme-fraud-check)): the
+  mock apps and the Acme Fraud Check MCP server as two Lambda functions behind Function URLs, one
+  zip without a bundler (`npm run package`), mock credentials from one secret, role and deploy
+  commands. 5 tests.
+- `agents/acme-fraud-check/handler.js`: the fraud server's routes as a fetch handler, used by the
+  Node server and the Lambda.
+- The workflow API's deploy commands add the `lambda:InvokeFunction` permission public Function
+  URLs need since October 2025.
 
 ### FSS patches (checkpoint, 2026-12-10)
 
@@ -1734,6 +1780,7 @@ longer validate.
 | `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm test` | `hackathon/packages/workflow-runtime/` | The runtime package: DynamoDB, S3 and Secrets Manager stores against in-memory fakes of the AWS clients, the runtime on them (concurrent duplicate deliveries, resume and single-use links, expiry, interrupted runs), tool scope, the engine adapter | `npm install` there (AWS SDK from registry.npmjs.org) |
 | `npm test` | `hackathon/aws/forms-workflow-service/` | The AWS workflow Lambda: processor, Handler (SQS records, FIFO stop, rejections, test runs), routing, and SNS-wrapped records end to end through `main()` and the runtime on AWS fakes; then the coverage gate | `npm install` there, with Artifactory access in `~/.npmrc` |
+| `npm test` | `hackathon/aws/forms-workflow-demo-services/` | The demo services Lambdas: the Function URL adapter, the mock apps and Acme Fraud Check through Function URL events, settings from Secrets Manager (faked) | None (no dependencies) |
 | `npm test` | `hackathon/aws/forms-workflow-api/` | The AWS workflow API: IMS sign-in, connections into Secrets Manager, an automation tested (the workflow Lambda invocation) and activated (DynamoDB), runs, status and prefill, CORS and sites, both entry points (buffered and streaming); then the coverage gate | `npm install` there |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
