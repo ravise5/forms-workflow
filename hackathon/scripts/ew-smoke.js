@@ -71,6 +71,14 @@ async function seedForms(da) {
     org: ORG, site: SITE, token: RAJ, gateway: `${gatewayApi}/`, daAdmin: fake, aemAdmin: fake,
   });
   assert.equal(again.some((r) => r.created), false, 'existing documents are kept');
+  // a sheet in the same folder is not a form
+  da.documents.set(`/${ORG}/${SITE}/forms/placeholders.json`, {
+    text: JSON.stringify({
+      ':type': 'sheet', total: 1, offset: 0, limit: 1, data: [{ Key: 'a', Text: 'b' }],
+    }),
+    type: 'application/json',
+    lastModified: Date.now(),
+  });
   log('da:seed created /forms/claim and /forms/review as DA documents (form block with the form JSON, workflow-gateway metadata) and previewed them');
 }
 
@@ -89,6 +97,7 @@ async function activate(frame, da) {
   await frame.locator('[data-form="/forms/claim.html"]').waitFor();
   assert.match(await frame.locator('.fa-lead').first().textContent(), new RegExp(`DA: ${ORG}/${SITE}/forms`));
   assert.equal(await frame.locator('[data-form="/forms/review.html"] .fa-badge').textContent(), 'Review form');
+  assert.equal(await frame.locator('[data-form="/forms/placeholders.json"]').count(), 0, 'DA sheets are not listed as forms');
   await frame.locator('[data-form="/forms/claim.html"] .fa-button-primary').click();
   await frame.locator('.fa-prompt-input').fill(DEMO_PROMPT);
   await frame.locator('.fa-wizard-body select >> nth=0').selectOption('template');
@@ -150,11 +159,14 @@ async function unreachable(page) {
   await frame.locator('[data-field="gateway"]').fill('http://elsewhere.test/adobe/forms/af/');
   await frame.locator('text=Save and retry').click();
   assert.match(await frame.locator('[data-state="unreachable"] [role="alert"]').textContent(), /Enter a localhost URL/);
-  await frame.locator('[data-field="gateway"]').fill(`${gatewayApi}/`);
+  // another URL for the same gateway than the dev server's meta tag: the saved one wins
+  const typed = `http://127.0.0.1:${env.GATEWAY_PORT}/adobe/forms/af/`;
+  await frame.locator('[data-field="gateway"]').fill(typed);
   await page.unroute('**/adobe/forms/af/admin/session');
   await frame.locator('text=Save and retry').click();
   await frame.locator('[data-table="automations"]').waitFor();
-  log('unreachable gateway: the app explains (npm start, Chrome, Safari) and takes a gateway URL (localhost, or https only)');
+  assert.match(await frame.locator('.fa-header .fa-badge').first().getAttribute('title'), new RegExp(`Gateway: ${typed}admin/`));
+  log('unreachable gateway: the app explains (npm start, Chrome, Safari) and uses the gateway URL entered (localhost, or https only)');
 }
 
 async function rejected(page, env2) {

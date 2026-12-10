@@ -8,7 +8,9 @@
  *    documents with the form JSON embedded in the form block (ew.js), under /forms. Tested
  *    against a stand-in for DA (scripts/fake-da.js); UE forms live in AEM instead.
  */
-import { pagesRef, readFormDocument, writeFormDocument } from './ew.js';
+import {
+  isFormDefinition, pagesRef, readFormDocument, writeFormDocument,
+} from './ew.js';
 
 export class ApiError extends Error {
   constructor(status, body) {
@@ -187,12 +189,17 @@ export function createContent({
     return isDocument(path) ? response.text() : response.json();
   }
 
-  async function getDefinition(path) {
-    const source = await read(path);
-    if (!isDocument(path)) return source;
-    const definition = readFormDocument(source);
-    if (!definition) throw new ApiError(422, { message: `${path} has no form block with an embedded form definition` });
+  /** The form definition in a document's form block, or a JSON file that is one (not a sheet). */
+  function definitionOf(path, source) {
+    const definition = isDocument(path) ? readFormDocument(source) : source;
+    if (!isFormDefinition(definition)) {
+      throw new ApiError(422, { message: `${path} doesn't hold an adaptive form definition` });
+    }
     return definition;
+  }
+
+  async function getDefinition(path) {
+    return definitionOf(path, await read(path));
   }
 
   /** Previews a DA page so the site serves the change (DA sites need both headers). */
@@ -232,7 +239,7 @@ export function createContent({
     async bindAutomation(path, automationId) {
       const source = await read(path);
       const document = isDocument(path);
-      const updated = setAutomation(document ? readFormDocument(source) : source, automationId);
+      const updated = setAutomation(definitionOf(path, source), automationId);
       const body = document
         ? upload(writeFormDocument(source, updated), 'text/html', path.split('/').pop())
         : upload(JSON.stringify(updated, null, 2), 'application/json', 'form.json');

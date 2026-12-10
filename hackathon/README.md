@@ -193,16 +193,16 @@ The app runs inside Experience Workspace at `https://da.live/app/{org}/{site}/to
   `shell.js`), so `npm start` also serves the site on port 3000 (`EW_APP_PORT`). With any other
   ref, it frames `https://{ref}--{site}--{org}.aem.live/…` (or `preview.da.live`).
 - **Gateway URL**: `?gateway=` (localhost only, so a link can't send your token elsewhere), the
-  `workflow-gateway` meta tag the local server adds, the URL saved on the "gateway unreachable"
-  screen, else `http://localhost:8787/adobe/forms/af/` (the hackathon default; production would
-  be the Forms Submission Service). The unreachable screen explains the usual causes and takes a
+  URL saved on the "gateway unreachable" screen, the `workflow-gateway` meta tag the local server
+  adds, else `http://localhost:8787/adobe/forms/af/` (the hackathon default; production would be
+  the Forms Submission Service). The unreachable screen explains the usual causes and takes a
   localhost or https URL (saved in `localStorage`), with **Retry**.
 - **Sign-in**: the gateway accepts the da.live IMS token ([how](#ims-sign-in)); a rejection shows
   the gateway's reasons (client, expiry, email domain, IMS answer, never the token) and offers the
   gateway's admin token instead, for that tab (DA calls keep the IMS token).
 - **Forms in DA**: documents under `/forms` whose `form` block holds the adaptive form JSON as code
   (`<pre><code>`), which the form block renders like a Universal Editor embed. The wizard lists
-  them (`admin.da.live/list` and `/source`); **Activate** writes
+  them (and `.json` files that are adaptive forms; sheets aren't listed) (`admin.da.live/list` and `/source`); **Activate** writes
   `fd:submit.workflow.automationId` into the embedded JSON (`PUT /source`, multipart `data`,
   `text/html`), keeps the rest of the document, and previews the page through
   `admin.hlx.page/preview/{org}/{site}/main/{path}` (both `Authorization` and
@@ -970,6 +970,9 @@ contain its own hash, `git log -- hackathon/README.md` shows which commit added 
   `/forms/claim` are the same form; `auto_claims_fnol` also accepts `/forms/claim`.
 - New `npm run smoke:ew` against local stand-ins for da.live, DA, admin.hlx.page and IMS; new
   `test/ew.test.js` and `test/unit/form-automations-ew.test.js`.
+- Review fixes: a gateway URL entered on the "unreachable" screen now wins over the dev server's
+  meta tag (it was ignored on ports 3000 and 3001); DA sheets (`.json`) in the forms folder are no
+  longer listed as forms, and Activate refuses anything that isn't an adaptive form definition.
 - Restart `npm start` after updating: new `.env` keys (`EW_APP_PORT`, `EW_SITE`, `EW_PAGES_REF`,
   `IMS_CLIENT_ID`, `ADMIN_ALLOWED_EMAIL_DOMAINS`) are added, and the gateway changed.
 

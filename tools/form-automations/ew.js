@@ -33,14 +33,20 @@ export function checkGatewayUrl(value, { typed = false, trusted = false } = {}) 
 }
 
 /**
- * The gateway base URL: ?gateway= (loopback only), the `workflow-gateway` meta tag (added by the
- * local dev server), the URL saved on the "gateway unreachable" screen, then the local default.
- * da.live doesn't pass its own query parameters to the app, so inside Experience Workspace only
- * the last two apply.
+ * The gateway base URL: ?gateway= (loopback only; da.live passes its own query to the app), the
+ * URL the user saved on the "gateway unreachable" screen, the `workflow-gateway` meta tag (added by
+ * the local dev server), then the local default.
  */
 export function resolveGateway({ query, meta, saved } = {}) {
-  return checkGatewayUrl(query) || checkGatewayUrl(meta, { trusted: true })
-    || checkGatewayUrl(saved, { typed: true }) || LOCAL_GATEWAY;
+  return checkGatewayUrl(query) || checkGatewayUrl(saved, { typed: true })
+    || checkGatewayUrl(meta, { trusted: true }) || LOCAL_GATEWAY;
+}
+
+/** An adaptive form definition, not a DA sheet or other JSON. */
+export function isFormDefinition(json) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return false;
+  if (json[':type'] === 'sheet' || json[':type'] === 'multi-sheet' || json[':names']) return false;
+  return json.fieldType === 'form' || Array.isArray(json.items) || Array.isArray(json[':itemsOrder']);
 }
 
 /*
