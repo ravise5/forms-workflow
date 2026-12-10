@@ -16,9 +16,11 @@
     "mocks": "node mocks/server.js",
     "web": "node scripts/static-server.js",
     "seed": "node scripts/seed.js",
+    "da:seed": "node scripts/da-seed.js",
     "test": "node --test \"test/*.test.js\"",
     "smoke": "node scripts/smoke.js",
     "smoke:browser": "node scripts/browser-smoke.js",
+    "smoke:ew": "node scripts/ew-smoke.js",
     "lint": "cd .. && npx eslint --no-ignore hackathon --ext .js,.json",
     "reset": "node -e \"require('node:fs').rmSync('.data', { recursive: true, force: true })\""
   }

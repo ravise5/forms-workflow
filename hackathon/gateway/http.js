@@ -73,6 +73,28 @@ export function bearerToken(request) {
   return header.startsWith('Bearer ') ? header.slice(7).trim() : null;
 }
 
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * CORS_ALLOWED_ORIGINS: comma-separated origins. `*` alone allows any origin. A `*` host label
+ * matches one label and a `*` port matches any port: `https://*.aem.page`, `http://localhost:*`.
+ */
+export function parseOrigins(value) {
+  const entries = String(value || '').split(',').map((o) => o.trim().replace(/\/$/, '').toLowerCase()).filter(Boolean);
+  const patterns = entries.filter((o) => o !== '*').map((origin) => {
+    const [, scheme = '', host = '', port] = origin.match(/^([a-z][a-z0-9+.-]*:\/\/)?([^:/]+)(?::(\d+|\*))?$/) || [];
+    const hostPattern = host.split('.').map((label) => (label === '*' ? '[a-z0-9-]+' : escapeRegExp(label))).join('\\.');
+    let portPattern = '';
+    if (port === '*') portPattern = '(?::\\d+)?';
+    else if (port) portPattern = `:${port}`;
+    return host ? new RegExp(`^${escapeRegExp(scheme)}${hostPattern}${portPattern}$`) : null;
+  }).filter(Boolean);
+  return {
+    any: entries.includes('*'),
+    allows: (origin) => patterns.some((pattern) => pattern.test(String(origin).toLowerCase())),
+  };
+}
+
 /** Reads a short required string field. */
 export function requireString(body, field, { max = 500, optional = false } = {}) {
   const value = body[field];

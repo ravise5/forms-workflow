@@ -768,9 +768,16 @@ export function createAdminApi({
   }
 
   async function route(request, url, parts) {
-    const user = await auth.authenticate(request);
     const { method } = request;
     const [resource, id, action] = parts;
+    let user;
+    try {
+      user = await auth.authenticate(request);
+    } catch (e) {
+      // why a sign-in was rejected: only on GET session, the app's first call
+      if (resource !== 'session') delete e.details;
+      throw e;
+    }
     const is = (verb, length) => method === verb && parts.length === length;
 
     if (resource === 'session' && is('GET', 1)) {

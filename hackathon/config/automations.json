@@ -6,7 +6,8 @@
       "org": "acme",
       "site": "insurance",
       "forms": [
-        "/hackathon/demo/forms/claim"
+        "/hackathon/demo/forms/claim",
+        "/forms/claim"
       ],
       "workflow": "workflows/claims-triage.json",
       "target": {

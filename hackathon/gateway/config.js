@@ -15,8 +15,9 @@ export function resolveRef(value, env) {
   return isEnvRef(value) ? env[value.slice(REF_PREFIX.length)] : value;
 }
 
+/** /forms/claim.json, /forms/claim.html (a DA document) and /forms/claim are the same form. */
 export function normalizeFormPath(path) {
-  return `/${String(path || '').replace(/^\/+/, '')}`.replace(/\.json$/, '');
+  return `/${String(path || '').replace(/^\/+/, '')}`.replace(/\.(json|html)$/, '');
 }
 
 /**

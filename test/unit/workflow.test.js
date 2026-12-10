@@ -105,6 +105,33 @@ describe('Workflow submit action', () => {
       );
     });
 
+    it('should accept a loopback gateway from ?gateway= and ignore other hosts', async () => {
+      setWorkflowGatewayUrl('');
+      const meta = document.createElement('meta');
+      meta.name = 'workflow-gateway';
+      meta.content = 'http://meta-gateway.test/adobe/forms/af/';
+      document.head.append(meta);
+      const originalWindow = global.window;
+      const actionFor = async (query) => {
+        global.window = new jsdom.JSDOM('', { url: `http://localhost:3000/claim?gateway=${query}` }).window;
+        window.hlx = { codeBasePath: '../..' };
+        const block = await renderBlock(claimForm(workflowSubmit));
+        return block.querySelector('form').dataset.action;
+      };
+      try {
+        assert.equal(
+          await actionFor('http://localhost:8787/adobe/forms/af/'),
+          `http://localhost:8787/adobe/forms/af/submit/${FORM_REF}?automationId=auto_claims`,
+        );
+        assert.equal(
+          await actionFor('https://elsewhere.test/adobe/forms/af/'),
+          `http://meta-gateway.test/adobe/forms/af/submit/${FORM_REF}?automationId=auto_claims`,
+        );
+      } finally {
+        global.window = originalWindow;
+      }
+    });
+
     it('should keep routing spreadsheet submissions to the submission service', async () => {
       const block = await renderBlock(claimForm({ actionName: 'spreadsheet' }));
       const form = block.querySelector('form');

@@ -50,8 +50,24 @@ const RESUME_ERRORS = {
 
 const workflowForms = new WeakMap();
 
+const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
+
+/**
+ * Local development: `?gateway=http://localhost:8787/adobe/forms/af/` on the page. Only
+ * loopback URLs are accepted, so a shared link can't send submissions to another server.
+ */
+function gatewayFromQuery() {
+  try {
+    const value = new URLSearchParams(window.location.search).get('gateway');
+    const url = value ? new URL(value) : null;
+    return url && ['http:', 'https:'].includes(url.protocol) && LOOPBACK_HOSTS.includes(url.hostname) ? url.href : '';
+  } catch (e) {
+    return '';
+  }
+}
+
 export function getGatewayUrl() {
-  const url = getWorkflowGatewayUrl() || getMetadata('workflow-gateway') || WORKFLOW_GATEWAY_URL;
+  const url = getWorkflowGatewayUrl() || gatewayFromQuery() || getMetadata('workflow-gateway') || WORKFLOW_GATEWAY_URL;
   return url.endsWith('/') ? url : `${url}/`;
 }
 

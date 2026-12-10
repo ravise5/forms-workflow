@@ -84,6 +84,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     process.stdout.write(`
   Demo ready
     Raj (Form Automations app):  ${web}/tools/form-automations.html#token=${env.ADMIN_DEV_TOKEN}
+    Raj, in Experience Workspace: https://da.live/app/${env.EW_SITE || '{org}/{site}'}/tools/form-automations?ref=local (Chrome; set EW_SITE in .env)
     Maya (claim form):           ${web}/hackathon/demo/claim.html
     Ana (Slack, email, Salesforce mocks): ${env.MOCKS_URL}/
     Engine executions:           ${env.ENGINE_PUBLIC_URL}/

@@ -32,8 +32,8 @@ import { createConnections, toolAllowed } from './connections.js';
 import { createEngineAdapter } from './engines/index.js';
 import { createGenerator } from './generator/index.js';
 import {
-  base64Url, bearerToken, HttpError, hmac, iso, isPlainObject, json, randomId, readJson, safeEqual,
-  sha256, sleep,
+  base64Url, bearerToken, HttpError, hmac, iso, isPlainObject, json, parseOrigins, randomId, readJson,
+  safeEqual, sha256, sleep,
 } from './http.js';
 import { createSecretStore } from './secrets.js';
 
@@ -189,7 +189,7 @@ export async function createGateway({
   }
   const settings = {
     allowLocalTargets: env.GATEWAY_ALLOW_LOCAL_TARGETS === 'true',
-    corsOrigins: (env.CORS_ALLOWED_ORIGINS || '*').split(',').map((o) => o.trim()),
+    corsOrigins: parseOrigins(env.CORS_ALLOWED_ORIGINS || '*'),
     attachmentTtl: Number(env.ATTACHMENT_URL_TTL_SECONDS || 3600),
     maxAttempts: Number(env.DELIVERY_MAX_ATTEMPTS || 5),
     retryBaseMs: Number(env.DELIVERY_RETRY_BASE_MS || 1000),
@@ -781,8 +781,8 @@ export async function createGateway({
 
   function corsHeaders(request) {
     const origin = request.headers.get('origin');
-    const any = settings.corsOrigins.includes('*');
-    if (!origin || (!any && !settings.corsOrigins.includes(origin))) {
+    const { any } = settings.corsOrigins;
+    if (!origin || (!any && !settings.corsOrigins.allows(origin))) {
       return {};
     }
     return any ? { 'access-control-allow-origin': '*' } : { 'access-control-allow-origin': origin, vary: 'Origin' };
@@ -791,13 +791,18 @@ export async function createGateway({
   async function handle(request) {
     const cors = corsHeaders(request);
     if (request.method === 'OPTIONS') {
+      // Chrome Private Network Access: a public page (https://da.live, https://*.aem.page) calling
+      // a gateway on localhost asks for this in the preflight
+      const privateNetwork = cors['access-control-allow-origin']
+        && request.headers.get('access-control-request-private-network') === 'true';
       return new Response(null, {
         status: 204,
         headers: {
           ...cors,
           'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-          'access-control-allow-headers': 'content-type, authorization',
+          'access-control-allow-headers': 'content-type, authorization, accept',
           'access-control-max-age': '600',
+          ...(privateNetwork && { 'access-control-allow-private-network': 'true' }),
         },
       });
     }

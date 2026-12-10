@@ -4,9 +4,12 @@
  * Form content (listing forms, binding an automation to a form):
  *  - Local mode: the dev server's /dev-content API, a subset of the DA admin API.
  *  - Experience Workspace: the DA admin API (https://admin.da.live/list|source/{org}/{site}/…)
- *    with the user's IMS token. UNVERIFIED: not exercised in this project. It assumes form
- *    definitions are stored as JSON files under `formsPath`; UE forms live in AEM instead.
+ *    with the user's IMS token, then a preview through https://admin.hlx.page. Forms are DA
+ *    documents with the form JSON embedded in the form block (ew.js), under /forms. Tested
+ *    against a stand-in for DA (scripts/fake-da.js); UE forms live in AEM instead.
  */
+import { pagesRef, readFormDocument, writeFormDocument } from './ew.js';
+
 export class ApiError extends Error {
   constructor(status, body) {
     super(body?.message || `Request failed (HTTP ${status})`);
@@ -144,59 +147,104 @@ function setAutomation(definition, automationId) {
   return copy;
 }
 
-function jsonUpload(definition) {
+function upload(text, type, name) {
   const body = new FormData();
-  body.append('data', new Blob([JSON.stringify(definition, null, 2)], { type: 'application/json' }), 'form.json');
+  body.append('data', new Blob([text], { type }), name);
   return body;
 }
+
+const meta = (name) => document.querySelector(`meta[name="${name}"]`)?.content;
 
 /**
  * @param {Object} options
  * @param {'local'|'ew'} options.mode
- * @param {Function} options.getToken
- * @param {Object} [options.context] - DA App SDK context ({org, repo, ...})
- * @param {string} [options.formsPath] - Folder holding the form definitions
+ * @param {Function} options.getToken - Token for the content API (the IMS token in EW)
+ * @param {Object} [options.context] - DA App SDK context ({org, repo, ref, ...})
+ * @param {string} [options.formsPath] - Folder holding the forms
  */
 export function createContent({
-  mode, getToken, context = {}, formsPath = '/hackathon/demo/forms',
+  mode, getToken, context = {}, formsPath,
 }) {
   const local = mode === 'local';
-  const base = local ? `${window.location.origin}/dev-content` : 'https://admin.da.live';
+  const folder = formsPath || (local ? '/hackathon/demo/forms' : '/forms');
+  // the da-admin and aem-admin meta tags only exist in smoke tests (a stand-in for DA)
+  const base = local ? `${window.location.origin}/dev-content` : (meta('da-admin') || 'https://admin.da.live');
+  const aemAdmin = meta('aem-admin') || 'https://admin.hlx.page';
   const site = local ? '' : `/${context.org}/${context.repo}`;
   const auth = () => ({ authorization: `Bearer ${getToken()}` });
-  // local demo pages sit next to the forms folder:
-  // /hackathon/demo/forms/claim.json → /hackathon/demo/claim.html
-  const pageUrl = (path) => (local ? `${window.location.origin}${path.replace('/forms/', '/').replace(/\.json$/, '.html')}` : null);
+  const ref = pagesRef(window.location.hostname, meta('pages-ref'));
+  const pageUrl = (path) => {
+    // local demo pages sit next to the forms folder:
+    // /hackathon/demo/forms/claim.json → /hackathon/demo/claim.html
+    if (local) return `${window.location.origin}${path.replace('/forms/', '/').replace(/\.json$/, '.html')}`;
+    return `https://${ref}--${context.repo}--${context.org}.aem.page${path.replace(/\.html$/, '')}`;
+  };
+  const isDocument = (path) => path.endsWith('.html');
 
-  async function getDefinition(path) {
+  async function read(path) {
     const response = await fetch(`${base}/source${site}${path}`, { headers: auth() });
     if (!response.ok) throw new ApiError(response.status, { message: `Couldn't read ${path} (HTTP ${response.status})` });
-    return response.json();
+    return isDocument(path) ? response.text() : response.json();
+  }
+
+  async function getDefinition(path) {
+    const source = await read(path);
+    if (!isDocument(path)) return source;
+    const definition = readFormDocument(source);
+    if (!definition) throw new ApiError(422, { message: `${path} has no form block with an embedded form definition` });
+    return definition;
+  }
+
+  /** Previews a DA page so the site serves the change (DA sites need both headers). */
+  async function preview(path) {
+    const url = `${aemAdmin}/preview/${context.org}/${context.repo}/main${path.replace(/\.html$/, '')}`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { ...auth(), 'x-content-source-authorization': `Bearer ${getToken()}` },
+      referrerPolicy: 'unsafe-url',
+    });
+    if (!response.ok) throw new ApiError(response.status, { message: `Preview failed (HTTP ${response.status})` });
   }
 
   return {
     mode,
-    location: local ? 'local dev server' : `DA: ${context.org}/${context.repo}${formsPath}`,
+    location: local ? 'local dev server' : `DA: ${context.org}/${context.repo}${folder}`,
     async listForms() {
-      const response = await fetch(`${base}/list${site}${formsPath}`, { headers: auth() });
-      if (!response.ok) throw new ApiError(response.status, { message: `Couldn't list forms (HTTP ${response.status})` });
-      const items = (await response.json()).filter((item) => item.ext === 'json');
-      return Promise.all(items.map(async (item) => {
+      const response = await fetch(`${base}/list${site}${folder}`, { headers: auth() });
+      if (!response.ok) throw new ApiError(response.status, { message: `Couldn't list forms in ${folder} (HTTP ${response.status})` });
+      // DA lowercases paths; documents (.html) hold forms in a form block, .json files are forms
+      const items = (await response.json()).filter((item) => item.ext === 'json' || (!local && item.ext === 'html'));
+      const forms = await Promise.all(items.map(async (item) => {
         const path = item.path.slice(site.length);
-        return describeForm(path, await getDefinition(path), pageUrl(path));
+        try {
+          return describeForm(path, await getDefinition(path), pageUrl(path));
+        } catch (e) {
+          // a page without a form, or a sheet: not a form the app can automate
+          return null;
+        }
       }));
+      return forms.filter(Boolean);
     },
     async getForm(path) {
       return describeForm(path, await getDefinition(path), pageUrl(path));
     },
-    /** Sets fd:submit.workflow.automationId on the form definition. */
+    /** Sets fd:submit.workflow.automationId on the form; in DA, also previews the page. */
     async bindAutomation(path, automationId) {
-      const updated = setAutomation(await getDefinition(path), automationId);
-      const response = await fetch(`${base}/source${site}${path}`, { method: local ? 'PUT' : 'POST', headers: auth(), body: jsonUpload(updated) });
+      const source = await read(path);
+      const document = isDocument(path);
+      const updated = setAutomation(document ? readFormDocument(source) : source, automationId);
+      const body = document
+        ? upload(writeFormDocument(source, updated), 'text/html', path.split('/').pop())
+        : upload(JSON.stringify(updated, null, 2), 'application/json', 'form.json');
+      const response = await fetch(`${base}/source${site}${path}`, { method: 'PUT', headers: auth(), body });
       if (!response.ok) throw new ApiError(response.status, { message: `Couldn't update the form (HTTP ${response.status})` });
-      return {
-        note: local ? 'The local form now uses this automation.' : 'Saved in DA. Preview and publish the form so the site uses it.',
-      };
+      if (local) return { note: 'The local form now uses this automation.' };
+      try {
+        await preview(path);
+        return { note: 'Saved in DA and previewed. Publish the page when it\'s ready for everyone.' };
+      } catch (e) {
+        return { note: `Saved in DA, but the preview failed (${e.message}). Preview the page from DA.` };
+      }
     },
   };
 }

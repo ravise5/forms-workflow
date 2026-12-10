@@ -17,7 +17,7 @@ the demo), and agent steps use their tools. APIs with no MCP server (the insurer
 Everything runs locally with mock data. No secrets are committed; `.env` is generated locally.
 Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-labeling).
 
-**Contents**: [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
+**Contents**: [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
 
 **Quick start**: `cd hackathon && npm start` (Node 22+), open the printed app link and follow the
 [Demo walkthrough](#demo-walkthrough).
@@ -102,7 +102,8 @@ HTTP. Contracts: [Gateway API](#gateway-api), [Event contract](#event-contract),
 
 An Experience Workspace fullscreen app (DA App SDK) served from the site code. Opened directly, it
 runs in **local mode** against the hackathon gateway and signs in with the dev token; framed in
-Experience Workspace, it uses the SDK's IMS token and lists forms through the DA admin API.
+Experience Workspace, it uses the SDK's IMS token and site, and lists and updates forms stored in DA
+([details](#experience-workspace-mode); [how to run it](#run-in-experience-workspace)).
 
 | Screen | What you can do |
 |---|---|
@@ -176,6 +177,45 @@ The rule-based template is real and deterministic; the LLM generator is tested a
 endpoints and was verified against Amazon Bedrock (Claude Opus 5.5).
 
 **Try it**: [Act 1](#demo-walkthrough).
+
+### Experience Workspace mode
+
+The app runs inside Experience Workspace at `https://da.live/app/{org}/{site}/tools/form-automations`
+(registered in the site's `apps` sheet). Code: `tools/form-automations/form-automations.js`
+(SDK, gateway URL, sign-in screens), `ew.js` (gateway URL rules, forms as DA documents),
+`api.js` (`createContent`), `hackathon/gateway/auth.js` (IMS), `hackathon/scripts/da-seed.js`.
+
+- **SDK**: da.live frames the app and posts `{token, email, context: {org, repo, ref, path, …}}`
+  over a `MessageChannel` (`https://da.live/nx/utils/sdk.js`). The header shows
+  `Experience Workspace · {org}/{site}`; the badge's tooltip shows the gateway URL.
+- **Where the app comes from**: with `?ref=local`, da.live frames
+  `http://localhost:3000/tools/form-automations.html` plus its own query and hash (da-nx
+  `shell.js`), so `npm start` also serves the site on port 3000 (`EW_APP_PORT`). With any other
+  ref, it frames `https://{ref}--{site}--{org}.aem.live/…` (or `preview.da.live`).
+- **Gateway URL**: `?gateway=` (localhost only, so a link can't send your token elsewhere), the
+  `workflow-gateway` meta tag the local server adds, the URL saved on the "gateway unreachable"
+  screen, else `http://localhost:8787/adobe/forms/af/` (the hackathon default; production would
+  be the Forms Submission Service). The unreachable screen explains the usual causes and takes a
+  localhost or https URL (saved in `localStorage`), with **Retry**.
+- **Sign-in**: the gateway accepts the da.live IMS token ([how](#ims-sign-in)); a rejection shows
+  the gateway's reasons (client, expiry, email domain, IMS answer, never the token) and offers the
+  gateway's admin token instead, for that tab (DA calls keep the IMS token).
+- **Forms in DA**: documents under `/forms` whose `form` block holds the adaptive form JSON as code
+  (`<pre><code>`), which the form block renders like a Universal Editor embed. The wizard lists
+  them (`admin.da.live/list` and `/source`); **Activate** writes
+  `fd:submit.workflow.automationId` into the embedded JSON (`PUT /source`, multipart `data`,
+  `text/html`), keeps the rest of the document, and previews the page through
+  `admin.hlx.page/preview/{org}/{site}/main/{path}` (both `Authorization` and
+  `x-content-source-authorization`). **Open the form** links to
+  `https://{EW_PAGES_REF}--{site}--{org}.aem.page/forms/claim`.
+- **Demo forms**: `npm run da:seed -- --site {org}/{site}` creates `/forms/claim` and
+  `/forms/review` from `demo/forms/*.json`, with page metadata `workflow-gateway`, then previews
+  them. It asks for your IMS token and never stores it.
+- **Caveat**: Adaptive Forms authoring in DA isn't supported by AEM Forms; the supported path is
+  Universal Editor plus the embed. Editing these documents in the DA editor can break the JSON.
+- **Real or mocked**: the app, gateway, IMS check and DA calls are real code. Tested against local
+  stand-ins for da.live, DA, admin.hlx.page and IMS (`npm run smoke:ew`); the real da.live, IMS and
+  DA need your sign-in ([what only you can check](#what-only-a-signed-in-user-can-verify)).
 
 ### Connections catalog
 
@@ -906,6 +946,33 @@ LLM](#enabling-a-real-llm).
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
 
+### Experience Workspace (checkpoint, 2026-12-09)
+
+- The app runs in Experience Workspace ([how](#run-in-experience-workspace),
+  [details](#experience-workspace-mode)). `npm start` also serves the site on port 3000
+  (`EW_APP_PORT`), where `?ref=local` loads apps from; 3001 is unchanged.
+- Gateway URL: the app defaults to `http://localhost:8787/adobe/forms/af/` (it used to default to
+  `forms.adobe.com`, so the app pushed to `agentic-forms` couldn't find the gateway). A "gateway
+  unreachable" screen explains why (npm start, Chrome vs Safari, refs other than `local`), takes a
+  localhost or https URL saved in the browser, and retries. `?gateway=` accepts localhost URLs only,
+  in the app and in the form block.
+- IMS sign-in for da.live tokens: client allow-list (`IMS_CLIENT_ID=darkalley`), type and expiry
+  from the token's claims, `/ims/profile/v1` without `client_id`, email domain
+  (`ADMIN_ALLOWED_EMAIL_DOMAINS=adobe.com`); both are now defaults in `.env.example`. `GET
+  admin/session` explains a rejection without the token, the app shows it, and the admin token can
+  be used instead for the tab.
+- CORS: `CORS_ALLOWED_ORIGINS` accepts patterns (`https://*.aem.page`, `http://localhost:*`);
+  preflights from allowed origins get `Access-Control-Allow-Private-Network: true`.
+- Forms in DA are documents whose form block embeds the form JSON; the app lists them, Activate
+  writes the automation id and previews the page. `npm run da:seed` creates the demo claim and
+  review forms (token asked at runtime, never stored). The header shows the site; da.live's
+  `#/{org}/{site}` hash no longer opens a missing automation. Form paths `/forms/claim.html` and
+  `/forms/claim` are the same form; `auto_claims_fnol` also accepts `/forms/claim`.
+- New `npm run smoke:ew` against local stand-ins for da.live, DA, admin.hlx.page and IMS; new
+  `test/ew.test.js` and `test/unit/form-automations-ew.test.js`.
+- Restart `npm start` after updating: new `.env` keys (`EW_APP_PORT`, `EW_SITE`, `EW_PAGES_REF`,
+  `IMS_CLIENT_ID`, `ADMIN_ALLOWED_EMAIL_DOMAINS`) are added, and the gateway changed.
+
 ### Connections catalog (checkpoint, 2026-12-09)
 
 - The Connections tab is a catalog ([details](#connections-catalog)): tiles grouped Needs
@@ -1157,6 +1224,7 @@ npm start
 ```text
   Demo ready
     Raj (Form Automations app):  http://localhost:3001/tools/form-automations.html#token=<ADMIN_DEV_TOKEN>
+    Raj, in Experience Workspace: https://da.live/app/{org}/{site}/tools/form-automations?ref=local (Chrome; set EW_SITE in .env)
     Maya (claim form):           http://localhost:3001/hackathon/demo/claim.html
     Ana (Slack, email, Salesforce mocks): http://localhost:8792/
     Engine executions:           http://localhost:8790/
@@ -1175,13 +1243,14 @@ starting anything. Variables set in the shell take precedence over `.env`.
 |---|---|---|
 | Gateway | `GATEWAY_PORT`, `GATEWAY_PUBLIC_URL`, `GATEWAY_SIGNING_SECRET`, `GATEWAY_DATA_DIR`, `CORS_ALLOWED_ORIGINS`, `ATTACHMENT_URL_TTL_SECONDS`, `DELIVERY_MAX_ATTEMPTS`, `DELIVERY_RETRY_BASE_MS`, `GATEWAY_ALLOW_LOCAL_TARGETS` | Ports, signing of status tokens and attachment URLs, data folder, delivery retries |
 | Secret store | `SECRETS_MASTER_KEY` | Encrypts stored credentials (32 bytes, base64) |
-| Admin API | `ADMIN_DEV_TOKEN`, `ADMIN_DEV_USER_NAME`, `IMS_CLIENT_ID`, `ADMIN_ALLOWED_EMAIL_DOMAINS` | Local sign-in for the app; IMS sign-in (unverified) needs both IMS settings |
+| Admin API | `ADMIN_DEV_TOKEN`, `ADMIN_DEV_USER_NAME`, `IMS_CLIENT_ID`, `ADMIN_ALLOWED_EMAIL_DOMAINS`, `IMS_BASE_URL` | Local sign-in for the app; Experience Workspace sign-in: the IMS clients tokens may come from (`darkalley`, da.live's) and the allowed email domains (`adobe.com`) ([details](#ims-sign-in)) |
 | Engine | `ENGINE_TYPE`, `ENGINE_PORT`, `ENGINE_URL`, `ENGINE_PUBLIC_URL`, `ENGINE_ADMIN_KEY`, `ENGINE_MASTER_KEY` | Which engine app-created automations use; the local engine's management key and secret encryption |
 | Pre-configured automation | `AUTO_CLAIMS_FNOL_WEBHOOK_URL`, `AUTO_CLAIMS_FNOL_WEBHOOK_SECRET`, `AUTO_CLAIMS_FNOL_ENGINE_KEY`, `REVIEW_FORM_URL` | Referenced as `env:NAME` by `config/automations.json` |
 | LLM (optional; off until set) | `LLM_API`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_API_KEY_HEADER`, `LLM_QUERY`, `LLM_VISION`, `LLM_TIMEOUT_MS`, `LLM_MAX_TOKENS`, `LLM_ANTHROPIC_VERSION` | See [Enabling a real LLM](#enabling-a-real-llm) |
 | Acme Fraud Check MCP server | `ACME_FRAUD_PORT`, `ACME_FRAUD_MCP_URL`, `ACME_FRAUD_API_KEY` | Stored as the seeded MCP connection's Bearer token |
 | Mock apps | `MOCKS_PORT`, `MOCKS_URL`, `MOCK_SLACK_WEBHOOK_TOKEN`, `MOCK_EMAIL_API_KEY`, `MOCK_SALESFORCE_TOKEN`, `MOCK_HUBSPOT_TOKEN`, `MOCK_POLICY_ADMIN_KEY` | Stored as the seeded connections' credentials (the Slack one is the mock's bot token for `chat.postMessage`, despite its name); `MOCK_HUBSPOT_TOKEN` and `MOCK_POLICY_ADMIN_KEY` are what you paste when adding HubSpot and Acme Policy Admin in Act 1 (added to an older `.env` on the next start) |
-| Web | `DEMO_WEB_PORT`, `BIND_HOST` | Demo pages and the app; services listen on `127.0.0.1` unless `BIND_HOST` is set |
+| Web | `DEMO_WEB_PORT`, `EW_APP_PORT`, `BIND_HOST` | Demo pages and the app, on 3001 and on 3000 (where `?ref=local` loads apps from; `0` turns it off); services listen on `127.0.0.1` unless `BIND_HOST` is set |
+| Experience Workspace | `EW_SITE`, `EW_PAGES_REF` | Your site (`{org}/{site}`) for the printed da.live link and `da:seed`; the branch whose code renders DA forms (e.g. `agentic-forms`) for the app's form links |
 
 `GATEWAY_ALLOW_LOCAL_TARGETS=true` allows `http://` and localhost targets for local development;
 without it, every outgoing target must be HTTPS and not a private address (checked by name, not
@@ -1202,12 +1271,14 @@ runs, so the app can show it as a (read-only) diagram.
 | | | http://localhost:3001/hackathon/demo/claim.html | Maya: the claim form |
 | | | http://localhost:3001/hackathon/demo/review.html?resume=… | Ana: the review form (from the review link only) |
 | | | http://localhost:3001/hackathon/demo/ | Everyone: index of the demo pages |
+| 3000 | web, again | http://localhost:3000/tools/form-automations.html | Experience Workspace with `?ref=local` (same pages as 3001) |
 | 8787 | gateway | http://localhost:8787/adobe/forms/af/… (`/health`) | The form block and the app call it; no UI |
 | 8790 | engine | http://localhost:8790/ | Everyone: engine executions; the gateway calls `/api` and `/webhooks` |
 | 8791 | Acme Fraud Check | http://localhost:8791/mcp | The gateway's tool broker and **Test a tool** (MCP, Bearer) |
 | 8792 | mock apps | http://localhost:8792/; MCP at `/hubspot/mcp`, `/slack/mcp`, `/email/mcp`, `/salesforce/mcp`; REST at `/policy-admin/v1` | Ana: mock Slack, email, Salesforce cases, HubSpot contacts and Acme Policy Admin calls; the gateway calls the APIs and MCP servers |
 
-The smoke tests use the same services on ports +10000 (13001, 18787, 18790, 18791, 18792).
+The smoke tests use the same services on ports +10000 (13000, 13001, 18787, 18790, 18791, 18792;
+`smoke:ew` adds its Experience Workspace stand-in on 18794).
 
 ### Stopping and restarting
 
@@ -1243,11 +1314,12 @@ longer validate.
 
 | Command | Where | What it covers | Needs |
 |---|---|---|---|
-| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): gateway, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
+| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
+| `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s documents, IMS sign-in, the site in the header, DA forms in the wizard, Activate writing the automation id into the DA document and previewing it, the form block rendering the document as aem.page delivers it, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/` | Root `npm install` |
-| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`) and the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`), plus the rest of the boilerplate | Root `npm install` |
+| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
 
@@ -1397,7 +1469,189 @@ policies: `P-66666` (fraud watchlist), `P-30017` (lapsed). `npm run reset` clear
 To repeat the HubSpot moment, reset (stop `npm start` first); **Connections → HubSpot → ⋯ → Remove
 connection** works only while no automation uses it.
 
+## Run in Experience Workspace
+
+Runs the Form Automations app inside Experience Workspace (da.live) for your site, with the
+gateway, engine, mocks and LLM still on your machine. The example site is
+`ravise5/forms-workflow` (repository https://github.com/ravise5/forms-workflow, this code on its
+[`agentic-forms`](https://github.com/ravise5/forms-workflow/tree/agentic-forms) branch, served at
+https://agentic-forms--forms-workflow--ravise5.aem.page/). Replace it with yours.
+
+**Use Chrome.** Safari and other WebKit browsers block https pages (da.live, aem.page) from calling
+`http://localhost`; with them, reach the gateway through an HTTPS tunnel
+([below](#using-an-https-tunnel)).
+
+### Prerequisites
+
+- An Adobe account that can edit the site in DA, and the site's code (this repository's
+  `tools/form-automations*` and `blocks/form/`) on a branch of the site's repository with
+  AEM Code Sync installed. Check: `https://{branch}--{site}--{org}.aem.page/tools/form-automations.html`
+  answers 200.
+- This repository checked out locally with Node 22+, for `npm start` in `hackathon/`.
+
+### 1. Create the site's content in DA (once)
+
+Open https://da.live/start, enter the repository URL (`https://github.com/ravise5/forms-workflow`)
+and follow the steps. This creates `ravise5/forms-workflow` in DA.
+
+### 2. Register the app (once)
+
+Open the site config, `https://da.live/config#/ravise5/forms-workflow/`, add a sheet (tab) named
+`apps` if there isn't one, with these columns and rows:
+
+| title | description | path | ref |
+|---|---|---|---|
+| Form Automations (local) | What happens after a form is submitted | `/app/ravise5/forms-workflow/tools/form-automations?ref=local` | `local` |
+| Form Automations | What happens after a form is submitted | `/app/ravise5/forms-workflow/tools/form-automations?ref=agentic-forms` | `agentic-forms` |
+
+Save. An `image` column is optional. Rows whose `ref` isn't empty or `main` only show on the Apps
+page opened with the same ref, e.g. `https://da.live/apps?ref=local#/ravise5/forms-workflow`. You
+don't need the sheet to open the app: the URLs in step 5 work directly.
+
+### 3. Configure and restart the gateway
+
+In `hackathon/.env` (`npm start` adds the keys an older `.env` is missing, with these defaults):
+
+```bash
+IMS_CLIENT_ID=darkalley                 # the IMS client da.live signs users in with
+ADMIN_ALLOWED_EMAIL_DOMAINS=adobe.com   # who may manage automations
+EW_SITE=ravise5/forms-workflow          # for the printed da.live link and da:seed
+EW_PAGES_REF=agentic-forms              # the branch whose code renders the forms (links in the app)
+EW_APP_PORT=3000                        # where ?ref=local loads the app from
+# Optional: adjuster review links of the pre-configured automation open the DA review form
+# REVIEW_FORM_URL=https://agentic-forms--forms-workflow--ravise5.aem.page/forms/review
+```
+
+Restart `npm start` (Ctrl+C, then `npm start`). It serves the site on port 3000 as well as 3001,
+and prints the Experience Workspace link. Don't run `aem up` at the same time: it also uses port
+3000 (the dev server then logs that port 3000 is unavailable and keeps 3001).
+
+### 4. Create the demo forms in DA (once)
+
+```bash
+npm run da:seed -- --site ravise5/forms-workflow --ref agentic-forms
+```
+
+It asks for your IMS token: in a da.live tab, open the browser console and run
+`copy(adobeIMS.getAccessToken().token)`, then paste. The token is used for these calls only and
+never stored. It creates `/forms/claim` and `/forms/review` (existing documents are kept unless
+`--force`), with page metadata `workflow-gateway: http://localhost:8787/adobe/forms/af/`, and
+previews them. `--dry-run` prints the documents without calling anything. Adaptive Forms authoring
+in DA isn't supported by AEM Forms (Universal Editor plus the embed is): these documents hold the
+form JSON as code, so don't edit them in the DA editor.
+
+### 5. Open the app
+
+In Chrome, with `npm start` running:
+
+- **Local code**: https://da.live/app/ravise5/forms-workflow/tools/form-automations?ref=local.
+  da.live frames `http://localhost:3000/tools/form-automations.html?ref=local#/…`.
+- **Pushed code**: https://da.live/app/ravise5/forms-workflow/tools/form-automations?ref=agentic-forms
+  frames the app from `aem.live` (or `preview.da.live`). Chrome doesn't let that frame call
+  `http://localhost` (Local Network Access isn't delegated to da.live's iframes), so this needs the
+  gateway on an [HTTPS tunnel](#using-an-https-tunnel).
+
+For an org other than `adobe`, da.live first asks whether to trust the app: **Continue**. You
+should see `Experience Workspace · ravise5/forms-workflow` and your name in the header. **New
+automation** lists the DA forms; activating writes the automation into `/forms/claim` and previews
+it. If the app says the gateway is unreachable, it asks for the gateway URL (localhost, or https),
+saves it in this browser and retries. If the gateway rejects your sign-in, it lists why; you can use
+the admin token (`ADMIN_DEV_TOKEN`) for that tab instead.
+
+da.live passes its own query and hash to the app (`?ref=…` and `#/{org}/{site}` from the Apps
+page). The app ignores the hash, and accepts `?gateway=` only for localhost URLs, so a link can't
+send your token elsewhere.
+
+### 6. Submit from aem.page (Maya and Ana)
+
+Open https://agentic-forms--forms-workflow--ravise5.aem.page/forms/claim in Chrome. This needs:
+
+- the form block's `workflow` action, which is on `agentic-forms` (not on `main` until it's
+  merged): use the `agentic-forms--` URL;
+- the gateway reachable from the page: the page metadata `workflow-gateway` (from `da:seed`)
+  points at `http://localhost:8787/adobe/forms/af/`. Chrome asks whether the page may access apps
+  and services on this device (Local Network Access): **Allow**. A form page also accepts
+  `?gateway=http://localhost:8787/adobe/forms/af/` (localhost only). CORS: the gateway allows any
+  origin by default (`CORS_ALLOWED_ORIGINS`), and answers Private Network Access preflights;
+- an automation that accepts `/forms/claim`: the pre-configured `auto_claims_fnol` does, as does any
+  automation you activate on it in the app.
+
+Ana's review link opens the review form the workflow names: the DA one for automations you create
+in the app (the wizard takes `/forms/review`'s page), `REVIEW_FORM_URL` for the pre-configured one.
+
+### Using an HTTPS tunnel
+
+For Safari, or for `?ref=agentic-forms`, put the gateway on an HTTPS URL, e.g.
+`cloudflared tunnel --url http://localhost:8787` (or ngrok). Set `GATEWAY_PUBLIC_URL` to the
+tunnel's URL and restart, so status and attachment links use it. In the app, enter
+`https://<tunnel>/adobe/forms/af/` on the "gateway unreachable" screen; on form pages, set the
+`workflow-gateway` metadata to it in DA and preview. The tunnel makes the gateway public: anyone
+with the URL can submit, and the admin API still needs a token.
+
+### IMS sign-in
+
+The DA App SDK gives the app the user's IMS access token: production IMS, client `darkalley`. The
+gateway (`gateway/auth.js`) accepts it when:
+
+1. its claims (read from the JWT, not trusted) say `type` is `access_token`, it hasn't expired
+   (`created_at` + `expires_in`), and `client_id` is in `IMS_CLIENT_ID`;
+2. IMS confirms it: `GET https://ims-na1.adobelogin.com/ims/profile/v1` with the token and no
+   `client_id` parameter, the call da-admin makes for DA tokens. IMS checks the signature and
+   expiry, and the profile gives the email;
+3. the email's domain is in `ADMIN_ALLOWED_EMAIL_DOMAINS`.
+
+Accepted users are cached for 5 minutes (at most until the token expires). The dev token keeps
+working. When a token is rejected, `GET /adobe/forms/af/admin/session` answers 401 or 403 with
+`details.checks` (why, in words), `details.token` (`type`, `clientId`, `expiresAt`, `expired`) and
+`details.ims` (the configured clients and domains). Never the token itself; other admin routes
+leave the details out. IMS's `validate_token` endpoint isn't used: it isn't documented on developer.adobe.com, and
+da-admin's approach (the profile call, or checking the JWT against IMS's keys) is the precedent.
+
+### What's still local
+
+The gateway (`localhost:8787`), the engine, the mock Slack, email, Salesforce, HubSpot and Acme
+Policy Admin, the Acme Fraud Check MCP server, the LLM calls (from the gateway and the engine, with
+the key in `.env`) and all data (`.data/`). Only the app's code, the form block and the form
+documents live on the site and in DA.
+
+### What only a signed-in user can verify
+
+`npm run smoke:ew` runs all of this against local stand-ins. These need you, signed in at da.live:
+
+- da.live frames `http://localhost:3000` for `?ref=local` and the SDK hands the app a token and
+  context (the header shows the site and your name).
+- The gateway accepts the real token: `/ims/profile/v1` answers with your email for a `darkalley`
+  token. If not, the app lists the reason.
+- Chrome lets the localhost frame call `localhost:8787` without a prompt, and asks once on aem.page.
+- `admin.da.live` lists and writes `/forms`, and `admin.hlx.page` previews with your token
+  (`da:seed`, then **Activate**).
+- The previewed `/forms/claim` renders on the `agentic-forms` branch and submits to the gateway.
+- The `apps` sheet rows show the app on the Apps page.
+
 ## Troubleshooting
+
+**In Experience Workspace, "The workflow gateway is unreachable".** Check that `npm start` is
+running and restarted since this update (it serves port 3000 and accepts da.live). Use Chrome:
+Safari blocks https pages from calling `http://localhost`. With a ref other than `local`, the app
+is served from `aem.live` and Chrome won't let it call localhost: use `?ref=local`, or an
+[HTTPS tunnel](#using-an-https-tunnel). The screen takes a gateway URL; **Use the default** clears
+a saved one.
+
+**Chrome asks "… wants to access other apps and services on this device" (or "your local
+network").** That's Local Network Access, for a public page (aem.page) calling the gateway on
+localhost: **Allow**. To undo, click the icon left of the address bar, then Site settings. The
+`?ref=local` app frame is itself on localhost and shouldn't ask.
+
+**In Experience Workspace, the sign-in is rejected (401 or 403).** The app lists the gateway's
+reasons. Usual fixes: `IMS_CLIENT_ID=darkalley` and `ADMIN_ALLOWED_EMAIL_DOMAINS=adobe.com` in
+`.env`, then restart; reload da.live for a fresh token if it expired. "IMS did not accept your
+sign-in" means `/ims/profile/v1` refused the token: sign out of da.live and in again. You can also
+sign in with the admin token on that screen.
+
+**The app doesn't load in the da.live frame.** For a non-`adobe` org, answer da.live's trust
+dialog with **Continue**. The dev server sends no `X-Frame-Options` or CSP; with a branch ref, the
+site's own [custom headers](https://www.aem.live/docs/custom-headers) must not forbid framing
+(`frame-ancestors https://da.live`). Port 3000 must be this dev server, not `aem up`.
 
 **The app shows the old UI, or a run has no diagram.** The browser can keep old module JavaScript
 (this happened during the hackathon), even though the dev server sends `cache-control: no-store`.
@@ -1713,12 +1967,12 @@ Admin calls use the dev token locally or an IMS token in Experience Workspace.
 ### Admin API
 
 Under `/adobe/forms/af/admin`, with `Authorization: Bearer <ADMIN_DEV_TOKEN>` locally (an IMS token
-in Experience Workspace). Secrets go in and never come back out: responses carry secret ids and
+in Experience Workspace, see [IMS sign-in](#ims-sign-in)). Secrets go in and never come back out: responses carry secret ids and
 masked values only.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `session` | Who's signed in; engine, LLM and generator status |
+| GET | `session` | Who's signed in; engine, LLM and generator status. A rejected sign-in answers 401/403 with `details` ([IMS sign-in](#ims-sign-in)) |
 | GET | `connections` | `{connections, needed}`: connections with masked credentials, plus `usedBy` (automations and their steps), `health` (`{ok, label, reason}`: tool discovery errors, no credential, a failed last test), `calls24h` and `lastCall`; `needed`: services automations wait for (placeholder steps, or connection ids that don't exist, e.g. a preset not connected yet) with the automations and steps |
 | GET | `connections/{id}/activity` | `{events}`: added, credential stored, tools discovered or failed, last test, and the tool and action calls of runs (newest first, at most 25) |
 | GET | `secrets` | Stored secrets, masked |
@@ -1842,14 +2096,16 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
 ## Limitations
 
 - Single-process store; `update()` is atomic only in memory.
-- No captcha, rate limiting or per-tenant caps; CORS allows any origin by default.
+- No captcha, rate limiting or per-tenant caps; CORS allows any origin by default
+  (`CORS_ALLOWED_ORIGINS`).
 - Only the `full` payload mode; no attachment URL re-issue endpoint, no DLQ replay.
 - Resume tokens are random, stored hashed, not tied to the user.
 - The SSRF check is name-based for engine webhooks. For REST connectors (base
   URL and OAuth token URL) and MCP servers, the gateway also checks what the host name resolves to
   (on Node), but the address can change between the check and the request.
-- Admin auth is a single dev token locally; IMS validation (`gateway/auth.js`) is unverified, needs
-  `ADMIN_ALLOWED_EMAIL_DOMAINS`, and there are no per-user permissions.
+- Admin auth is a single dev token locally. IMS sign-in follows da-admin's approach but hasn't
+  been run against IMS with a real da.live token; anyone in an allowed email domain is an admin
+  (no per-user permissions, no check against the site's DA permissions).
 - One generator template (claim triage). The step language has no loops or parallel branches.
 - MCP: Streamable HTTP only (the older HTTP+SSE transport isn't supported), no OAuth for MCP
   servers (Bearer or custom headers), tools only (no resources or prompts), tool results capped at
@@ -1871,5 +2127,8 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
   heuristics; check them in the preview. A connector can't send a credential inside the body
   (Vonage-style `api_key` fields); such APIs need a `{{parameter}}` filled by the workflow. The OAuth token
   cache is per gateway process. The template's REST matching is keyword-based.
-- The Experience Workspace mode of the app (SDK handshake, DA list/source calls) hasn't been run.
+- Experience Workspace mode has been run against local stand-ins only (`npm run smoke:ew`); see
+  [what only a signed-in user can verify](#what-only-a-signed-in-user-can-verify). Only
+  `?ref=local` reaches a gateway on localhost; other refs need the gateway on an HTTPS URL.
+  Forms in DA are documents with the form JSON as code: DA's editor isn't a form editor.
 - Workflow submit is for adaptive (JSON) forms; document-based forms aren't supported.

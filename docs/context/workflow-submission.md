@@ -29,8 +29,13 @@ In the form definition (publicly readable, so never put secrets or webhook URLs 
 - `resumeOnly`: the form can only be opened from a resume link (e.g. a review form).
 - `statusLabels`: overrides for `received`, `processing`, `review`, `completed`, `rejected`.
 
-Gateway base URL, first match wins: `setWorkflowGatewayUrl()` (constant.js), the
+Gateway base URL, first match wins: `setWorkflowGatewayUrl()` (constant.js), `?gateway=` on the
+page (loopback URLs only, for local development, so a link can't send submissions elsewhere), the
 `workflow-gateway` page metadata, `WORKFLOW_GATEWAY_URL` (`https://forms.adobe.com/adobe/forms/af/`).
+
+Forms can also be stored in DA as documents whose `form` block holds the form JSON as code
+(`<pre><code>`); the block renders it like a Universal Editor embed. The Form Automations app reads
+and updates them (`tools/form-automations/ew.js`); see `hackathon/README.md`.
 
 ## Flow
 
@@ -108,4 +113,7 @@ gateway's broker routes, which hold the credentials); without an LLM they're nev
 the run to a human_review step (or follow `onError`). Their node shows the model and tool chips, and
 the run details show each tool call (connection, tool, arguments, result, duration) and the
 structured result. Without the SDK (page opened directly) it runs in local mode against the hackathon
-gateway; see `hackathon/README.md`.
+gateway. Inside Experience Workspace (`?ref=local` frames `http://localhost:3000`), it uses the SDK's
+IMS token (validated by the gateway: client `darkalley`, IMS profile, email domain) and site, lists
+forms stored as DA documents, and on Activate writes the automation id into the embedded form JSON
+and previews the page; see `hackathon/README.md` ("Run in Experience Workspace").

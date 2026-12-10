@@ -39,6 +39,7 @@ export function testEnvironment(dataDir, { llm = true } = {}) {
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('LLM_')));
   const ports = {
     DEMO_WEB_PORT: port('DEMO_WEB_PORT', 3001),
+    EW_APP_PORT: port('EW_APP_PORT', 3000),
     GATEWAY_PORT: port('GATEWAY_PORT', 8787),
     ENGINE_PORT: port('ENGINE_PORT', 8790),
     ACME_FRAUD_PORT: port('ACME_FRAUD_PORT', 8791),
@@ -92,7 +93,7 @@ export function demoPhotos() {
   }));
 }
 
-function submission(data, files = []) {
+export function submission(data, files = []) {
   // same shape af-core sends: data + submitMetadata JSON parts, one part per file
   const body = new FormData();
   body.append('data', JSON.stringify({
@@ -108,8 +109,8 @@ function submission(data, files = []) {
   return body;
 }
 
-const today = () => new Date().toISOString().slice(0, 10);
-const MAYA = {
+export const today = () => new Date().toISOString().slice(0, 10);
+export const MAYA = {
   fullName: 'Maya Lopez',
   email: 'maya@example.com',
   policyNumber: 'P-88231',

@@ -2,6 +2,8 @@
  * Local stand-in for the site (like `aem up`) and for the DA admin source API:
  *  - Serves the demo pages, the Form Automations app (/tools/form-automations.html) and the site
  *    code they load (blocks, scripts, styles). Nothing else in the repository is served.
+ *  - Listens on DEMO_WEB_PORT (3001) and on EW_APP_PORT (3000), where Experience Workspace loads
+ *    the app from with ?ref=local.
  *  - /dev-content/list/{path} and /dev-content/source/{path}: a small subset of the DA admin API
  *    (https://admin.da.live/list|source/{org}/{site}/{path}) used by the app to read forms and to
  *    bind an automation to a form. Writes go to .data/content/ as overrides of the committed
@@ -23,12 +25,15 @@ import {
 loadEnv();
 const log = createLogger('web');
 const port = Number(process.env.DEMO_WEB_PORT || 3001);
-const urls = {
+// Experience Workspace loads apps from http://localhost:3000 with ?ref=local (like `aem up`)
+const appPort = Number(process.env.EW_APP_PORT ?? 3000);
+const siteUrls = {
   'http://localhost:8787': (process.env.GATEWAY_PUBLIC_URL || 'http://localhost:8787').replace(/\/$/, ''),
   'http://localhost:8790': (process.env.ENGINE_PUBLIC_URL || `http://localhost:${process.env.ENGINE_PORT || 8790}`).replace(/\/$/, ''),
   'http://localhost:8792': (process.env.MOCKS_URL || `http://localhost:${process.env.MOCKS_PORT || 8792}`).replace(/\/$/, ''),
-  'http://localhost:3001': `http://localhost:${port}`,
 };
+// pages link to the server that served them (3001, or 3000 for Experience Workspace)
+const urlsFor = (listenPort) => ({ ...siteUrls, 'http://localhost:3001': `http://localhost:${listenPort}` });
 const contentDir = join(resolve(HACKATHON_DIR, process.env.GATEWAY_DATA_DIR || '.data'), 'content');
 
 // Only what the pages need: never the rest of the repository (e.g. LoginAuth.json, .env).
@@ -93,7 +98,7 @@ async function readContentBody(req) {
   return body.toString('utf8');
 }
 
-async function devContent(req, res, pathname) {
+async function devContent(req, res, pathname, urls) {
   if (!authorized(req)) {
     sendJson(res, 401, { error: 'unauthorized' });
     return;
@@ -146,34 +151,42 @@ async function devContent(req, res, pathname) {
   sendJson(res, 404, { error: 'not_found' });
 }
 
-function localize(html, file) {
+// Smoke tests only: a stand-in DA App SDK and DA/IMS/preview endpoints (scripts/fake-da.js)
+const testMeta = [['da-sdk', process.env.DA_SDK_URL], ['da-admin', process.env.DA_ADMIN_URL], ['aem-admin', process.env.AEM_ADMIN_URL]];
+
+function localize(html, file, urls) {
   let text = Object.entries(urls).reduce((out, [from, to]) => out.replaceAll(from, to), html);
   if (file.includes(`${sep}tools${sep}`)) {
     // the app finds the local gateway through this tag; on a real site it uses its default
-    text = text.replace('</head>', `  <meta name="workflow-gateway" content="${urls['http://localhost:8787']}/adobe/forms/af/">\n</head>`);
+    const meta = [['workflow-gateway', `${urls['http://localhost:8787']}/adobe/forms/af/`], ['pages-ref', process.env.EW_PAGES_REF], ...testMeta]
+      .filter(([, content]) => content)
+      .map(([name, content]) => `  <meta name="${name}" content="${content}">\n`).join('');
+    text = text.replace('</head>', `${meta}</head>`);
   }
   return text;
 }
 
-http.createServer(async (req, res) => {
+const handler = (listenPort) => async (req, res) => {
   const { pathname } = new URL(req.url, 'http://localhost');
+  const urls = urlsFor(listenPort);
   try {
     if (pathname === '/') {
       res.writeHead(302, { location: '/hackathon/demo/' }).end();
       return;
     }
     if (pathname.startsWith('/dev-content/')) {
-      await devContent(req, res, pathname);
+      await devContent(req, res, pathname, urls);
       return;
     }
-    const file = resolveFile(pathname);
+    // like `aem up`: /tools/form-automations serves /tools/form-automations.html
+    const file = resolveFile(pathname) || (extname(pathname) ? null : resolveFile(`${pathname}.html`));
     if (!file) {
       res.writeHead(404, { 'content-type': 'text/plain' }).end('Not found');
       return;
     }
     const headers = { 'content-type': TYPES[extname(file)], 'cache-control': 'no-store' };
     if (file.endsWith('.html') && (file.includes(`${sep}hackathon${sep}demo${sep}`) || file.includes(`${sep}tools${sep}`))) {
-      res.writeHead(200, headers).end(localize(await readFile(file, 'utf8'), file));
+      res.writeHead(200, headers).end(localize(await readFile(file, 'utf8'), file, urls));
       return;
     }
     res.writeHead(200, headers);
@@ -182,4 +195,15 @@ http.createServer(async (req, res) => {
     log('request failed', { message: e.message });
     sendJson(res, e.status || 500, { error: 'internal_error' });
   }
-}).listen(port, bindHost(), () => log(`demo pages http://localhost:${port}/hackathon/demo/`));
+};
+
+http.createServer(handler(port)).listen(port, bindHost(), () => log(`demo pages http://localhost:${port}/hackathon/demo/`));
+
+if (appPort && appPort !== port) {
+  const server = http.createServer(handler(appPort));
+  server.on('error', (e) => {
+    // e.g. `aem up` already runs on 3000: the demo keeps working on DEMO_WEB_PORT
+    log(`port ${appPort} unavailable (${e.code}): Experience Workspace ?ref=local won't load the app from this server`);
+  });
+  server.listen(appPort, bindHost(), () => log(`Experience Workspace (?ref=local) http://localhost:${appPort}/tools/form-automations.html`));
+}

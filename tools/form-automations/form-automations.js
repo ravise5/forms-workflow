@@ -7,22 +7,27 @@
  *    SDK provides the IMS token (sent to the gateway and the DA admin API) and the site context.
  *  - Local: the page opened directly (e.g. from `npm start` in hackathon/). Signs in with the
  *    gateway's admin dev token, passed as #token=… once and kept in sessionStorage.
- * The gateway URL comes from ?gateway=…, the `workflow-gateway` meta tag (injected by the local
- * dev server), or defaults to the Forms Submission Service.
+ * The gateway URL: see resolveGateway() in ew.js. If it can't be reached, the app asks for it
+ * and keeps the answer in localStorage.
  */
 import { createApi, createContent } from './api.js';
 import {
   badge, button, closeOverlays, field, h,
 } from './dom.js';
+import { checkGatewayUrl, LOCAL_GATEWAY, resolveGateway } from './ew.js';
 import renderAutomations from './views/automations.js';
 import renderConnections, { attentionCount } from './views/connections.js';
 import { platformChip } from './views/platform.js';
 import renderRuns from './views/runs.js';
 import renderWizard from './views/wizard.js';
 
-const DEFAULT_GATEWAY = 'https://forms.adobe.com/adobe/forms/af/';
 const TOKEN_KEY = 'form-automations-dev-token';
-const SDK_URL = 'https://da.live/nx/utils/sdk.js';
+// Experience Workspace: the gateway's admin token, used instead of the IMS token when the gateway
+// doesn't accept IMS sign-in (the DA calls keep using the IMS token)
+const EW_TOKEN_KEY = 'form-automations-ew-dev-token';
+const GATEWAY_KEY = 'form-automations-gateway';
+// the meta tag is only set by the local dev server in smoke tests (a stand-in for da.live)
+const SDK_URL = document.querySelector('meta[name="da-sdk"]')?.content || 'https://da.live/nx/utils/sdk.js';
 
 const TABS = [
   ['automations', 'Automations'],
@@ -41,11 +46,32 @@ async function loadSdk() {
   }
 }
 
+const storage = {
+  get: (key) => {
+    try {
+      return localStorage.getItem(key);
+    } catch (e) {
+      return null;
+    }
+  },
+  set: (key, value) => {
+    try {
+      if (value) localStorage.setItem(key, value);
+      else localStorage.removeItem(key);
+    } catch (e) {
+      // storage can be unavailable in a third-party iframe; the URL then lasts for this page
+    }
+  },
+};
+
+let gatewayOverride = null;
+
 function gatewayUrl() {
-  const fromQuery = new URLSearchParams(window.location.search).get('gateway');
-  const fromMeta = document.querySelector('meta[name="workflow-gateway"]')?.content;
-  const url = fromQuery || fromMeta || DEFAULT_GATEWAY;
-  return url.endsWith('/') ? url : `${url}/`;
+  return resolveGateway({
+    query: new URLSearchParams(window.location.search).get('gateway'),
+    meta: document.querySelector('meta[name="workflow-gateway"]')?.content,
+    saved: gatewayOverride || storage.get(GATEWAY_KEY),
+  });
 }
 
 function readDevToken() {
@@ -73,13 +99,97 @@ function signIn(root, message, onToken) {
   ));
 }
 
+/** The gateway can't be reached: explain why that usually happens, and let the user set its URL. */
+function unreachable(root, error, retry) {
+  const current = gatewayUrl();
+  const saved = gatewayOverride || storage.get(GATEWAY_KEY);
+  const input = h('input', {
+    type: 'url', value: current, spellcheck: 'false', autocomplete: 'off', dataset: { field: 'gateway' },
+  });
+  const problem = h('p', { class: 'fa-error', role: 'alert' });
+  const use = (url) => {
+    gatewayOverride = url;
+    storage.set(GATEWAY_KEY, url);
+    retry();
+  };
+  const save = button('Save and retry', () => {
+    const url = checkGatewayUrl(input.value, { typed: true });
+    if (!url) {
+      problem.textContent = `Enter a localhost URL such as ${LOCAL_GATEWAY}, or an https URL.`;
+      return;
+    }
+    use(url);
+  }, { kind: 'primary' });
+  root.replaceChildren(h(
+    'section',
+    { class: 'fa-signin', dataset: { state: 'unreachable' } },
+    h('h1', {}, 'Form Automations'),
+    h('p', { class: 'fa-error' }, error.message),
+    h(
+      'ul',
+      { class: 'fa-hints' },
+      h('li', {}, 'Start the gateway: ', h('code', {}, 'npm start'), ' in hackathon/.'),
+      h('li', {}, 'Chrome may ask to let this site access apps and services on your device. Allow it.'),
+      h('li', {}, 'Safari and other WebKit browsers block https pages from calling http://localhost. Use Chrome, or reach the gateway through an HTTPS tunnel.'),
+    ),
+    field('Gateway URL', input, 'A localhost URL, or an https URL you trust, such as a tunnel. Your sign-in token is sent to it.'),
+    problem,
+    h(
+      'div',
+      { class: 'fa-actions' },
+      save,
+      button('Retry', retry),
+      saved ? button('Use the default', () => use(null), { kind: 'quiet' }) : null,
+    ),
+  ));
+}
+
+/**
+ * The gateway rejected the sign-in: show its reasons (never the token). In Experience Workspace,
+ * the gateway's admin token can be used instead, for this browser tab.
+ */
+function rejected(root, error, { mode, retry }) {
+  const checks = error.body?.details?.checks || [];
+  const usingDevToken = Boolean(sessionStorage.getItem(EW_TOKEN_KEY));
+  const input = h('input', { type: 'password', autocomplete: 'off' });
+  root.replaceChildren(h(
+    'section',
+    { class: 'fa-signin', dataset: { state: 'rejected' } },
+    h('h1', {}, 'Form Automations'),
+    h('p', { class: 'fa-error' }, error.message),
+    checks.length ? h('ul', { class: 'fa-hints', dataset: { list: 'checks' } }, checks.map((c) => h('li', {}, c))) : null,
+    h('p', { class: 'fa-muted' }, `Gateway: ${gatewayUrl()}`),
+    mode === 'ew' ? h(
+      'details',
+      { class: 'fa-signin-alt', open: usingDevToken },
+      h('summary', {}, usingDevToken ? 'The admin token was not accepted' : 'Use the gateway\'s admin token instead'),
+      field('Admin token', input, 'ADMIN_DEV_TOKEN from hackathon/.env. Kept for this tab only; DA still uses your Adobe sign-in.'),
+      h(
+        'div',
+        { class: 'fa-actions' },
+        button('Sign in', () => {
+          sessionStorage.setItem(EW_TOKEN_KEY, input.value.trim());
+          retry();
+        }, { kind: 'primary' }),
+        usingDevToken ? button('Use my Adobe sign-in', () => {
+          sessionStorage.removeItem(EW_TOKEN_KEY);
+          retry();
+        }, { kind: 'quiet' }) : null,
+      ),
+    ) : null,
+  ));
+}
+
 function header(app) {
-  const { session } = app;
+  const { session, context } = app;
   const right = h('div', { class: 'fa-header-right' });
   const initials = session.user.name.split(/\s+/).map((w) => w[0]).join('').slice(0, 2)
     .toUpperCase();
+  const site = context?.org && context?.repo ? `${context.org}/${context.repo}` : null;
   right.append(
-    badge(app.mode === 'ew' ? 'Experience Workspace' : 'Local mode', 'neutral'),
+    app.mode === 'ew'
+      ? badge(site ? `Experience Workspace · ${site}` : 'Experience Workspace', 'neutral', `Site: ${site || 'unknown'}. Gateway: ${app.api.base}`)
+      : badge('Local mode', 'neutral'),
     // the LLM and the engine; the AI label stays visible on every tab
     platformChip(app, right),
     h('span', { class: 'fa-user' }, h('span', { class: 'fa-avatar', 'aria-hidden': 'true' }, initials), session.user.name),
@@ -104,15 +214,21 @@ function nav(current, app) {
   )));
 }
 
-async function start(root, { mode, getToken, context }) {
+async function start(root, options) {
+  const {
+    mode, getToken, contentToken = getToken, context,
+  } = options;
   const api = createApi(`${gatewayUrl()}admin/`, getToken);
   let session;
+  const again = () => start(root, options);
   try {
     session = await api.get('session');
   } catch (e) {
-    if (mode === 'local' && e.status === 401) {
-      signIn(root, getToken() ? 'That token was not accepted.' : 'Sign in with the local admin token.', () => start(root, { mode, getToken, context }));
-    } else {
+    if (e.status === 0) unreachable(root, e, again);
+    else if (mode === 'local' && e.status === 401) {
+      signIn(root, getToken() ? 'That token was not accepted.' : 'Sign in with the local admin token.', again);
+    } else if (e.status === 401 || e.status === 403) rejected(root, e, { mode, retry: again });
+    else {
       root.replaceChildren(h('section', { class: 'fa-signin' }, h('h1', {}, 'Form Automations'), h('p', { class: 'fa-error' }, e.message)));
     }
     return;
@@ -128,8 +244,9 @@ async function start(root, { mode, getToken, context }) {
     mode,
     api,
     session,
+    context,
     content: createContent({
-      mode, getToken, context, formsPath: new URLSearchParams(window.location.search).get('forms') || undefined,
+      mode, getToken: contentToken, context, formsPath: new URLSearchParams(window.location.search).get('forms') || undefined,
     }),
     wizard: null,
     main,
@@ -196,7 +313,16 @@ async function start(root, { mode, getToken, context }) {
   const root = document.getElementById('app');
   const sdk = await loadSdk();
   if (sdk) {
-    await start(root, { mode: 'ew', getToken: () => sdk.token, context: sdk.context });
+    // da.live passes its own hash (#/{org}/{site} from the Apps page): not one of the app's routes
+    if (window.location.hash.startsWith('#/')) {
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#automations`);
+    }
+    await start(root, {
+      mode: 'ew',
+      getToken: () => sessionStorage.getItem(EW_TOKEN_KEY) || sdk.token,
+      contentToken: () => sdk.token,
+      context: sdk.context,
+    });
   } else {
     readDevToken();
     await start(root, { mode: 'local', getToken: () => sessionStorage.getItem(TOKEN_KEY) || '' });
