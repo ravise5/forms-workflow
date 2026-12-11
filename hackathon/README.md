@@ -166,6 +166,49 @@ flowchart LR
   RT --> TOOLS[MCP servers, REST APIs, demo services Lambdas]
 ```
 
+### Switching between the cloud and `local:aws`
+
+The deployed workflow service (through its SQS event source mapping) and `local:aws` (through its
+polling loop) both consume `form-submission-workflow.fifo`. **They must not run together**: each
+would take some of the submissions, and resumes could land on the other side. So `local:aws`
+refuses to start while the mapping is on. Mapping `6d711101-a881-4629-8279-5bd39a314d69`
+(`aws lambda list-event-source-mappings --region ap-south-1 --function-name
+vega--forms-workflow-service:0_1_0` lists it).
+
+The demo's mock connections (`slack`, `email`, `salesforce`, `acme-fraud-check`) are shared too:
+the site has one set in the dev tables. For the cloud they point at the demo services' Lambdas,
+since a Lambda can't reach the laptop. `local:aws` works with those as well, but then Ana's inbox
+is the cloud mocks page; `npm run aws:connections -- local` moves them to the laptop's mocks
+(needed for `smoke:local-aws`, which reads the laptop's inbox). It changes only connections that
+are on a mock, so a real Slack or Resend connection stays as it is.
+
+**To `local:aws`**:
+
+```bash
+cd hackathon
+# 1. switch the cloud consumer off; wait until this shows "Disabled"
+aws lambda update-event-source-mapping --region ap-south-1 --no-enabled --uuid 6d711101-a881-4629-8279-5bd39a314d69
+aws lambda get-event-source-mapping --region ap-south-1 --uuid 6d711101-a881-4629-8279-5bd39a314d69 --query State
+# 2. start the laptop stack
+npm run local:aws
+# 3. optional, in another terminal while it runs: the mock connections on the laptop's mocks
+npm run aws:connections -- local          # lists the changes
+npm run aws:connections -- local --yes    # applies them
+```
+
+**Back to the cloud**:
+
+```bash
+# 1. Ctrl+C in the local:aws terminal
+# 2. if you moved them: the mock connections on the cloud mocks (with the demo secret's credentials)
+npm run aws:connections -- cloud --yes
+# 3. switch the cloud consumer on
+aws lambda update-event-source-mapping --region ap-south-1 --enabled --uuid 6d711101-a881-4629-8279-5bd39a314d69
+```
+
+Submissions made while neither consumer runs wait in the queue and are processed by the next one
+(the queue sends a message to its dead-letter queue after 5 failed receives).
+
 ## Overview: architecture, decisions and AWS status
 
 What this project is, how it runs today (everything on a laptop), where it's going (the authored
@@ -297,8 +340,9 @@ existing resource was changed:
 | Lambda + Function URL | `forms-workflow-demo-acme-fraud` | The customer's Acme Fraud Check MCP server: https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp (Bearer), `/health`. Node 22, 256 MB, 10 s (2026-12-11) |
 | CloudWatch Logs | `/aws/lambda/forms-workflow-demo-mocks`, `/aws/lambda/forms-workflow-demo-acme-fraud` | Retention 14 days (2026-12-11) |
 | Lambda | `vega--forms-workflow-service`, alias `0_1_0` | The workflow runtime (helix-deploy). Node 22, 2048 MB, 600 s. Settings from `/helix-deploy/vega/forms-workflow-service` (2026-12-11) |
-| SQS event source mapping | `form-submission-workflow.fifo` → `vega--forms-workflow-service:0_1_0` | Batch size 1, `ReportBatchItemFailures`, maximum concurrency 5. **Disabled** until the demo's connections point at the cloud mocks and `local:aws` stops polling the same queue (2026-12-11) |
-| Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11) |
+| SQS event source mapping | `form-submission-workflow.fifo` → `vega--forms-workflow-service:0_1_0` | Batch size 1, `ReportBatchItemFailures`, maximum concurrency 5. Created disabled; **enabled** after the connections moved to the cloud mocks (2026-12-11). Off while `local:aws` runs: [switching](#switching-between-the-cloud-and-localaws) |
+| Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11). Version 3 adds `DEMO_MOCKS_URL` and `MOCK_CREDENTIALS_IN` (2026-12-11) |
+| Connections (data) | `slack`, `email`, `salesforce`, `acme-fraud-check` of `ravise5/forms-workflow` | On the demo services' Lambdas, with the demo secret's mock credentials (their secrets updated in place), by `npm run aws:connections -- cloud --yes`. Acme Fraud Check's tools rediscovered there. Other connections untouched (2026-12-11) |
 | Lambda + Function URL | `vega--forms-workflow-collector`, alias `1_10_2` | The project's own FSS collector: https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path} ([details](aws/forms-workflow-collector/README.md)). Node 22, 1024 MB, 60 s; only this site's forms (2026-12-11) |
 | Secrets Manager | `/helix-deploy/vega/forms-workflow-collector` | `{}`: helix-shared-secrets needs the function's secret to exist (2026-12-11) |
 | CloudWatch Logs | `/aws/lambda/vega--forms-workflow-service`, `-api`, `-collector` | Retention 14 days (2026-12-11) |
@@ -361,8 +405,8 @@ placeholders); they use no shared policy, unlike the FSS roles' `vega-service-po
    with a Function URL, and the project's own collector `vega--forms-workflow-collector` with a
    Function URL (until the FSS team ships `workflow`). Deploys use the dev deploy bucket
    `helix-deploy-bucket-{account}`~~ (done; the event source mapping is disabled until phase 4).
-4. Data: the demo's connections pointed at the cloud mocks; the API redeployed with
-   `DEMO_MOCKS_URL`; the event source mapping enabled.
+4. ~~Data: the demo's connections pointed at the cloud mocks; the API redeployed with
+   `DEMO_MOCKS_URL`; the event source mapping enabled~~ (done).
 5. A cloud end-to-end smoke test, then the README's "Run in the cloud".
 
 **Blockers:**
@@ -1463,6 +1507,11 @@ npm run package   # the zip both functions deploy
 - `--seed` adds the demo to the dev tables: the policy table, four connections (one secret each)
   and `auto_claims_fnol`, activated. It skips what exists.
 - `--cleanup` lists, and `--cleanup --yes` deletes, everything of the site in the dev account.
+- It refuses to start while the deployed workflow service's event source mapping on the same
+  queue is on ([switching](#switching-between-the-cloud-and-localaws)).
+- `npm run aws:connections -- local|cloud [--yes]` moves the demo's mock connections between the
+  laptop's mocks and the demo services' Lambdas (through the API's own code; secrets updated in
+  place).
 - The local services take their settings from the dev secrets (read once at start, never logged),
   and the children don't inherit `hackathon/.env`'s LLM settings.
 - Test runs from the app go to the workflow service over HTTP (`WORKFLOW_SERVICE_URL`), as the
@@ -1472,6 +1521,8 @@ npm run package   # the zip both functions deploy
 
 **Code**:
 - `scripts/local-aws.js`: the edge, the children, polling, seed and cleanup.
+- `scripts/aws-connections.js`: the mock connections, local or cloud (test:
+  `test/aws-connections.test.js`).
 - `aws/forms-workflow-api/scripts/local.js`: the API on the AWS stores, and tools for the dev
   tables (FSS cache, seeding, cleanup).
 - `scripts/local-aws-smoke.js`, `scripts/da-seed.js`.
@@ -1591,6 +1642,19 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Cloud consumer on, connections on the cloud mocks (checkpoint, 2026-12-11)
+
+- After approval, in the Forms dev account:
+  - the workflow API redeployed (version 3) with `DEMO_MOCKS_URL` and `MOCK_CREDENTIALS_IN`, and
+    helix-deploy's API Gateway permission removed again;
+  - the connections `slack`, `email`, `salesforce` and `acme-fraud-check` moved to the demo
+    services' Lambdas with the demo secret's credentials (their 4 secrets updated in place), and
+    Acme Fraud Check's 3 tools rediscovered there. `resend` and the policy table weren't touched;
+  - the event source mapping enabled, after checking the queue was empty.
+- `npm run aws:connections -- cloud|local [--yes]` (new) moves the mock connections, through the
+  API's own code.
+- `local:aws` refuses to start while the mapping is on; the README explains switching both ways.
 
 ### "Ready to connect" in AWS (2026-12-11)
 
@@ -2663,6 +2727,9 @@ SNS, SQS, DynamoDB, S3, Secrets Manager and Bedrock in the Forms dev account. No
    cd hackathon
    npm run local:aws -- --seed     # later runs: npm run local:aws
    ```
+
+   The cloud workflow service's event source mapping must be off, or `local:aws` refuses to start:
+   see [Switching between the cloud and `local:aws`](#switching-between-the-cloud-and-localaws).
 
    `--seed` adds what's missing for `ravise5/forms-workflow`: the policy table the claims workflow
    looks up; the connections Slack, Email, Salesforce (REST presets on the mock apps) and Acme

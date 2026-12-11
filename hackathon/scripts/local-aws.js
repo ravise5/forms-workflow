@@ -202,6 +202,20 @@ async function main() {
     return;
   }
 
+  // the deployed workflow service and this laptop's would take turns with the same queue's messages
+  const queueArn = `arn:aws:sqs:${region}:${settings.account}:form-submission-workflow.fifo`;
+  let consumers = [];
+  try {
+    consumers = await local.queueConsumers(queueArn, { region });
+  } catch (e) {
+    log(`couldn't check the queue's event source mappings (${e.name || e.message}): make sure the cloud workflow service's mapping is off`);
+  }
+  const on = consumers.filter((c) => !['Disabled', 'Disabling'].includes(c.state));
+  if (on.length) {
+    throw new Error(`The deployed workflow service consumes form-submission-workflow.fifo (event source mapping ${on.map((c) => `${c.uuid}: ${c.state}`).join(', ')}). `
+      + 'Switch it off first: aws lambda update-event-source-mapping --region ap-south-1 --no-enabled --uuid <uuid>. See hackathon/README.md, "Switching between the cloud and local:aws".');
+  }
+
   const needed = Object.entries(PORTS).filter(([name]) => !['ewApp', 'verdaccio'].includes(name));
   const free = await Promise.all(needed.map(([, port]) => portFree(port)));
   const busy = needed.filter((_, i) => !free[i]).map(([name, port]) => `${port} (${name})`);

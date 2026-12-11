@@ -14,6 +14,8 @@
  * hackathon `npm run local:aws`). AWS credentials come from the default chain (KLAM in
  * ~/.aws/credentials). Secret values and account ids are never logged.
  *   loadAwsSettings()      the API's and the workflow service's settings from Secrets Manager
+ *   readJsonSecret()       another secret's values (the demo services' mock credentials)
+ *   queueConsumers()       the event source mappings on a queue (the deployed workflow service)
  *   createLocalApi()       the API's fetch handler (same code as the Lambda)
  *   createAwsTools()       FSS cache entries, the demo seed, and cleanup of a site's items
  */
@@ -44,6 +46,23 @@ export async function loadAwsSettings({ region = 'ap-south-1', client = new Secr
   const [api, service] = await Promise.all([read(API_SECRET), read(SERVICE_SECRET)]);
   const account = String(api.ARN || '').split(':')[4];
   return { account, api: JSON.parse(api.SecretString), serviceJson: service.SecretString };
+}
+
+/**
+ * The event source mappings that feed a queue to a Lambda function (e.g. the deployed workflow
+ * service on form-submission-workflow.fifo): [{uuid, state, functionArn}].
+ */
+export async function queueConsumers(queueArn, { region = 'ap-south-1', client } = {}) {
+  const { LambdaClient, ListEventSourceMappingsCommand } = await import('@aws-sdk/client-lambda');
+  const lambda = client || new LambdaClient({ region });
+  const { EventSourceMappings = [] } = await lambda.send(new ListEventSourceMappingsCommand({ EventSourceArn: queueArn }));
+  return EventSourceMappings.map((m) => ({ uuid: m.UUID, state: m.State, functionArn: m.FunctionArn }));
+}
+
+/** A JSON secret's values (e.g. the demo services' mock credentials). Never logged. */
+export async function readJsonSecret(id, { region = 'ap-south-1', client = new SecretsManagerClient({ region }) } = {}) {
+  const { SecretString } = await client.send(new GetSecretValueCommand({ SecretId: id }));
+  return JSON.parse(SecretString);
 }
 
 /**
