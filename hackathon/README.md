@@ -292,6 +292,10 @@ existing resource was changed:
 | IAM role + policy | `vega-service-role-forms-workflow-api` / `vega-service-policy-forms-workflow-api` | [Policy](aws/forms-workflow-api/iam/): its log group, the three tables, `attachments/*`, its settings secret, connection secrets read and write, invoking the workflow Lambda (2026-12-11) |
 | IAM role + policy | `vega-service-role-forms-workflow-demo` / `vega-service-policy-forms-workflow-demo` | [Policy](aws/forms-workflow-demo-services/iam/): the two demo functions' log groups and the demo secret (2026-12-11) |
 | IAM role + policy | `vega-service-role-forms-workflow-collector` / `vega-service-policy-forms-workflow-collector` | [Policy](aws/forms-workflow-collector/iam/): its log group, publishing to `form-submission.fifo`, this site's entries in the FSS cache (`dynamodb:LeadingKeys`), this site's `uploads/` keys, its settings secret (2026-12-11) |
+| Secrets Manager | `/helix-deploy/vega/forms-workflow-demo` | The demo services' mock credentials: six random values, not real credentials (2026-12-11) |
+| Lambda + Function URL | `forms-workflow-demo-mocks` | Mock Slack, Email, Salesforce, HubSpot (MCP), Acme Policy Admin (REST) and the inbox page: https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/ . Node 22, 256 MB, 10 s, reserved concurrency 1 (the inbox is in memory). URL auth `NONE`; each mock checks its credential (2026-12-11) |
+| Lambda + Function URL | `forms-workflow-demo-acme-fraud` | The customer's Acme Fraud Check MCP server: https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp (Bearer), `/health`. Node 22, 256 MB, 10 s (2026-12-11) |
+| CloudWatch Logs | `/aws/lambda/forms-workflow-demo-mocks`, `/aws/lambda/forms-workflow-demo-acme-fraud` | Retention 14 days (2026-12-11) |
 
 **DynamoDB key layout** (implemented by the runtime package's AWS store):
 
@@ -320,9 +324,9 @@ placeholders); they use no shared policy, unlike the FSS roles' `vega-service-po
 
 **Deploying in phases, each approved before it runs** (decided 2026-12-11):
 1. ~~IAM roles~~ (done).
-2. Demo services: secret `/helix-deploy/vega/forms-workflow-demo` with the mock credentials,
+2. ~~Demo services: secret `/helix-deploy/vega/forms-workflow-demo` with the mock credentials,
    functions `forms-workflow-demo-mocks` and `forms-workflow-demo-acme-fraud` with public Function
-   URLs.
+   URLs~~ (done).
 3. Runtime: `vega--forms-workflow-service` and its SQS event source mapping, `vega--forms-workflow-api`
    with a Function URL, and the project's own collector `vega--forms-workflow-collector` with a
    Function URL (until the FSS team ships `workflow`). Deploys use the dev deploy bucket
@@ -1392,7 +1396,15 @@ functions, settings, role, deploy commands, connecting them); `agents/acme-fraud
 (the fraud server's routes, shared by the Node server and the Lambda).
 
 **Real or mocked**: the services are mocks (mock data, no AI); the Lambda packaging is real, tested
-offline with Function URL events. Not deployed.
+offline with Function URL events. **Deployed** in the Forms dev account on 2026-12-11:
+- mocks (and the inbox page): https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/
+- Acme Fraud Check: https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp
+
+Checked after the deploy:
+- `/health` answers;
+- MCP `tools/list` works with the credential and answers 401 without it;
+- HubSpot MCP and Acme Policy Admin answer with their credentials;
+- the inbox loads.
 
 **Try it**:
 
@@ -1547,6 +1559,16 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Demo services deployed (checkpoint, 2026-12-11)
+
+- After approval, in the Forms dev account:
+  - the secret `/helix-deploy/vega/forms-workflow-demo` (six random mock credentials);
+  - Lambda `forms-workflow-demo-mocks` (reserved concurrency 1) and
+    `forms-workflow-demo-acme-fraud`, with public Function URLs and both permissions;
+  - their log groups, with 14-day retention.
+- URLs: [AWS deployment status](#aws-deployment-status).
+- Import from cURL handles Resend's `"to": ["…"]`: Make parameter on the element (unit test).
 
 ### IAM roles in the Forms dev account (checkpoint, 2026-12-11)
 

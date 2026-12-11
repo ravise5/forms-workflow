@@ -30,7 +30,28 @@ npm test          # adapter, both handlers through Function URL events, settings
 npm run package   # dist/forms-workflow-demo-services.zip; imports the packaged handlers to check it
 ```
 
-## Deploying (once approved; nothing is deployed yet)
+## Deployed (Forms dev account, 2026-12-11)
+
+| Function | URL |
+|---|---|
+| `forms-workflow-demo-mocks` | https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/ (inbox page; `MOCKS_URL` is this URL without the trailing slash) |
+| `forms-workflow-demo-acme-fraud` | https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp (`ACME_FRAUD_MCP_URL`), `/health` |
+
+Log groups `/aws/lambda/forms-workflow-demo-mocks` and `/aws/lambda/forms-workflow-demo-acme-fraud`
+were created first, with 14-day retention. The secret was created from a temporary file (mode
+600) holding six `secrets.token_hex(24)` values, deleted right after.
+
+Teardown:
+
+```bash
+for fn in mocks acme-fraud; do
+  aws lambda delete-function --function-name forms-workflow-demo-$fn     # also removes its URL and permissions
+  aws logs delete-log-group --log-group-name /aws/lambda/forms-workflow-demo-$fn
+done
+aws secretsmanager delete-secret --secret-id /helix-deploy/vega/forms-workflow-demo
+```
+
+## Deploying
 
 Role `vega-service-role-forms-workflow-demo`: [`iam/trust-policy.json`](iam/trust-policy.json)
 and [`iam/vega-service-policy-forms-workflow-demo.json`](iam/vega-service-policy-forms-workflow-demo.json)
