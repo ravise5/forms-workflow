@@ -25,6 +25,7 @@
     "reset": "node -e \"require('node:fs').rmSync('.data', { recursive: true, force: true })\"",
     "local:aws": "node scripts/local-aws.js",
     "smoke:local-aws": "node scripts/local-aws-smoke.js",
+    "smoke:cloud": "node scripts/cloud-smoke.js",
     "aws:connections": "node scripts/aws-connections.js"
   }
 }

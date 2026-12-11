@@ -46,7 +46,7 @@ works in the first two; the third is the target and isn't deployed yet.
 | **Mock apps, Acme Fraud Check** | `:8792`, `:8791` | `:3104`, `:3105` | [Demo services Lambdas](#aws-demo-services-mocks-and-acme-fraud-check) |
 | **Forms** | `localhost:3001/hackathon/demo/…`, or the DA forms after `?workflow-env=gateway` | The DA forms on aem.page after `?workflow-env=local` ([sheets linked from a page](#authoring-workflow-forms-in-da)) | The same DA forms on aem.page and aem.live, no switch |
 | **App** | `localhost:3001`, or Experience Workspace `?ref=local` | Experience Workspace `?ref=local` or `localhost:3107`, pointed at `:3103` | Experience Workspace, pointed at the API Lambda |
-| **Checked by** | `npm run smoke`, `smoke:browser`, `smoke:ew` | `npm run smoke:local-aws` | Not yet |
+| **Checked by** | `npm run smoke`, `smoke:browser`, `smoke:ew` | `npm run smoke:local-aws` | `npm run smoke:cloud` |
 
 ### 1. Laptop demo: `npm start`
 
@@ -407,7 +407,8 @@ placeholders); they use no shared policy, unlike the FSS roles' `vega-service-po
    `helix-deploy-bucket-{account}`~~ (done; the event source mapping is disabled until phase 4).
 4. ~~Data: the demo's connections pointed at the cloud mocks; the API redeployed with
    `DEMO_MOCKS_URL`; the event source mapping enabled~~ (done).
-5. A cloud end-to-end smoke test, then the README's "Run in the cloud".
+5. ~~A cloud end-to-end smoke test~~ (passed, run #1058; `npm run smoke:cloud`), then the README's
+   "Run in the cloud".
 
 **Blockers:**
 - New repositories for the runtime and API Lambdas.
@@ -1643,6 +1644,17 @@ LLM](#enabling-a-real-llm).
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
 
+### Workflow forms default to the cloud; cloud smoke test (checkpoint, 2026-12-11)
+
+- `WORKFLOW_CLOUD` in `blocks/form/constant.js` holds the collector's and the workflow API's
+  Function URLs, so this branch's workflow forms submit to the cloud with no switch, and the app
+  uses the cloud API by default. `?workflow-env=local` still switches a browser to `local:aws`.
+  The workflow and app unit tests pin the forms.adobe.com and local defaults.
+- `npm run smoke:cloud` (new): the whole flow against the cloud deployment. Passed with
+  `--local-code` (runs #1057 and #1058: In review after about 25 s, approved, the mock email and
+  Salesforce case; its test items deleted). The first pass counted Node deprecation warnings
+  (DEP0005, DEP0040, which Lambda logs as ERROR) as errors; they are listed apart now.
+
 ### Cloud consumer on, connections on the cloud mocks (checkpoint, 2026-12-11)
 
 - After approval, in the Forms dev account:
@@ -2297,6 +2309,7 @@ longer validate.
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s published sheets and link-only pages, IMS sign-in, the site in the header, sheet forms (and an older document with the JSON inline) in the wizard, Activate writing the sheet's `submit-action-workflow` tab and publishing it (and the inline JSON of the document), the form block rendering the linking page as aem.page delivers it (the dev server delivers sheet tabs like AEM) with `?workflow-env=gateway` and `prod`, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
 | `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; the browser switched with `?workflow-env=local`; Maya's claim on the real DA form on aem.page (the sheet linked from `/forms/claim`, or an older page with the JSON inline) through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link (the switch kept), prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
+| `npm run smoke:cloud` | `hackathon/` | Chromium against the cloud deployment, nothing else on the laptop. Checks: the event source mapping on, the queue and dead-letter queue empty, `auto_claims_fnol` active, its connections on the cloud mocks. The app on aem.page calls the cloud API and asks for sign-in (admin calls need IMS: not tried). Maya's claim on `/forms/claim` with no switch → the collector's Function URL → SNS → the queue → the workflow Lambda → In review; Ana's review from the cloud mock Slack → Approved; the mock email and Salesforce case; the run read from the runs table; CloudWatch errors in the five functions (Node deprecation warnings listed apart). Deletes the submissions, runs, review links and photos. Options: `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account (the aws CLI and the SDK), root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
 | `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
