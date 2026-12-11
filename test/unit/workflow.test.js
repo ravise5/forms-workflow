@@ -68,6 +68,10 @@ async function renderBlock(def) {
 
 describe('Workflow submit action', () => {
   let btoaStub;
+  // these tests cover the forms.adobe.com defaults; one sets a cloud deployment of its own
+  const deployed = { ...WORKFLOW_CLOUD };
+  before(() => Object.assign(WORKFLOW_CLOUD, { collector: '', api: '' }));
+  after(() => Object.assign(WORKFLOW_CLOUD, deployed));
 
   beforeEach(() => {
     // jsdom-global's btoa recurses into itself; use a real encoder

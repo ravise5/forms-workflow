@@ -94,8 +94,8 @@ export const WORKFLOW_API_URL = 'https://forms.adobe.com/adobe/forms/af/workflow
 // forms-workflow-collector and forms-workflow-api Function URLs. Empty: the forms.adobe.com
 // defaults above.
 export const WORKFLOW_CLOUD = {
-  collector: '',
-  api: '',
+  collector: 'https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/',
+  api: 'https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/',
 };
 
 let workflowGatewayUrl = '';

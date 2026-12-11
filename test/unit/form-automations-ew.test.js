@@ -8,12 +8,12 @@ import {
 describe('Form Automations in Experience Workspace', () => {
   describe('Gateway URL', () => {
     it('should default to the local gateway when nothing is configured', () => {
-      assert.equal(resolveGateway({}), LOCAL_GATEWAY);
+      assert.equal(resolveGateway({ cloud: '' }), LOCAL_GATEWAY);
     });
 
     it('should accept only loopback URLs from the query string', () => {
       assert.equal(resolveGateway({ query: 'http://127.0.0.1:8787/adobe/forms/af' }), 'http://127.0.0.1:8787/adobe/forms/af/');
-      assert.equal(resolveGateway({ query: 'https://tunnel.example.com/adobe/forms/af/' }), LOCAL_GATEWAY);
+      assert.equal(resolveGateway({ query: 'https://tunnel.example.com/adobe/forms/af/', cloud: '' }), LOCAL_GATEWAY);
     });
 
     it('should prefer the URL the user saved, then the server-set meta tag', () => {
