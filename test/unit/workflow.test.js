@@ -5,7 +5,7 @@ import nock from 'nock';
 import sinon from 'sinon';
 import decorate from '../../blocks/form/form.js';
 import {
-  SUBMISSION_SERVICE, setWorkflowGatewayUrl,
+  SUBMISSION_SERVICE, setWorkflowGatewayUrl, WORKFLOW_CLOUD,
 } from '../../blocks/form/constant.js';
 import { createStatusTracker, prepareWorkflowSubmission } from '../../blocks/form/workflow.js';
 import { extractIdFromUrl } from '../../blocks/form/util.js';
@@ -237,7 +237,7 @@ describe('Workflow submit action', () => {
         assert.equal(local.workflowStatus, `${GATEWAY}submissions/{id}/status?site=org%2Fsite`);
         const elsewhere = await actionFor('?workflow-submit=fss&workflow-collector=https://elsewhere.test/adobe/forms/af/');
         assert.equal(elsewhere.action, `https://forms.adobe.com/adobe/forms/af/submit/${FORM_REF}`);
-        assert.equal((await actionFor('')).workflowSubmit, undefined, 'gateway mode stays the default');
+        assert.equal((await actionFor('')).workflowSubmit, undefined, 'a named gateway (setWorkflowGatewayUrl) means gateway mode');
       } finally {
         global.window = originalWindow;
       }
@@ -266,6 +266,94 @@ describe('Workflow submit action', () => {
     });
   });
 
+  describe('Endpoints', () => {
+    let originalWindow;
+    beforeEach(() => {
+      originalWindow = global.window;
+      setWorkflowGatewayUrl('');
+    });
+    afterEach(() => {
+      global.window = originalWindow;
+    });
+    const openAt = (url) => {
+      global.window = new jsdom.JSDOM('', { url }).window;
+      window.hlx = { codeBasePath: '../..' };
+    };
+    const formData = async () => (await renderBlock(claimForm(workflowSubmit))).querySelector('form').dataset;
+
+    it('should submit like any FSS form to forms.adobe.com by default, with status from the workflow API', async () => {
+      openAt('https://main--site--org.aem.live/forms/claim');
+      const data = await formData();
+      assert.equal(data.workflowSubmit, 'fss');
+      assert.equal(data.action, `https://forms.adobe.com/adobe/forms/af/submit/${FORM_REF}`);
+      assert.equal(data.workflowStatus, 'https://forms.adobe.com/adobe/forms/af/workflow/submissions/{id}/status?site=org%2Fsite');
+      assert.equal(data.workflowEnv, undefined);
+    });
+
+    it('should switch this browser to local endpoints with ?workflow-env=local until ?workflow-env=prod', async () => {
+      openAt('https://main--site--org.aem.page/forms/claim?workflow-env=local');
+      let data = await formData();
+      assert.equal(data.action, `http://localhost:3100/adobe/forms/af/submit/${FORM_REF}`);
+      assert.equal(data.workflowStatus, 'http://localhost:3103/adobe/forms/af/submissions/{id}/status?site=org%2Fsite');
+      assert.equal(data.workflowEnv, 'local');
+      assert.match(document.querySelector('.workflow-env').textContent, /Test mode.*localhost:3100.*workflow-env=prod/);
+      // a later page of the same site, without the query (e.g. the review link)
+      window.history.pushState({}, '', '/forms/claim');
+      data = await formData();
+      assert.equal(data.action, `http://localhost:3100/adobe/forms/af/submit/${FORM_REF}`);
+      window.history.pushState({}, '', '/forms/claim?workflow-env=prod');
+      data = await formData();
+      assert.equal(data.action, `https://forms.adobe.com/adobe/forms/af/submit/${FORM_REF}`);
+      window.history.pushState({}, '', '/forms/claim');
+      assert.equal((await formData()).workflowEnv, undefined, 'production again');
+    });
+
+    it('should take other loopback ports, never other hosts, and ignore a tampered switch', async () => {
+      openAt('https://main--site--org.aem.page/forms/claim?workflow-env=local&workflow-collector=http://127.0.0.1:4100/adobe/forms/af/&gateway=https://evil.test/');
+      assert.equal((await formData()).action, `http://127.0.0.1:4100/adobe/forms/af/submit/${FORM_REF}`);
+      window.history.pushState({}, '', '/forms/claim');
+      assert.equal((await formData()).workflowStatus, 'http://localhost:3103/adobe/forms/af/submissions/{id}/status?site=org%2Fsite');
+      window.localStorage.setItem('aem-forms-workflow-env', JSON.stringify({
+        name: 'local', submit: 'fss', collector: 'https://evil.test/', gateway: 'http://localhost:3103/',
+      }));
+      assert.equal((await formData()).action, `https://forms.adobe.com/adobe/forms/af/submit/${FORM_REF}`);
+    });
+
+    it('should default to the cloud deployment when it is configured, without a note', async () => {
+      const CLOUD = { collector: 'https://collector.lambda.test/adobe/forms/af/', api: 'https://api.lambda.test/adobe/forms/af/' };
+      Object.assign(WORKFLOW_CLOUD, CLOUD);
+      try {
+        openAt('https://agentic-forms--site--org.aem.page/forms/claim');
+        let data = await formData();
+        assert.equal(data.action, `${CLOUD.collector}submit/${FORM_REF}`);
+        assert.equal(data.workflowStatus, `${CLOUD.api}submissions/{id}/status?site=org%2Fsite`);
+        assert.equal(document.querySelector('.workflow-env'), null);
+        window.history.pushState({}, '', '/forms/claim?workflow-env=local');
+        assert.equal((await formData()).action, `http://localhost:3100/adobe/forms/af/submit/${FORM_REF}`);
+        window.history.pushState({}, '', '/forms/claim?workflow-env=cloud');
+        data = await formData();
+        assert.deepEqual([data.action, data.workflowEnv], [`${CLOUD.collector}submit/${FORM_REF}`, undefined]);
+        window.history.pushState({}, '', '/forms/claim?workflow-env=prod');
+        assert.equal((await formData()).action, `${CLOUD.collector}submit/${FORM_REF}`, 'the default is the cloud');
+      } finally {
+        Object.assign(WORKFLOW_CLOUD, { collector: '', api: '' });
+      }
+    });
+
+    it('should use the laptop gateway with ?workflow-env=gateway, and a page\'s workflow-gateway metadata', async () => {
+      openAt('http://localhost:3001/forms/claim?workflow-env=gateway');
+      assert.equal((await formData()).action, `http://localhost:8787/adobe/forms/af/submit/${FORM_REF}?automationId=auto_claims`);
+      openAt('https://main--site--org.aem.page/forms/claim');
+      const meta = document.createElement('meta');
+      meta.name = 'workflow-gateway';
+      meta.content = 'http://gateway.test/adobe/forms/af/';
+      document.head.append(meta);
+      const data = await formData();
+      assert.equal(data.action, `${GATEWAY}submit/${FORM_REF}?automationId=auto_claims`);
+      assert.equal(data.workflowSubmit, undefined);
+    });
+  });
+
   describe('Sheet forms (DA)', () => {
     const SHEET_URL = 'http://localhost:3000/forms/claim-sheet.json';
     const SHEET_REF = toBase64('/forms/claim-sheet.json');
@@ -282,10 +370,17 @@ describe('Workflow submit action', () => {
         },
       ],
     });
-    const workflowTab = (rows) => nock('http://localhost:3000')
+    // AEM: the requested tabs that exist, as a multi-sheet
+    const tabsQuery = (q) => [].concat(q.sheet).join() === 'submit-action-workflow,workflow-labels';
+    const workflowTab = (rows, labels) => nock('http://localhost:3000')
       .get('/forms/claim-sheet.json')
-      .query({ sheet: 'submit-action-workflow' })
-      .reply(200, { ':type': 'sheet', data: rows });
+      .query(tabsQuery)
+      .reply(200, {
+        'submit-action-workflow': { data: rows },
+        ...(labels && { 'workflow-labels': { data: labels } }),
+        ':names': ['submit-action-workflow', ...(labels ? ['workflow-labels'] : [])],
+        ':type': 'multi-sheet',
+      });
     let hlx;
     beforeEach(() => {
       hlx = window.hlx;
@@ -319,7 +414,7 @@ describe('Workflow submit action', () => {
     });
 
     it('should leave sheet forms without the tab, or with a SharePoint or Google sheet, as they are', async () => {
-      nock('http://localhost:3000').get('/forms/claim-sheet.json').query({ sheet: 'submit-action-workflow' }).reply(404);
+      nock('http://localhost:3000').get('/forms/claim-sheet.json').query(tabsQuery).reply(404);
       const plain = (await renderSheet(sheetForm())).querySelector('form');
       assert.equal(plain.dataset.submitType, undefined);
       assert.equal(plain.dataset.action, '/forms/claim-sheet');
@@ -373,6 +468,78 @@ describe('Workflow submit action', () => {
         const token = block.querySelector('input[name="resumeToken"]');
         assert.equal(token.type, 'hidden');
         assert.equal(token.value, 'tok9');
+      } finally {
+        global.window = originalWindow;
+      }
+    });
+
+    it('should rename the tracker\'s steps from the workflow-labels tab', async () => {
+      addMeta('workflow-submit', 'fss');
+      addMeta('workflow-collector', COLLECTOR);
+      workflowTab([{ Id: '1', AutomationId: 'auto_claims' }], [
+        { Step: 'processing', Label: 'Automated review' }, { Step: 'Completed', Label: 'Approved' }, { Step: 'other', Label: 'x' },
+      ]);
+      nock('http://collector.test').post(`/adobe/forms/af/submit/${SHEET_REF}`).reply(201, '', { 'x-message-id': 'msg-l' });
+      nock('http://gateway.test').get('/adobe/forms/af/submissions/msg-l/status').reply(200, { status: 'COMPLETED' });
+      const block = await renderSheet(sheetForm());
+      block.querySelector('form button[type="submit"]').click();
+      const tracker = await waitFor(() => block.querySelector('.workflow-status[data-status="COMPLETED"]'));
+      assert.deepStrictEqual([...tracker.querySelectorAll('.workflow-status-label')].map((l) => l.textContent), [
+        'Received', 'Automated review', 'In review', 'Approved',
+      ]);
+    });
+
+    it('should render a review sheet: read-only prefilled fields, a number, the decision', async () => {
+      const originalWindow = global.window;
+      global.window = new jsdom.JSDOM('', { url: 'http://localhost:3000/forms/review?resume=tok7' }).window;
+      window.hlx = { codeBasePath: '../..' };
+      try {
+        addMeta('workflow-submit', 'fss');
+        addMeta('workflow-collector', COLLECTOR);
+        workflowTab([{ Id: '1', ResumeOnly: 'x' }], [{ Step: 'completed', Label: 'Decision recorded' }]);
+        nock('http://gateway.test').get('/adobe/forms/af/resume/tok7').reply(200, {
+          submissionId: 'msg-0', data: { claimantName: 'Maya Lopez', assessmentEstimate: 3700, photoLinks: 'https://x.test/a.jpg' },
+        });
+        let submitted;
+        nock('http://collector.test')
+          .post(`/adobe/forms/af/submit/${SHEET_REF}`, (body) => { submitted = String(body); return true; })
+          .reply(201, '', { 'x-message-id': 'msg-r' });
+        nock('http://gateway.test').get('/adobe/forms/af/submissions/msg-r/status').reply(200, { status: 'COMPLETED' });
+        const columns = ['Name', 'Type', 'Label', 'Mandatory', 'ReadOnly', 'Options', 'OptionNames', 'Value', 'Action'];
+        const row = (values) => Object.fromEntries(columns.map((c) => [c, values[c] ?? '']));
+        const block = await renderSheet({
+          ':type': 'sheet',
+          data: [
+            row({ Name: 'title', Type: 'plain-text', Value: 'Claim review' }),
+            row({
+              Name: 'claimantName', Type: 'text', Label: 'Customer', ReadOnly: 'x',
+            }),
+            row({
+              Name: 'assessmentEstimate', Type: 'number', Label: 'Estimate', ReadOnly: 'x',
+            }),
+            row({
+              Name: 'photoLinks', Type: 'textarea', Label: 'Photo links', ReadOnly: 'x',
+            }),
+            row({
+              Name: 'decision', Type: 'radio-group', Label: 'Decision', Mandatory: 'x', Options: 'approve,reject', OptionNames: 'Approve,Reject',
+            }),
+            row({
+              Name: 'submit', Type: 'submit', Label: 'Submit decision', Action: '/forms/claim-sheet.json',
+            }),
+          ],
+        });
+        const field = (name) => block.querySelector(`[name="${name}"]`);
+        assert.equal(block.querySelector('.field-title p, p').textContent, 'Claim review');
+        assert.deepEqual([field('claimantName').value, field('claimantName').readOnly], ['Maya Lopez', true]);
+        assert.deepEqual([field('assessmentEstimate').type, field('assessmentEstimate').value, field('assessmentEstimate').readOnly], ['number', '3700', true]);
+        assert.deepEqual([field('photoLinks').tagName, field('photoLinks').value, field('photoLinks').readOnly], ['TEXTAREA', 'https://x.test/a.jpg', true]);
+        const options = [...block.querySelectorAll('fieldset[name="decision"] input')];
+        assert.deepEqual(options.map((o) => [o.type, o.value]), [['radio', 'approve'], ['radio', 'reject']]);
+        options[0].checked = true;
+        block.querySelector('form button[type="submit"]').click();
+        const tracker = await waitFor(() => block.querySelector('.workflow-status[data-status="COMPLETED"]'));
+        assert.equal(tracker.querySelector('[data-step="completed"] .workflow-status-label').textContent, 'Decision recorded');
+        assert.ok(submitted.includes('"decision":"approve"') && submitted.includes('"resumeToken":"tok7"'), submitted);
       } finally {
         global.window = originalWindow;
       }

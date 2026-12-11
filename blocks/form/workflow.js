@@ -2,23 +2,35 @@
  * Workflow submit action: hands a submission to an external workflow, tracks its status and
  * supports human-in-the-loop "resume" forms opened with `?resume=<token>`.
  *
- * Two ways to submit (page metadata `workflow-submit`):
- *  - `gateway` (default): to the workflow gateway (`workflow-gateway`), which answers with
+ * Two ways to submit:
+ *  - `fss` (default): like any Forms Submission Service form, to
+ *    `https://forms.adobe.com/adobe/forms/af/submit/{base64 path}`. FSS answers 201 with the
+ *    submission id in `x-message-id`; the tracker reads `{api}submissions/{id}/status`, the
+ *    workflow API behind the Forms edge (`https://forms.adobe.com/adobe/forms/af/workflow/`). A
+ *    review form puts its token in the data (`resumeToken`).
+ *  - `gateway`: to a workflow gateway (the hackathon's laptop gateway), which answers with
  *    {submissionId, statusUrl}; a resumed submission carries `?resume=<token>`.
- *  - `fss`: like any Forms Submission Service form, to `{workflow-collector}submit/{base64 path}`
- *    (default https://forms.adobe.com/adobe/forms/af/). FSS answers 201 with the submission id in
- *    `x-message-id`; the tracker reads `{workflow-gateway}submissions/{id}/status` (the workflow
- *    API). A review form puts its token in the data (`resumeToken`).
+ *
+ * Pages need no configuration. Until FSS routes workflow submissions, WORKFLOW_CLOUD (constant.js)
+ * names the project's own deployment, which is then the default. For local testing, one visit to
+ * a form page with `?workflow-env=local` (npm run local:aws) or `?workflow-env=gateway`
+ * (npm start) switches this browser to loopback endpoints; `?workflow-env=prod` switches it back
+ * (getWorkflowEnv). Page metadata (`workflow-submit`, `workflow-collector`, `workflow-gateway`;
+ * e.g. from a bulk metadata sheet) still overrides the defaults.
  *
  * Sheet (document-based) forms: the workbook's `submit-action-workflow` tab names the automation
- * (`Id | AutomationId`, or `ResumeOnly`), as FSS reads it. Their submissions are multipart, with
- * the files, like adaptive forms'.
+ * (`Id | AutomationId`, or `ResumeOnly`), as FSS reads it; an optional `workflow-labels` tab
+ * (`Step | Label`) renames the tracker's steps. Their submissions are multipart, with the files,
+ * like adaptive forms'.
  *
  * Loaded on demand by form.js for forms whose submit action is `workflow`, and for sheet forms
  * whose submit configuration is in their own workbook (to look for that tab).
  */
 import { getMetadata } from '../../scripts/aem.js';
-import { getWorkflowGatewayUrl, WORKFLOW_ACTION_TYPE, WORKFLOW_GATEWAY_URL } from './constant.js';
+import {
+  getWorkflowGatewayUrl, WORKFLOW_ACTION_TYPE, WORKFLOW_API_URL, WORKFLOW_CLOUD,
+  WORKFLOW_GATEWAY_URL,
+} from './constant.js';
 
 export const DEFAULT_STATUS_LABELS = {
   received: 'Received',
@@ -65,8 +77,10 @@ const workflowForms = new WeakMap();
 // sheet forms: the files of each file input, as the file component reports them
 const sheetFiles = new WeakMap();
 
-// the tab of a sheet form's workbook that names its automation (as FSS reads it)
+// the tab of a sheet form's workbook that names its automation (as FSS reads it), and an
+// optional one that renames the tracker's steps (Step | Label)
 export const WORKFLOW_SHEET = 'submit-action-workflow';
+export const LABELS_SHEET = 'workflow-labels';
 const YES = /^(true|yes|y|x|1)$/i;
 const NO_PREFILL_TYPES = ['file', 'submit', 'reset', 'button', 'plain-text', 'plaintext', 'fieldset', 'checkbox'];
 
@@ -83,9 +97,8 @@ const query = (name) => new URLSearchParams(window.location.search).get(name);
  * `?gateway=http://localhost:8787/adobe/forms/af/`. Only loopback URLs are accepted, so a shared
  * link can't send submissions to another server.
  */
-function loopbackFromQuery(name) {
+function loopback(value) {
   try {
-    const value = query(name);
     const url = value ? new URL(value) : null;
     return url && ['http:', 'https:'].includes(url.protocol) && LOOPBACK_HOSTS.includes(url.hostname) ? url.href : '';
   } catch (e) {
@@ -93,20 +106,114 @@ function loopbackFromQuery(name) {
   }
 }
 
-export function getGatewayUrl() {
-  return slash(getWorkflowGatewayUrl() || loopbackFromQuery('gateway') || getMetadata('workflow-gateway') || WORKFLOW_GATEWAY_URL);
+const loopbackFromQuery = (name) => loopback(query(name));
+
+// Endpoints a browser can be switched to for local testing (loopback only)
+export const WORKFLOW_ENVS = {
+  // npm run local:aws: the FSS collector and the workflow API on this computer
+  local: { submit: 'fss', collector: 'http://localhost:3100/adobe/forms/af/', gateway: 'http://localhost:3103/adobe/forms/af/' },
+  // npm start: the laptop demo's workflow gateway
+  gateway: { submit: 'gateway', gateway: 'http://localhost:8787/adobe/forms/af/' },
+};
+const ENV_KEY = 'aem-forms-workflow-env';
+
+/** The project's own deployment (WORKFLOW_CLOUD), when configured: the default before FSS. */
+function cloudEnv() {
+  return WORKFLOW_CLOUD.collector && WORKFLOW_CLOUD.api ? {
+    name: 'cloud', submit: 'fss', collector: slash(WORKFLOW_CLOUD.collector), gateway: slash(WORKFLOW_CLOUD.api),
+  } : null;
 }
 
-/** `fss` or `gateway`: page metadata `workflow-submit`, or `?workflow-submit=` (local testing). */
+/** Where workflow forms go without a switch or metadata: the cloud deployment, or FSS. */
+function defaultEnv() {
+  return cloudEnv() || {
+    name: 'prod', submit: 'fss', collector: FSS_SUBMIT_BASE, gateway: WORKFLOW_API_URL,
+  };
+}
+
+function envStorage() {
+  try {
+    return window.localStorage;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * This browser's workflow environment, or null for the default. Opening a form page with
+ * `?workflow-env=local` or `?workflow-env=gateway` stores that environment's loopback endpoints
+ * in localStorage (a loopback `?workflow-collector=` or `?gateway=` changes a port);
+ * `?workflow-env=cloud` the configured cloud deployment; `?workflow-env=prod` removes the switch.
+ * Content stays the same for local testing and production.
+ * @returns {{name: string, submit: string, collector?: string, gateway: string}|null}
+ */
+export function getWorkflowEnv() {
+  const storage = envStorage();
+  const requested = String(query('workflow-env') || '').trim().toLowerCase();
+  if (['prod', 'production', 'default'].includes(requested)) {
+    storage?.removeItem(ENV_KEY);
+    return null;
+  }
+  if (requested === 'cloud' && cloudEnv()) {
+    storage?.setItem(ENV_KEY, JSON.stringify({ name: 'cloud' }));
+    return cloudEnv();
+  }
+  if (WORKFLOW_ENVS[requested]) {
+    const preset = WORKFLOW_ENVS[requested];
+    const env = {
+      name: requested,
+      ...preset,
+      ...(preset.collector && { collector: loopbackFromQuery('workflow-collector') || preset.collector }),
+      gateway: loopbackFromQuery('gateway') || preset.gateway,
+    };
+    storage?.setItem(ENV_KEY, JSON.stringify(env));
+    return env;
+  }
+  try {
+    const stored = JSON.parse(storage?.getItem(ENV_KEY) || 'null');
+    if (stored?.name === 'cloud') return cloudEnv();
+    const preset = WORKFLOW_ENVS[stored?.name];
+    const valid = preset && stored.submit === preset.submit && loopback(stored.gateway)
+      && (!stored.collector || loopback(stored.collector));
+    return valid ? stored : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * `fss` or `gateway`: `?workflow-submit=` (local testing), this browser's workflow environment,
+ * the page metadata `workflow-submit`; else `gateway` when a gateway is named
+ * (setWorkflowGatewayUrl, `?gateway=`, `workflow-gateway` metadata: the laptop demo's pages),
+ * otherwise `fss`.
+ */
 export function getSubmitMode() {
-  const value = String(query('workflow-submit') || getMetadata('workflow-submit') || '').trim().toLowerCase();
-  return value === 'fss' ? 'fss' : 'gateway';
+  const modes = ['fss', 'gateway'];
+  const explicit = [query('workflow-submit'), getWorkflowEnv()?.submit, getMetadata('workflow-submit')]
+    .map((value) => String(value || '').trim().toLowerCase()).find((value) => modes.includes(value));
+  if (explicit) return explicit;
+  return getWorkflowGatewayUrl() || loopbackFromQuery('gateway') || getMetadata('workflow-gateway') ? 'gateway' : 'fss';
 }
 
-/** Where FSS-mode forms submit: a loopback ?workflow-collector=, else `workflow-collector`. */
+/**
+ * The workflow gateway (gateway mode), or the workflow API for status and prefill (FSS mode):
+ * setWorkflowGatewayUrl, a loopback `?gateway=`, this browser's workflow environment, the
+ * `workflow-gateway` metadata, else the production URL.
+ */
+export function getGatewayUrl() {
+  const url = getWorkflowGatewayUrl() || loopbackFromQuery('gateway') || getWorkflowEnv()?.gateway
+    || getMetadata('workflow-gateway');
+  return slash(url || (getSubmitMode() === 'fss' ? defaultEnv().gateway : WORKFLOW_GATEWAY_URL));
+}
+
+/**
+ * Where FSS-mode forms submit: a loopback `?workflow-collector=`, this browser's workflow
+ * environment, the `workflow-collector` metadata, else the Forms Submission Service.
+ */
 export function getCollectorUrl() {
-  const url = loopbackFromQuery('workflow-collector') || getMetadata('workflow-collector');
-  return slash(url || FSS_SUBMIT_BASE);
+  const url = loopbackFromQuery('workflow-collector') || getWorkflowEnv()?.collector
+    || getMetadata('workflow-collector');
+  return slash(url || defaultEnv().collector);
 }
 
 /** The site of an aem.page|live host ({ref}--{site}--{org}), for the workflow API's status. */
@@ -121,22 +228,31 @@ export function getWorkflowConfig(formDef) {
 
 /**
  * The workflow configuration of a sheet form, from the `submit-action-workflow` tab of its
- * workbook: {automationId} or {resumeOnly: true}, or null when the workbook has no such tab.
- * @param {string} path - The form's .json path, e.g. /forms/claim-sheet.json
+ * workbook: {automationId} or {resumeOnly: true}, plus `statusLabels` from an optional
+ * `workflow-labels` tab, or null when the workbook has no workflow tab. AEM delivers the
+ * requested tabs (`?sheet=a&sheet=b`) as a multi-sheet, leaving out tabs that don't exist.
+ * @param {string} path - The form's .json path, e.g. /forms/claim.json
  * @returns {Promise<Object|null>}
  */
 export async function readSheetWorkflowConfig(path) {
   try {
-    const response = await fetch(`${String(path).split('?')[0]}?sheet=${WORKFLOW_SHEET}`);
+    const response = await fetch(`${String(path).split('?')[0]}?sheet=${WORKFLOW_SHEET}&sheet=${LABELS_SHEET}`);
     if (!response.ok) return null;
     const json = await response.json();
-    const [row] = json?.[':type'] === 'multi-sheet' ? json[WORKFLOW_SHEET]?.data || [] : json?.data || [];
+    const multi = json?.[':type'] === 'multi-sheet';
+    const [row] = multi ? json[WORKFLOW_SHEET]?.data || [] : json?.data || [];
     if (!row) return null;
     const automationId = String(row.AutomationId ?? '').trim();
     const resumeOnly = YES.test(String(row.ResumeOnly ?? '').trim());
-    return automationId || resumeOnly
-      ? { ...(automationId && { automationId }), ...(resumeOnly && { resumeOnly: true }) }
-      : null;
+    if (!automationId && !resumeOnly) return null;
+    const statusLabels = Object.fromEntries((multi ? json[LABELS_SHEET]?.data || [] : [])
+      .map((label) => [String(label.Step || '').trim().toLowerCase(), String(label.Label || '').trim()])
+      .filter(([step, label]) => Object.hasOwn(DEFAULT_STATUS_LABELS, step) && label));
+    return {
+      ...(automationId && { automationId }),
+      ...(resumeOnly && { resumeOnly: true }),
+      ...(Object.keys(statusLabels).length && { statusLabels }),
+    };
   } catch (e) {
     return null;
   }
@@ -241,6 +357,15 @@ export async function prepareWorkflowSubmission(formDef, { formPath, search = ''
 
 export function registerWorkflowForm(form, formDef) {
   form.dataset.submitType = WORKFLOW_ACTION_TYPE;
+  const env = getWorkflowEnv();
+  if (env && env.name !== 'cloud') {
+    // a tester must see that this browser doesn't use the production endpoints
+    form.dataset.workflowEnv = env.name;
+    const note = document.createElement('p');
+    note.className = 'workflow-env';
+    note.textContent = `Test mode: this browser sends workflow forms to ${env.collector || env.gateway} (?workflow-env=${env.name}). Open the page with ?workflow-env=prod to use production.`;
+    form.prepend(note);
+  }
   if (getSubmitMode() === 'fss') {
     // submit.js builds the status URL from the x-message-id of FSS's answer
     form.dataset.workflowSubmit = 'fss';
@@ -269,6 +394,14 @@ export function registerWorkflowForm(form, formDef) {
  */
 export function sheetSubmissionBody(form, payload) {
   const data = { ...payload };
+  // radio and checkbox groups name their inputs `{group id}_{group name}`: send the group's name
+  form.querySelectorAll('fieldset[name]').forEach((group) => {
+    const key = `${group.id}_${group.name}`;
+    if (group.name && Object.hasOwn(data, key)) {
+      data[group.name] = data[key];
+      delete data[key];
+    }
+  });
   const parts = [];
   [...form.elements].filter((el) => el.type === 'file' && el.name && !el.disabled).forEach((input) => {
     const files = [...(sheetFiles.get(input) || input.files || [])];

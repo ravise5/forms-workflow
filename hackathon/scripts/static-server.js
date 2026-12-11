@@ -18,6 +18,7 @@ import {
   dirname, extname, join, normalize, resolve, sep,
 } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
+import { deliverSheet } from '../lib/sheets.js';
 import {
   bindHost, createLogger, HACKATHON_DIR, loadEnv, readBody, REPO_ROOT, sendJson,
 } from '../lib/node.js';
@@ -167,7 +168,7 @@ function localize(html, file, urls) {
 }
 
 const handler = (listenPort) => async (req, res) => {
-  const { pathname } = new URL(req.url, 'http://localhost');
+  const { pathname, searchParams } = new URL(req.url, 'http://localhost');
   const urls = urlsFor(listenPort);
   try {
     if (pathname === '/') {
@@ -187,6 +188,11 @@ const handler = (listenPort) => async (req, res) => {
     const headers = { 'content-type': TYPES[extname(file)], 'cache-control': 'no-store' };
     if (file.endsWith('.html') && (file.includes(`${sep}hackathon${sep}demo${sep}`) || file.includes(`${sep}tools${sep}`))) {
       res.writeHead(200, headers).end(localize(await readFile(file, 'utf8'), file, urls));
+      return;
+    }
+    if (file.endsWith('.json')) {
+      const { status, body } = deliverSheet(await readFile(file, 'utf8'), searchParams.getAll('sheet'));
+      res.writeHead(status, headers).end(body);
       return;
     }
     res.writeHead(200, headers);

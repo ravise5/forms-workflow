@@ -590,6 +590,14 @@ main .form form[data-workflow-state="submitted"] {
     display: none;
 }
 
+/* workflow submit: this browser uses local test endpoints (?workflow-env=) */
+main .form .workflow-env {
+    margin: 0 0 1rem;
+    padding: 0.5rem 0.75rem;
+    border: 1px dashed currentcolor;
+    font-size: var(--body-font-size-xs, 0.875rem);
+}
+
 main .form .workflow-status {
     --workflow-status-done-color: #0f5132;
     --workflow-status-current-color: var(--button-primary-color);

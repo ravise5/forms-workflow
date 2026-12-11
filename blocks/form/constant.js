@@ -85,6 +85,19 @@ export const WORKFLOW_ACTION_TYPE = 'workflow';
 // `submissions/{id}/status` and `resume/{token}` are resolved against this base.
 export const WORKFLOW_GATEWAY_URL = 'https://forms.adobe.com/adobe/forms/af/';
 
+// The workflow API behind the Forms edge: status and review-link prefill of workflow forms that
+// submit like any Forms Submission Service form (the default).
+export const WORKFLOW_API_URL = 'https://forms.adobe.com/adobe/forms/af/workflow/';
+
+// Until the Forms Submission Service routes `workflow` submissions, this branch's workflow forms
+// and the Form Automations app use the project's own deployment (Forms dev account): the
+// forms-workflow-collector and forms-workflow-api Function URLs. Empty: the forms.adobe.com
+// defaults above.
+export const WORKFLOW_CLOUD = {
+  collector: '',
+  api: '',
+};
+
 let workflowGatewayUrl = '';
 
 /**

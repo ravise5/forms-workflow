@@ -176,8 +176,8 @@ export function demoAutomation({ reviewFormUrl, now = new Date() }) {
     name: 'Report a car claim: triage, fraud check, adjuster review (pre-configured)',
     prompt: null,
     form: { path: '/forms/claim', title: 'Report a car claim', fields },
-    // the DA claim form, and the same form as a DA sheet (npm run da:seed -- --sheet)
-    forms: ['/forms/claim', '/forms/claim-sheet'],
+    // the DA claim form (/forms/claim.json, the sheet /forms/claim links, is the same form)
+    forms: ['/forms/claim'],
     status: 'draft',
     enabled: false,
     definition,
@@ -450,14 +450,13 @@ async function main() {
   })();
 
   const token = process.env.ADMIN_DEV_TOKEN ? `#token=${process.env.ADMIN_DEV_TOKEN}` : '';
-  const fss = `?workflow-submit=fss&workflow-collector=http://localhost:${PORTS.edge}/adobe/forms/af/&gateway=${api}/adobe/forms/af/`;
   process.stdout.write(`
   Local + dev AWS ready (Forms dev account, ${region}; site ${site})
     App, local mode:            http://localhost:${PORTS.web}/tools/form-automations.html${token}
     App in Experience Workspace: https://da.live/app/${site}/tools/form-automations?ref=local
                                 ${ewApp ? `(localhost:${PORTS.ewApp} serves the app, pointed at this API)` : `(localhost:${PORTS.ewApp} is taken, e.g. by npm start: in the app, Platform ▾ › Gateway › Change to ${api}/adobe/forms/af/)`}
-    Claim form (Maya, Chrome):  https://${formHost}/forms/claim
-                                (after npm run da:seed -- --site ${site} --mode fss; or add ${fss})
+    Claim form (Maya, Chrome):  https://${formHost}/forms/claim?workflow-env=local
+                                (switches this browser to this stack, once; ?workflow-env=prod switches back)
     Mock inbox (Ana):           ${mocks}/
     Workflow API:               ${api}/adobe/forms/af/
     Local edge (FSS submit):    http://localhost:${PORTS.edge}${SUBMIT}/{base64 form path}

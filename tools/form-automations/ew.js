@@ -2,6 +2,9 @@
  * Experience Workspace helpers: where the workflow gateway is, and forms stored as DA documents.
  */
 
+// the form block's endpoints; WORKFLOW_CLOUD.api is the workflow API of the cloud deployment
+import { WORKFLOW_CLOUD } from '../../blocks/form/constant.js';
+
 // Hackathon: the gateway runs on the developer's machine (`npm start` in hackathon/). In
 // production this would be the Forms Submission Service.
 export const LOCAL_GATEWAY = 'http://localhost:8787/adobe/forms/af/';
@@ -34,12 +37,16 @@ export function checkGatewayUrl(value, { typed = false, trusted = false } = {}) 
 
 /**
  * The gateway base URL: ?gateway= (loopback only; da.live passes its own query to the app), the
- * URL the user saved on the "gateway unreachable" screen, the `workflow-gateway` meta tag (added by
- * the local dev server), then the local default.
+ * URL the user saved on the "gateway unreachable" screen (or in Platform › Gateway), the
+ * `workflow-gateway` meta tag (added by the local dev server), the cloud deployment's workflow API
+ * (WORKFLOW_CLOUD, when configured), then the local default.
  */
-export function resolveGateway({ query, meta, saved } = {}) {
+export function resolveGateway({
+  query, meta, saved, cloud = WORKFLOW_CLOUD.api,
+} = {}) {
   return checkGatewayUrl(query) || checkGatewayUrl(saved, { typed: true })
-    || checkGatewayUrl(meta, { trusted: true }) || LOCAL_GATEWAY;
+    || checkGatewayUrl(meta, { trusted: true }) || checkGatewayUrl(cloud, { trusted: true })
+    || LOCAL_GATEWAY;
 }
 
 /** An adaptive form definition, not a DA sheet or other JSON. */
@@ -122,6 +129,8 @@ export function pagesRef(hostname, meta) {
  */
 export const FORM_SHEET = 'default';
 export const WORKFLOW_SHEET = 'submit-action-workflow';
+// optional: renames the status tracker's steps (Step | Label), read by the form block
+export const LABELS_SHEET = 'workflow-labels';
 
 const SHEET_FIELD_TYPES = {
   text: 'text-input',
@@ -172,8 +181,10 @@ export function readSheetForm(json) {
     }));
   const submit = rows.find((row) => rowType(row) === 'submit');
   const workflow = json[':type'] === 'multi-sheet' ? json[WORKFLOW_SHEET]?.data?.[0] : null;
+  const title = rows.find((row) => row?.Name === 'title' && ['plain-text', 'plaintext'].includes(rowType(row)));
   return {
     tab,
+    title: title?.Value || title?.Label || null,
     fields,
     action: submit?.Action || '',
     automationId: String(workflow?.AutomationId ?? '').trim() || null,
@@ -188,7 +199,7 @@ export function readSheetForm(json) {
  * @param {Object} json - The sheet's DA source
  * @param {string} automationId
  * @param {Object} options
- * @param {string} options.action - The workbook's URL, for a submit row without an Action
+ * @param {string} options.action - The workbook's path, for a submit row without an Action
  * @returns {Object} the new DA source (multi-sheet)
  * @throws {Error} for a sheet that isn't a form, or one that submits to another spreadsheet
  */
@@ -225,4 +236,24 @@ export function writeSheetWorkflow(json, automationId, { action }) {
   };
   if (!workbook[':names'].includes(WORKFLOW_SHEET)) workbook[':names'] = [...workbook[':names'], WORKFLOW_SHEET];
   return workbook;
+}
+
+/**
+ * The sheet a DA document's form block links to (the recommended way to place a sheet form on a
+ * page): its path, when the link is relative or on the site's aem.page|live hosts; else null.
+ * @param {string} html - The document's DA source
+ * @param {Object} [site] - {org, repo}
+ */
+export function readFormLink(html, { org, repo } = {}) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const href = doc.querySelector('.form a[href]')?.getAttribute('href');
+  if (!href) return null;
+  try {
+    const url = new URL(href, 'https://site.invalid');
+    const ownHost = new RegExp(`^[a-z0-9-]+--${repo}--${org}\\.aem\\.(page|live)$`, 'i');
+    if (url.hostname !== 'site.invalid' && !(org && repo && ownHost.test(url.hostname))) return null;
+    return url.pathname.endsWith('.json') ? decodeURI(url.pathname) : null;
+  } catch (e) {
+    return null;
+  }
 }

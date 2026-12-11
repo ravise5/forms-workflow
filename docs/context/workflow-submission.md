@@ -9,15 +9,19 @@ Code: `blocks/form/workflow.js`, loaded on demand by `form.js` for workflow form
 sheet forms whose submit configuration is in their own workbook, to look for it).
 Supported for adaptive (JSON) forms and for document-based (sheet) forms in DA.
 
-DA sheet forms: when the sheet's submit row has an `Action` that isn't a SharePoint or Google
-spreadsheet, `setupForm()` reads `{form}.json?sheet=submit-action-workflow`
-(`readSheetWorkflowConfig`). A row there (`Id | AutomationId`, or `ResumeOnly`) becomes
+DA sheet forms (recommended: a page whose form block only links the published sheet, e.g.
+`/forms/claim.json`): when the sheet's submit row has an `Action` that isn't a SharePoint or Google
+spreadsheet, `setupForm()` reads `{form}.json?sheet=submit-action-workflow&sheet=workflow-labels`
+(`readSheetWorkflowConfig`; the optional `workflow-labels` tab, `Step | Label`, sets
+`statusLabels`). A row there (`Id | AutomationId`, or `ResumeOnly`) becomes
 `fd:submit: {actionName: 'workflow', workflow}` on the sheet's definition, which then follows the
 flow below.
 - `submit.js` posts sheet workflow forms multipart (`sheetSubmissionBody`): `data` holds the
   fields, each file field as `[{name, size, mediaType}]` with the files the file component
   reported, plus one part per file named `/{field}/{fileName}`.
 - Resume prefill sets the rows' `Value` by name; in FSS mode a hidden `resumeToken` row is added.
+- Radio and checkbox groups are sent under the group's name (their inputs are named
+  `{id}_{name}`).
 - The form path FSS sees is the sheet's `.json` path.
 
 ## Configuration
@@ -41,18 +45,27 @@ In the form definition (publicly readable, so never put secrets or webhook URLs 
 - `resumeOnly`: the form can only be opened from a resume link (e.g. a review form).
 - `statusLabels`: overrides for `received`, `processing`, `review`, `completed`, `rejected`.
 
-Gateway base URL, first match wins: `setWorkflowGatewayUrl()` (constant.js), `?gateway=` on the
-page (loopback URLs only, for local development, so a link can't send submissions elsewhere), the
-`workflow-gateway` page metadata, `WORKFLOW_GATEWAY_URL` (`https://forms.adobe.com/adobe/forms/af/`).
+Endpoints, without page configuration (`getSubmitMode`, `getCollectorUrl`, `getGatewayUrl`):
 
-Submit mode, page metadata `workflow-submit` (or `?workflow-submit=` for local testing):
+- Default: FSS mode, submitting to `https://forms.adobe.com/adobe/forms/af/submit/{base64 path}`,
+  with status and review prefill from the workflow API, `WORKFLOW_API_URL`
+  (`https://forms.adobe.com/adobe/forms/af/workflow/`). While `WORKFLOW_CLOUD` (constant.js)
+  names the project's own collector and API (Function URLs), those are the default instead.
+- Browser switch (`getWorkflowEnv`): opening a form page with `?workflow-env=local` (FSS mode;
+  collector `:3100`, API `:3103` of `npm run local:aws`), `gateway` (the laptop gateway `:8787`)
+  or `cloud` stores it in localStorage (`aem-forms-workflow-env`). `prod` removes it. Only
+  loopback URLs are stored or accepted; a loopback `?workflow-collector=` / `?gateway=` changes a
+  port. A switched form (other than cloud) shows a `.workflow-env` "Test mode" note.
+- Overrides, first match wins: `setWorkflowGatewayUrl()`; loopback query parameters
+  (`?workflow-submit=`, `?workflow-collector=`, `?gateway=`); the browser switch; page metadata
+  `workflow-submit`, `workflow-collector`, `workflow-gateway` (e.g. a bulk metadata sheet). A
+  page that names a gateway but no mode is in gateway mode (the laptop demo pages).
 
-- `gateway` (default): the gateway contract below.
-- `fss`: like any Forms Submission Service form. The action is
-  `{collector}submit/{btoa(formPath)}`, with the collector URL from `?workflow-collector=` (loopback
-  only), else the `workflow-collector` metadata, else `WORKFLOW_GATEWAY_URL`. The gateway URL above
-  is then the workflow API, used for status and review prefill. Local setup: `npm run local:aws` in
+The modes:
+- `fss`: the action is `{collector}submit/{btoa(formPath)}`. The gateway URL above is then the
+  workflow API, used for status and review prefill. Local setup: `npm run local:aws` in
   `hackathon/`.
+- `gateway`: the gateway contract below.
 
 Forms can also be stored in DA as documents whose `form` block holds the form JSON as code
 (`<pre><code>`); the block renders it like a Universal Editor embed. The Form Automations app reads
@@ -62,8 +75,10 @@ and updates them (`tools/form-automations/ew.js`); see `hackathon/README.md`.
 
 1. `setupForm()` (form.js) sees `actionName: workflow` (outside edit mode) and calls
    `prepareWorkflowSubmission()` before the model is created:
-   - New submission: action = `{gateway}submit/{btoa(formPath)}?automationId={id}`. `formPath` is
-     resolved like other submission-service actions.
+   - New submission: action = `{collector}submit/{btoa(formPath)}` (FSS mode, the default; FSS
+     reads the automation from the form) or `{gateway}submit/{btoa(formPath)}?automationId={id}`
+     (gateway mode). `formPath` is resolved like other submission-service actions; for a sheet
+     linked from a page, it's the sheet's path.
    - Resume mode (`?resume=<token>` on the page): `GET {gateway}resume/{token}` returns
      `{submissionId, data}`; `data` is merged into `formDef.data` so the model imports it, and the
      action becomes `{gateway}submit/{btoa(formPath)}?resume={token}`.

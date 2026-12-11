@@ -5,12 +5,13 @@
  *  - Local mode: the dev server's /dev-content API, a subset of the DA admin API.
  *  - Experience Workspace: the DA admin API (https://admin.da.live/list|source/{org}/{site}/…)
  *    with the user's IMS token, then a preview through https://admin.hlx.page. Forms are DA
- *    documents with the form JSON embedded in the form block (ew.js), under /forms, or DA
- *    sheets (a form tab plus a `submit-action-workflow` tab). Tested against a stand-in for DA
- *    (scripts/fake-da.js); UE forms live in AEM instead.
+ *    sheets (a form tab plus a `submit-action-workflow` tab), usually placed on a page whose form
+ *    block links the sheet, or documents with the form JSON embedded in the form block (ew.js),
+ *    under /forms. Tested against a stand-in for DA (scripts/fake-da.js); UE forms live in AEM
+ *    instead.
  */
 import {
-  isFormDefinition, pagesRef, readFormDocument, readSheetForm, writeFormDocument,
+  isFormDefinition, pagesRef, readFormDocument, readFormLink, readSheetForm, writeFormDocument,
   writeSheetWorkflow,
 } from './ew.js';
 
@@ -150,7 +151,7 @@ function describeForm(path, definition, pageUrl) {
 function describeSheetForm(path, sheet, pageUrl) {
   return {
     path,
-    title: path.split('/').pop().replace(/\.json$/, ''),
+    title: sheet.title || path.split('/').pop().replace(/\.json$/, ''),
     fields: sheet.fields,
     actionName: sheet.automationId || sheet.resumeOnly ? 'workflow' : null,
     automationId: sheet.automationId,
@@ -221,27 +222,28 @@ export function createContent({
     return definition;
   }
 
-  /** A form, from its source: an adaptive form (document or JSON), or a DA sheet form. */
-  function describe(path, source, pages = []) {
-    const sheet = !isDocument(path) && !isFormDefinition(source) ? readSheetForm(source) : null;
-    if (sheet) {
-      // the page showing a sheet form is a document with a form block linking to it; the app
-      // finds `{name}-page` next to it (npm run da:seed's convention)
-      const page = path.replace(/\.json$/, '-page');
-      return describeSheetForm(path, sheet, pages.includes(`${page}.html`) ? pageUrl(page) : null);
-    }
+  const sheetOf = (path, source) => (!isDocument(path) && !isFormDefinition(source)
+    ? readSheetForm(source) : null);
+
+  /**
+   * A form, from its source: a DA sheet form (shown on the page that links it), or an adaptive
+   * form (a document with the JSON inline, or a JSON file).
+   */
+  function describe(path, source, page = null) {
+    const sheet = sheetOf(path, source);
+    if (sheet) return describeSheetForm(path, sheet, page ? pageUrl(page) : null);
     return describeForm(path, definitionOf(path, source), pageUrl(path));
   }
 
-  /** Previews a DA page so the site serves the change (DA sites need both headers). */
-  async function preview(path) {
-    const url = `${aemAdmin}/preview/${context.org}/${context.repo}/main${path.replace(/\.html$/, '')}`;
+  /** Previews (`preview`) or publishes (`live`) a DA path; DA sites need both headers. */
+  async function aem(action, path) {
+    const url = `${aemAdmin}/${action}/${context.org}/${context.repo}/main${path.replace(/\.html$/, '')}`;
     const response = await fetch(url, {
       method: 'POST',
       headers: { ...auth(), 'x-content-source-authorization': `Bearer ${getToken()}` },
       referrerPolicy: 'unsafe-url',
     });
-    if (!response.ok) throw new ApiError(response.status, { message: `Preview failed (HTTP ${response.status})` });
+    if (!response.ok) throw new ApiError(response.status, { message: `${action === 'live' ? 'Publishing' : 'Preview'} failed (HTTP ${response.status})` });
   }
 
   return {
@@ -250,26 +252,46 @@ export function createContent({
     async listForms() {
       const response = await fetch(`${base}/list${site}${folder}`, { headers: auth() });
       if (!response.ok) throw new ApiError(response.status, { message: `Couldn't list forms in ${folder} (HTTP ${response.status})` });
-      // DA lowercases paths; documents (.html) hold forms in a form block, .json files are forms
+      // DA lowercases paths; documents (.html) hold a form block, .json files are sheets or forms
       const items = (await response.json()).filter((item) => item.ext === 'json' || (!local && item.ext === 'html'));
-      const pages = items.filter((item) => item.ext === 'html').map((item) => item.path.slice(site.length));
-      const forms = await Promise.all(items.map(async (item) => {
-        const path = item.path.slice(site.length);
+      const paths = items.map((item) => item.path.slice(site.length));
+      const fromFolder = await Promise.all(paths.map((path) => read(path).catch(() => null)));
+      const sources = new Map(paths.map((path, index) => [path, fromFolder[index]]));
+      // pages whose form block links a sheet: the sheet is the form, the page shows it
+      const pageOf = new Map();
+      sources.forEach((source, path) => {
+        const linked = isDocument(path) && source ? readFormLink(source, context) : null;
+        if (linked && !pageOf.has(linked)) pageOf.set(linked, path);
+      });
+      const elsewhere = [...pageOf.keys()].filter((path) => !sources.has(path));
+      const outside = await Promise.all(elsewhere.map((path) => read(path).catch(() => null)));
+      elsewhere.forEach((path, index) => sources.set(path, outside[index]));
+      const forms = [...sources].map(([path, source]) => {
         try {
-          return describe(path, await read(path), pages);
+          return source && (!isDocument(path) || readFormDocument(source))
+            ? describe(path, source, pageOf.get(path)) : null;
         } catch (e) {
           // a page without a form, or a sheet that isn't a form: nothing the app can automate
           return null;
         }
-      }));
+      });
       return forms.filter(Boolean);
     },
     async getForm(path) {
-      return describe(path, await read(path));
+      const source = await read(path);
+      let page = null;
+      if (sheetOf(path, source)) {
+        // the page next to the sheet, when it links it (npm run da:seed's layout)
+        const candidate = path.replace(/\.json$/, '.html');
+        const html = await read(candidate).catch(() => null);
+        page = html && readFormLink(html, context) === path ? candidate : null;
+      }
+      return describe(path, source, page);
     },
     /**
      * Sets the form's automation: fd:submit.workflow.automationId, or a sheet form's
-     * `submit-action-workflow` tab. In DA, also previews the page (or the sheet).
+     * `submit-action-workflow` tab. In DA, also previews the page, or previews and publishes the
+     * sheet (pages link the published sheet).
      */
     async bindAutomation(path, automationId) {
       const source = await read(path);
@@ -279,7 +301,7 @@ export function createContent({
       if (sheet) {
         let workbook;
         try {
-          workbook = writeSheetWorkflow(source, automationId, { action: pageUrl(path) });
+          workbook = writeSheetWorkflow(source, automationId, { action: path });
         } catch (e) {
           throw new ApiError(422, { message: e.message });
         }
@@ -294,10 +316,14 @@ export function createContent({
       if (!response.ok) throw new ApiError(response.status, { message: `Couldn't update the form (HTTP ${response.status})` });
       if (local) return { note: 'The local form now uses this automation.' };
       try {
-        await preview(path);
-        return { note: 'Saved in DA and previewed. Publish the page when it\'s ready for everyone.' };
+        await aem('preview', path);
+        if (sheet) await aem('live', path);
+        return {
+          note: sheet ? 'Saved in DA, previewed and published: the form submits to this automation on aem.page and aem.live.'
+            : 'Saved in DA and previewed. Publish the page when it\'s ready for everyone.',
+        };
       } catch (e) {
-        return { note: `Saved in DA, but the preview failed (${e.message}). Preview the page from DA.` };
+        return { note: `Saved in DA, but ${e.message}. ${sheet ? 'Preview and publish the sheet' : 'Preview the page'} from DA.` };
       }
     },
   };

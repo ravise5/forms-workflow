@@ -2,26 +2,31 @@
  * Browser smoke test of the Form Automations app inside Experience Workspace, against local
  * stand-ins for da.live, the DA admin API, admin.hlx.page and IMS (scripts/fake-da.js). The app
  * is served on EW_APP_PORT, as `?ref=local` loads it, and framed from another origin.
- *   1. `npm run da:seed`'s seed() creates the claim and review forms as DA documents and previews them.
+ *   1. `npm run da:seed`'s seed() creates the claim and review forms as DA sheets (previewed and
+ *      published) and pages whose form block links them.
  *   2. The app loads in the frame: SDK context and IMS token, the gateway accepts the token
  *      (client darkalley, profile from IMS, adobe.com), the header shows the site.
- *   3. The wizard lists the DA forms; activating an automation writes its id into the claim
- *      document's form block and previews the page; the gateway accepts the DA form's submissions;
- *      the form block renders the document as aem.page delivers it.
+ *   3. The wizard lists the DA forms (sheets, and an older document with the JSON inline);
+ *      activating writes the claim sheet's submit-action-workflow tab and publishes it, or the
+ *      inline JSON; the gateway accepts the sheet form's submissions; the form block renders the
+ *      linking page as aem.page delivers it, switched with ?workflow-env=gateway.
  *   4. Unreachable gateway: the app asks for its URL. Rejected sign-in: the app shows the
  *      gateway's reasons, and the admin token can be used instead.
  * Usage: npm run smoke:ew [-- --headed]
  */
 import assert from 'node:assert/strict';
 import {
-  mkdirSync, mkdtempSync, rmSync, writeFileSync,
+  mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 // resolved from the repository root's devDependencies
 // eslint-disable-next-line import/no-extraneous-dependencies
 import { chromium } from '@playwright/test';
+// eslint-disable-next-line import/no-relative-packages
+import { formDocument } from '../../tools/form-automations/ew.js';
 import { DEMO_PROMPT } from '../gateway/generator/demo.js';
+import { HACKATHON_DIR } from '../lib/node.js';
 import { seed } from './da-seed.js';
 import { startServices, stopServices, waitForServices } from './dev.js';
 import { fakeImsToken, startFakeDa } from './fake-da.js';
@@ -59,30 +64,30 @@ const appUrl = (query = '') => `http://127.0.0.1:${fakePort}/app/${ORG}/${SITE}/
 
 async function seedForms(da) {
   const results = await seed({
-    org: ORG, site: SITE, token: RAJ, ref: 'agentic-forms', gateway: `${gatewayApi}/`, daAdmin: fake, aemAdmin: fake, sheet: true,
+    org: ORG, site: SITE, token: RAJ, ref: 'agentic-forms', daAdmin: fake, aemAdmin: fake,
   });
-  assert.deepEqual(results.map((r) => [r.path, r.created, r.previewed]), [
-    ['/forms/claim', true, true], ['/forms/review', true, true],
-    ['/forms/claim-sheet.json', true, true], ['/forms/claim-sheet-page', true, true],
+  assert.deepEqual(results.map((r) => [r.path, r.created, r.previewed, r.published]), [
+    ['/forms/claim.json', true, true, true], ['/forms/claim', true, true, undefined],
+    ['/forms/review.json', true, true, true], ['/forms/review', true, true, undefined],
   ]);
-  assert.equal(results[0].url, `https://agentic-forms--${SITE}--${ORG}.aem.page/forms/claim`);
-  const claim = da.documents.get(`/${ORG}/${SITE}/forms/claim.html`);
-  assert.match(claim.text, /<div class="form"><div><div><pre><code>\{"id":/);
-  assert.match(claim.text, new RegExp(`<p>workflow-gateway</p></div><div><p>${gatewayApi}/</p>`));
-  assert.equal(claim.type, 'text/html');
+  assert.equal(results[1].url, `https://agentic-forms--${SITE}--${ORG}.aem.page/forms/claim`);
+  const page = da.documents.get(`/${ORG}/${SITE}/forms/claim.html`);
+  assert.match(page.text, /<div class="form"><div><div><a href="\/forms\/claim.json">/);
+  assert.doesNotMatch(page.text, /metadata|<code>/, 'the page only links the sheet');
+  assert.deepEqual(JSON.parse(da.documents.get(`/${ORG}/${SITE}/forms/claim.json`).text)[':names'], ['default', 'submit-action-workflow', 'workflow-labels']);
+  assert.deepEqual(da.published.map((p) => p.path), [`/${ORG}/${SITE}/main/forms/claim.json`, `/${ORG}/${SITE}/main/forms/review.json`]);
   const again = await seed({
-    org: ORG, site: SITE, token: RAJ, gateway: `${gatewayApi}/`, daAdmin: fake, aemAdmin: fake, sheet: true,
+    org: ORG, site: SITE, token: RAJ, daAdmin: fake, aemAdmin: fake,
   });
-  assert.equal(again.some((r) => r.created), false, 'existing documents are kept');
-  // a sheet in the same folder is not a form
-  da.documents.set(`/${ORG}/${SITE}/forms/placeholders.json`, {
-    text: JSON.stringify({
-      ':type': 'sheet', total: 1, offset: 0, limit: 1, data: [{ Key: 'a', Text: 'b' }],
-    }),
-    type: 'application/json',
-    lastModified: Date.now(),
-  });
-  log('da:seed created /forms/claim and /forms/review as DA documents (form block with the form JSON, workflow-gateway metadata), the claim form as a DA sheet with its page, and previewed them');
+  assert.equal(again.some((r) => r.created), false, 'existing sheets and pages are kept');
+  const put = (path, text, type) => da.documents.set(`/${ORG}/${SITE}${path}`, { text, type, lastModified: Date.now() });
+  // a sheet in the same folder that isn't a form, and an older document with the form JSON inline
+  put('/forms/placeholders.json', JSON.stringify({
+    ':type': 'sheet', total: 1, offset: 0, limit: 1, data: [{ Key: 'a', Text: 'b' }],
+  }), 'application/json');
+  const legacy = JSON.parse(readFileSync(join(HACKATHON_DIR, 'demo', 'forms', 'claim.json'), 'utf8'));
+  put('/forms/legacy-claim.html', formDocument({ ...legacy, title: 'Legacy claim (inline JSON)' }, { title: 'Legacy claim' }), 'text/html');
+  log('da:seed created /forms/claim and /forms/review as DA sheets (published) and pages whose form block only links them, without metadata');
 }
 
 async function signedIn(page) {
@@ -95,15 +100,10 @@ async function signedIn(page) {
   return frame;
 }
 
-async function activate(frame, da) {
+/** The wizard on a form, from Generate to Activate; returns the automation id. */
+async function generateAndActivate(frame, formPath) {
   await frame.locator('text=New automation').click();
-  await frame.locator('[data-form="/forms/claim.html"]').waitFor();
-  assert.match(await frame.locator('.fa-lead').first().textContent(), new RegExp(`DA: ${ORG}/${SITE}/forms`));
-  assert.equal(await frame.locator('[data-form="/forms/review.html"] .fa-badge').textContent(), 'Review form');
-  assert.equal(await frame.locator('[data-form="/forms/placeholders.json"]').count(), 0, 'DA sheets that aren\'t forms are not listed');
-  assert.equal(await frame.locator('[data-form="/forms/claim-sheet.json"] .fa-badge').textContent(), 'Sheet');
-  assert.match(await frame.locator('[data-form="/forms/claim-sheet.json"]').textContent(), /Full name.*Photos of the damage.*workflow \(auto_claims_fnol\)/s);
-  await frame.locator('[data-form="/forms/claim.html"] .fa-button-primary').click();
+  await frame.locator(`[data-form="${formPath}"] .fa-button-primary`).click();
   await frame.locator('.fa-prompt-input').fill(DEMO_PROMPT);
   await frame.locator('.fa-wizard-body select >> nth=0').selectOption('template');
   await frame.locator('text=Generate workflow').click();
@@ -115,69 +115,78 @@ async function activate(frame, da) {
   await frame.locator('text=Skip to activate').click();
   await frame.locator('.fa-wizard-body .fa-button-primary').click();
   await frame.locator('[data-state="activated"]').waitFor();
-  assert.match(await frame.locator('[data-state="activated"]').textContent(), /Saved in DA and previewed/);
-  assert.equal(await frame.locator('[data-state="activated"] a:text-is("Open the form")').getAttribute('href'), `https://agentic-forms--${SITE}--${ORG}.aem.page/forms/claim`);
-  const automationId = (await frame.locator('[data-state="activated"] a[href^="#automations/"]').getAttribute('href')).split('/')[1];
-  const claim = da.documents.get(`/${ORG}/${SITE}/forms/claim.html`).text;
-  assert.match(claim, new RegExp(`"automationId":"${automationId}"`));
-  assert.match(claim, /<p>workflow-gateway<\/p>/, 'the rest of the document is kept');
-  assert.deepEqual(da.previews.at(-1), { path: `/${ORG}/${SITE}/main/forms/claim`, contentSource: true });
-  log(`activated: the DA claim document now submits to ${automationId}, and the page was previewed`);
+  return (await frame.locator('[data-state="activated"] a[href^="#automations/"]').getAttribute('href')).split('/')[1];
+}
 
-  const response = await fetch(`${gatewayApi}/submit/${btoa('/forms/claim')}?automationId=${automationId}`, {
+async function activate(frame, da) {
+  await frame.locator('text=New automation').click();
+  await frame.locator('[data-form="/forms/claim.json"]').waitFor();
+  assert.match(await frame.locator('.fa-lead').first().textContent(), new RegExp(`DA: ${ORG}/${SITE}/forms`));
+  assert.equal(await frame.locator('[data-form="/forms/claim.json"] h3').textContent(), 'Report a car claim');
+  assert.equal(await frame.locator('[data-form="/forms/claim.json"] .fa-badge').textContent(), 'Sheet');
+  assert.match(await frame.locator('[data-form="/forms/claim.json"]').textContent(), /Full name.*Photos of the damage.*workflow \(auto_claims_fnol\)/s);
+  assert.deepEqual(await frame.locator('[data-form="/forms/review.json"] .fa-badge').allTextContents(), ['Sheet', 'Review form']);
+  assert.equal(await frame.locator('[data-form="/forms/claim.html"]').count(), 0, 'a page that links a sheet is not a form of its own');
+  assert.equal(await frame.locator('[data-form="/forms/legacy-claim.html"]').count(), 1, 'documents with the form JSON inline are still listed');
+  assert.equal(await frame.locator('[data-form="/forms/placeholders.json"]').count(), 0, 'DA sheets that aren\'t forms are not listed');
+  await frame.locator('a[href="#automations"]').first().click();
+
+  const automationId = await generateAndActivate(frame, '/forms/claim.json');
+  assert.match(await frame.locator('[data-state="activated"]').textContent(), /previewed and published/);
+  assert.equal(await frame.locator('[data-state="activated"] a:text-is("Open the form")').getAttribute('href'), `https://agentic-forms--${SITE}--${ORG}.aem.page/forms/claim`);
+  const workbook = JSON.parse(da.documents.get(`/${ORG}/${SITE}/forms/claim.json`).text);
+  assert.deepEqual(workbook['submit-action-workflow'].data, [{ Id: '1', AutomationId: automationId }]);
+  assert.deepEqual(workbook[':names'], ['default', 'submit-action-workflow', 'workflow-labels'], 'the other tabs are kept');
+  assert.deepEqual(da.previews.at(-1), { path: `/${ORG}/${SITE}/main/forms/claim.json`, contentSource: true });
+  assert.deepEqual(da.published.at(-1), { path: `/${ORG}/${SITE}/main/forms/claim.json`, contentSource: true });
+  log(`activated: the DA claim sheet's submit-action-workflow tab names ${automationId}; the sheet was previewed and published`);
+
+  const response = await fetch(`${gatewayApi}/submit/${btoa('/forms/claim.json')}?automationId=${automationId}`, {
     method: 'POST', headers: { origin: `https://agentic-forms--${SITE}--${ORG}.aem.page` }, body: submission({ incidentDate: today(), ...MAYA }),
   });
   assert.equal(response.status, 201, await response.clone().text());
   assert.equal(response.headers.get('access-control-allow-origin'), `https://agentic-forms--${SITE}--${ORG}.aem.page`);
-  log('the gateway accepts the claim submitted from the DA page /forms/claim on aem.page (CORS allowed)');
+  log('the gateway accepts the claim sheet\'s submissions from aem.page (CORS allowed)');
+  return automationId;
 }
 
-/** The same for the DA sheet form: Activate writes its submit-action-workflow tab. */
-async function activateSheet(frame, da) {
-  await frame.locator('text=New automation').click();
-  await frame.locator('[data-form="/forms/claim-sheet.json"] .fa-button-primary').click();
-  await frame.locator('.fa-prompt-input').fill(DEMO_PROMPT);
-  await frame.locator('.fa-wizard-body select >> nth=0').selectOption('template');
-  await frame.locator('text=Generate workflow').click();
-  await frame.locator('[data-generated-by="template"]').waitFor();
-  await frame.locator('.fa-validation[data-valid="true"]').waitFor();
-  await frame.locator('text=Save draft and continue').click();
-  await frame.locator('[data-list="requirements"]').waitFor();
-  await frame.locator('text=Continue to test').click();
-  await frame.locator('text=Skip to activate').click();
-  await frame.locator('.fa-wizard-body .fa-button-primary').click();
-  await frame.locator('[data-state="activated"]').waitFor();
-  assert.equal(await frame.locator('[data-state="activated"] a:text-is("Open the form")').getAttribute('href'), `https://agentic-forms--${SITE}--${ORG}.aem.page/forms/claim-sheet-page`);
-  const automationId = (await frame.locator('[data-state="activated"] a[href^="#automations/"]').getAttribute('href')).split('/')[1];
-  const workbook = JSON.parse(da.documents.get(`/${ORG}/${SITE}/forms/claim-sheet.json`).text);
-  assert.deepEqual(workbook['submit-action-workflow'].data, [{ Id: '1', AutomationId: automationId }]);
-  assert.deepEqual(workbook[':names'], ['default', 'submit-action-workflow']);
-  assert.equal(workbook.default.data.length, 7, 'the form tab is kept');
-  assert.deepEqual(da.previews.at(-1), { path: `/${ORG}/${SITE}/main/forms/claim-sheet.json`, contentSource: true });
-  log(`activated the DA sheet form: its submit-action-workflow tab names ${automationId}, and the sheet was previewed`);
+/** The older kind of DA form: Activate writes the automation into the inline JSON. */
+async function activateLegacy(frame, da) {
+  const automationId = await generateAndActivate(frame, '/forms/legacy-claim.html');
+  assert.match(await frame.locator('[data-state="activated"]').textContent(), /Saved in DA and previewed/);
+  const legacy = da.documents.get(`/${ORG}/${SITE}/forms/legacy-claim.html`).text;
+  assert.match(legacy, new RegExp(`"automationId":"${automationId}"`));
+  assert.deepEqual(da.previews.at(-1), { path: `/${ORG}/${SITE}/main/forms/legacy-claim`, contentSource: true });
+  log(`activated a DA document with the form JSON inline: its fd:submit names ${automationId}`);
 }
 
 /**
- * The page aem.page delivers for the DA document: the form block's cell with its <pre><code>, and
- * the metadata block as meta tags. Served by the dev server (a content override), it must render.
+ * The claim page as aem.page delivers it (a form block linking the sheet, no metadata), served
+ * with the sheet by the dev server, which delivers its tabs like AEM. This browser is switched to
+ * the laptop gateway with ?workflow-env=gateway (on the test port), and stays switched.
  */
-async function renders(page, da) {
-  const source = da.documents.get(`/${ORG}/${SITE}/forms/claim.html`).text;
-  const block = /<div class="form">.*?<\/code><\/pre><\/div><\/div><\/div>/s.exec(source)[0];
-  const delivered = `<!DOCTYPE html><html><head><title>Report a car claim</title>
-<meta name="workflow-gateway" content="${gatewayApi}/">
-<script src="/scripts/aem.js" type="module"></script><script src="/scripts/scripts.js" type="module"></script>
-<link rel="stylesheet" href="/styles/styles.css"></head>
-<body><header></header><main><div>${block}</div></main><footer></footer></body></html>`;
+async function renders(page, da, automationId) {
   const folder = join(dataDir, 'content', 'hackathon', 'demo', 'forms');
   mkdirSync(folder, { recursive: true });
-  writeFileSync(join(folder, 'da-claim.html'), delivered);
-  await page.goto(`http://localhost:${env.DEMO_WEB_PORT}/hackathon/demo/forms/da-claim.html`);
-  await page.waitForSelector('form[data-submit-type="workflow"] input[name="policyNumber"]');
-  const action = await page.getAttribute('form', 'data-action');
-  assert.ok(action.startsWith(`${gatewayApi}/submit/`), action);
-  assert.match(action, /\?automationId=auto_\w+$/);
-  log('the form block renders the DA document as aem.page delivers it, and submits to the workflow-gateway from its metadata');
+  writeFileSync(join(folder, 'da-claim.json'), da.documents.get(`/${ORG}/${SITE}/forms/claim.json`).text);
+  const sheet = '/hackathon/demo/forms/da-claim.json';
+  writeFileSync(join(folder, 'da-claim.html'), `<!DOCTYPE html><html><head><title>Report a car claim</title>
+<script src="/scripts/aem.js" type="module"></script><script src="/scripts/scripts.js" type="module"></script>
+<link rel="stylesheet" href="/styles/styles.css"></head>
+<body><header></header><main><div><div class="form"><div><div><a href="${sheet}">${sheet}</a></div></div></div></div></main><footer></footer></body></html>`);
+  const url = `http://localhost:${env.DEMO_WEB_PORT}/hackathon/demo/forms/da-claim.html`;
+  const expected = `${gatewayApi}/submit/${btoa(sheet)}?automationId=${automationId}`;
+  await page.goto(`${url}?workflow-env=gateway&gateway=${encodeURIComponent(`${gatewayApi}/`)}`);
+  await page.waitForSelector('form[data-submit-type="workflow"][data-source="sheet"] input[name="policyNumber"]');
+  assert.equal(await page.getAttribute('form', 'data-action'), expected);
+  assert.match(await page.textContent('.workflow-env'), /Test mode/);
+  await page.goto(url);
+  await page.waitForSelector('form[data-submit-type="workflow"][data-workflow-env="gateway"]');
+  assert.equal(await page.getAttribute('form', 'data-action'), expected, 'the browser stays switched');
+  await page.goto(`${url}?workflow-env=prod`);
+  await page.waitForSelector('form[data-submit-type="workflow"]');
+  assert.equal(await page.getAttribute('form', 'data-action'), `https://forms.adobe.com/adobe/forms/af/submit/${btoa(sheet)}`);
+  log('the form block renders the page as aem.page delivers it (a link to the sheet, no metadata): production endpoints by default, the laptop gateway after ?workflow-env=gateway, until ?workflow-env=prod');
 }
 
 async function unreachable(page) {
@@ -225,10 +234,10 @@ try {
   const page = await browser.newPage();
   page.on('pageerror', (e) => errors.push(e.message));
   const frame = await signedIn(page);
-  await activate(frame, da);
+  const automationId = await activate(frame, da);
   // a fresh app: the wizard keeps the last automation's state until reloaded
-  await activateSheet(await signedIn(page), da);
-  await renders(await browser.newPage(), da);
+  await activateLegacy(await signedIn(page), da);
+  await renders(await browser.newPage(), da, automationId);
   await unreachable(await browser.newPage());
   await rejected(await browser.newPage(), env);
   assert.deepEqual(errors, []);

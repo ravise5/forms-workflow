@@ -5,7 +5,7 @@
  *    hands it the SDK message (token, context) over a MessageChannel 750 ms after it loads, as
  *    da-nx's shell does.
  *  - /nx/utils/sdk.js: the DA App SDK's protocol (a promise of the shell's message plus actions).
- *  - /list, /source: DA admin API (admin.da.live); /preview: admin.hlx.page; /ims/profile/v1: IMS.
+ *  - /list, /source: DA admin API (admin.da.live); /preview, /live: admin.hlx.page; /ims/profile/v1: IMS.
  * Users are fake IMS access tokens (JWT-shaped, client darkalley).
  */
 import http from 'node:http';
@@ -75,11 +75,12 @@ async function readUpload(req) {
  * @param {number} options.port
  * @param {number} options.appPort - Where the dev server serves the app (EW_APP_PORT)
  * @param {Object<string, {email, name}>} options.users - by token
- * @returns {Promise<{server, documents: Map, previews: Array, url: string}>}
+ * @returns {Promise<{server, documents: Map, previews: Array, published: Array, url: string}>}
  */
 export async function startFakeDa({ port, appPort, users }) {
   const documents = new Map();
   const previews = [];
+  const published = [];
   const userOf = (req) => users[(req.headers.authorization || '').replace(/^Bearer /, '')];
   const cors = {
     'access-control-allow-origin': '*',
@@ -131,15 +132,15 @@ export async function startFakeDa({ port, appPort, users }) {
         return send(res, existed ? 200 : 201, { source: { contentUrl: `https://content.da.live${path}` } });
       }
     }
-    if (kind === 'preview' && req.method === 'POST') {
+    if ((kind === 'preview' || kind === 'live') && req.method === 'POST') {
       const contentSource = req.headers['x-content-source-authorization'] === req.headers.authorization;
-      previews.push({ path, contentSource });
+      (kind === 'live' ? published : previews).push({ path, contentSource });
       return contentSource ? send(res, 200, { preview: { status: 200 } }) : send(res, 401, '');
     }
     return send(res, 404, '');
   });
   await new Promise((resolve) => { server.listen(port, '127.0.0.1', resolve); });
   return {
-    server, documents, previews, url: `http://localhost:${port}`,
+    server, documents, previews, published, url: `http://localhost:${port}`,
   };
 }

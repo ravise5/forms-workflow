@@ -2,7 +2,7 @@
 import assert from 'assert';
 import {
   checkGatewayUrl, formDocument, isFormDefinition, LOCAL_GATEWAY, pagesRef, readFormDocument,
-  readSheetForm, resolveGateway, writeFormDocument, writeSheetWorkflow,
+  readFormLink, readSheetForm, resolveGateway, writeFormDocument, writeSheetWorkflow,
 } from '../../tools/form-automations/ew.js';
 
 describe('Form Automations in Experience Workspace', () => {
@@ -27,6 +27,16 @@ describe('Form Automations in Experience Workspace', () => {
       assert.equal(checkGatewayUrl('http://t.example.com/', { typed: true }), null);
       assert.equal(checkGatewayUrl('ftp://t.example.com/', { typed: true }), null);
       assert.equal(checkGatewayUrl('not a url'), null);
+    });
+  });
+
+  describe('Cloud deployment', () => {
+    it('uses the cloud workflow API when configured, after a saved or local URL', () => {
+      const cloud = 'https://api.lambda.test/adobe/forms/af/';
+      assert.equal(resolveGateway({ cloud }), cloud);
+      assert.equal(resolveGateway({ cloud, meta: 'http://localhost:3103/adobe/forms/af/' }), 'http://localhost:3103/adobe/forms/af/');
+      assert.equal(resolveGateway({ cloud, saved: 'https://tunnel.test/adobe/forms/af/' }), 'https://tunnel.test/adobe/forms/af/');
+      assert.equal(resolveGateway({ cloud: '' }), LOCAL_GATEWAY);
     });
   });
 
@@ -108,6 +118,23 @@ describe('Form Automations in Experience Workspace', () => {
       assert.equal(readSheetForm(single()).automationId, null);
       const review = workbook({ 'submit-action-workflow': { data: [{ Id: '1', ResumeOnly: 'x' }] } });
       assert.equal(readSheetForm(review).resumeOnly, true);
+    });
+
+    it('takes the title from a plain-text title row', () => {
+      const titled = workbook();
+      titled.default.data.unshift({ Name: 'title', Type: 'plain-text', Value: 'Report a car claim' });
+      assert.equal(readSheetForm(titled).title, 'Report a car claim');
+      assert.equal(readSheetForm(workbook()).title, null);
+    });
+
+    it('finds the sheet a page\'s form block links, on this site only', () => {
+      const page = (href) => `<body><main><div><div class="form"><div><div><a href="${href}">x</a></div></div></div></div></main></body>`;
+      const site = { org: 'org', repo: 'site' };
+      assert.equal(readFormLink(page('/forms/claim.json'), site), '/forms/claim.json');
+      assert.equal(readFormLink(page('https://main--site--org.aem.live/forms/claim.json'), site), '/forms/claim.json');
+      assert.equal(readFormLink(page('https://main--other--org.aem.live/forms/claim.json'), site), null);
+      assert.equal(readFormLink(page('/forms/claim'), site), null, 'not a sheet');
+      assert.equal(readFormLink(formDocument({ adaptiveform: '0.10.0', items: [] }), site), null);
     });
 
     it('is not a form without Name and Type columns', () => {
