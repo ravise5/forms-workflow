@@ -288,6 +288,10 @@ existing resource was changed:
 | S3 | `forms-workflow-attachments-{account}-ap-south-1` | Private, owner-enforced, SSE-S3, objects expire after 7 days |
 | Secrets Manager | `/helix-deploy/vega/forms-workflow-service` | The runtime Lambda's settings (LLM API, base URL, model, key; the test-run key) |
 | Secrets Manager | `/helix-deploy/vega/forms-workflow-api` | The API Lambda's settings (signing secret, test-run key, IMS client and email domains, LLM) |
+| IAM role + policy | `vega-service-role-forms-workflow-consumer` / `vega-service-policy-forms-workflow-consumer` | Trust: Lambda only. [Policy](aws/forms-workflow-service/iam/): its log group, the workflow queue, the three workflow tables, FSS cache read, `uploads/*` read, its settings secret, connection secrets read (2026-12-11) |
+| IAM role + policy | `vega-service-role-forms-workflow-api` / `vega-service-policy-forms-workflow-api` | [Policy](aws/forms-workflow-api/iam/): its log group, the three tables, `attachments/*`, its settings secret, connection secrets read and write, invoking the workflow Lambda (2026-12-11) |
+| IAM role + policy | `vega-service-role-forms-workflow-demo` / `vega-service-policy-forms-workflow-demo` | [Policy](aws/forms-workflow-demo-services/iam/): the two demo functions' log groups and the demo secret (2026-12-11) |
+| IAM role + policy | `vega-service-role-forms-workflow-collector` / `vega-service-policy-forms-workflow-collector` | [Policy](aws/forms-workflow-collector/iam/): its log group, publishing to `form-submission.fifo`, this site's entries in the FSS cache (`dynamodb:LeadingKeys`), this site's `uploads/` keys, its settings secret (2026-12-11) |
 
 **DynamoDB key layout** (implemented by the runtime package's AWS store):
 
@@ -311,27 +315,28 @@ credentials are **one secret per connection** at
 `/helix-deploy/vega/forms-workflow/connections/{org}/{site}/{connectionId}`: the API Lambda writes
 them, the runtime reads them, and IAM is scoped to that prefix.
 
-**Approved, waiting for a KLAM session with IAM permissions** (the current one can't read or
-create roles):
-- IAM roles `vega-service-role-forms-workflow-consumer` and `vega-service-role-forms-workflow-api`,
-  defined in the repository as a trust policy and a permissions policy each
-  ([consumer](aws/forms-workflow-service/iam/), [API](aws/forms-workflow-api/iam/); `ACCOUNT_ID`
-  placeholders), with the commands to create them in each Lambda's README.
-- Then: Lambda `vega--forms-workflow-service` and its SQS event source mapping (batch size 1 to 5,
-  `ReportBatchItemFailures`); Lambda `vega--forms-workflow-api` with a Function URL. Deploys use the
-  dev deploy bucket `helix-deploy-bucket-{account}` (`vega-services` also exists).
-- Not yet requested: the demo services (role `vega-service-role-forms-workflow-demo`, secret
-  `/helix-deploy/vega/forms-workflow-demo` with the mock credentials, functions
-  `forms-workflow-demo-mocks` and `forms-workflow-demo-acme-fraud` with public Function URLs), then
-  `MOCKS_URL` and `ACME_FRAUD_MCP_URL` in the API's secret.
+The roles are defined in the repository (a trust policy and a permissions policy each, `ACCOUNT_ID`
+placeholders); they use no shared policy, unlike the FSS roles' `vega-service-policy-basic`.
+
+**Deploying in phases, each approved before it runs** (decided 2026-12-11):
+1. ~~IAM roles~~ (done).
+2. Demo services: secret `/helix-deploy/vega/forms-workflow-demo` with the mock credentials,
+   functions `forms-workflow-demo-mocks` and `forms-workflow-demo-acme-fraud` with public Function
+   URLs.
+3. Runtime: `vega--forms-workflow-service` and its SQS event source mapping, `vega--forms-workflow-api`
+   with a Function URL, and the project's own collector `vega--forms-workflow-collector` with a
+   Function URL (until the FSS team ships `workflow`). Deploys use the dev deploy bucket
+   `helix-deploy-bucket-{account}`.
+4. Data: the demo's connections pointed at the cloud mocks; `MOCKS_URL` and `ACME_FRAUD_MCP_URL` in
+   the API's secret.
+5. A cloud end-to-end smoke test, then the README's "Run in the cloud".
 
 **Blockers:**
 - New repositories for the runtime and API Lambdas.
 - The FSS team's release of the shared library with the `workflow` submit type (patch handed
   over), and a redeploy of the dev collector with it and the attachments change. Until then only a
   locally run collector with the Verdaccio build delivers submissions to the workflow queue.
-- Short-lived AWS credentials (KLAM) expire every few hours; creating the roles needs a session
-  with IAM permissions.
+- Short-lived AWS credentials (KLAM) expire every few hours.
 
 **Remaining tasks, in order:**
 
@@ -1542,6 +1547,16 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### IAM roles in the Forms dev account (checkpoint, 2026-12-11)
+
+- Created, after approval:
+  - `vega-service-role-forms-workflow-consumer`, `-api`, `-demo` and `-collector`;
+  - one customer-managed policy each, from the repository's JSON;
+  - tags `project=forms-workflow`, `env=dev`.
+- New `aws/forms-workflow-collector/`: the project's own collector's role (limited to this site's
+  FSS cache entries and uploads).
+- Next phases: [deployment status](#aws-deployment-status).
 
 ### Published sheets on pages, no page metadata (checkpoint, 2026-12-11)
 

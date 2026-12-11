@@ -1,0 +1,60 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "Logs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": [
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/vega--forms-workflow-collector",
+        "arn:aws:logs:ap-south-1:ACCOUNT_ID:log-group:/aws/lambda/vega--forms-workflow-collector:*"
+      ]
+    },
+    {
+      "Sid": "PublishSubmissions",
+      "Effect": "Allow",
+      "Action": "sns:Publish",
+      "Resource": "arn:aws:sns:ap-south-1:ACCOUNT_ID:form-submission.fifo"
+    },
+    {
+      "Sid": "SubmitConfigurationCacheOfThisSite",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:DeleteItem"
+      ],
+      "Resource": "arn:aws:dynamodb:ap-south-1:ACCOUNT_ID:table/forms-source-location-cache",
+      "Condition": {
+        "ForAllValues:StringLike": {
+          "dynamodb:LeadingKeys": [
+            "*--forms-workflow--ravise5.aem.page/*",
+            "*--forms-workflow--ravise5.aem.live/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "StoreUploadsOfThisSite",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": [
+        "arn:aws:s3:::forms-workflow-attachments-ACCOUNT_ID-ap-south-1/uploads/*--forms-workflow--ravise5.aem.page/*",
+        "arn:aws:s3:::forms-workflow-attachments-ACCOUNT_ID-ap-south-1/uploads/*--forms-workflow--ravise5.aem.live/*"
+      ]
+    },
+    {
+      "Sid": "ServiceSettings",
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:GetSecretValue",
+        "secretsmanager:DescribeSecret"
+      ],
+      "Resource": "arn:aws:secretsmanager:ap-south-1:ACCOUNT_ID:secret:/helix-deploy/vega/forms-workflow-collector-??????"
+    }
+  ]
+}
