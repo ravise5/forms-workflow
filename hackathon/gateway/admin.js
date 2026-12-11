@@ -45,7 +45,7 @@ import { bindPlaceholder } from './generator/bind.js';
 import { detectServices } from './generator/services.js';
 import { describeTypes } from './connections.js';
 import { describeEngines } from './engines/index.js';
-import { PRESET_IDS, restPresets } from './presets.js';
+import { PRESET_IDS, mockCredentialsIn, restPresets } from './presets.js';
 import {
   HttpError, iso, isPlainObject, json, randomId, randomToken, readJson, requireString, sha256,
 } from './http.js';
@@ -82,19 +82,26 @@ function readUrl(value, field) {
   throw new HttpError(400, 'invalid_body', `${field} must be an http(s) URL`);
 }
 
-/** The local mock REST API offered as a custom REST connector ("Ready to connect"). */
+/**
+ * The mock services' URL for "Ready to connect": MOCKS_URL in the local demo; DEMO_MOCKS_URL in
+ * AWS, where the presets stay the real services and only the customer's systems are mocks.
+ */
+const mocksUrl = (env) => (env.MOCKS_URL || env.DEMO_MOCKS_URL || '').replace(/\/$/, '');
+
+/** The mock REST API offered as a custom REST connector ("Ready to connect"). */
 function mockRestSuggestions(env) {
-  const mocks = (env.MOCKS_URL || '').replace(/\/$/, '');
+  const mocks = mocksUrl(env);
   if (!mocks) return [];
+  const where = mockCredentialsIn(env);
   const base = `${mocks}/policy-admin/v1`;
   return [{
     id: 'acme-policy-admin',
     type: 'rest',
     name: 'Acme Policy Admin',
-    description: 'Acme\'s core policy system. REST only, no MCP server. Local mock API: no AI.',
+    description: 'Acme\'s core policy system. REST only, no MCP server. Mock API: no AI.',
     baseUrl: base,
     auth: { type: 'api_key', in: 'header', name: 'x-api-key' },
-    credentialHint: 'MOCK_POLICY_ADMIN_KEY in hackathon/.env',
+    credentialHint: `MOCK_POLICY_ADMIN_KEY in ${where}`,
     // from the API's docs: paste into "Import from cURL"
     curl: [
       `curl ${base}/policies/{policyNumber} -H 'x-api-key: $MOCK_POLICY_ADMIN_KEY'`,
@@ -104,23 +111,29 @@ function mockRestSuggestions(env) {
   }];
 }
 
-/** Local mock MCP servers that aren't seeded, offered in the app ("Ready to connect"). */
+/**
+ * Mock MCP servers that aren't seeded, offered in the app ("Ready to connect"). The mock Slack,
+ * email and Salesforce servers only in the local demo: in AWS those are real services.
+ */
 function mockMcpSuggestions(env) {
-  const mocks = (env.MOCKS_URL || '').replace(/\/$/, '');
+  const mocks = mocksUrl(env);
   if (!mocks) return [];
+  const where = mockCredentialsIn(env);
   return [
     {
-      id: 'hubspot', name: 'HubSpot', description: 'Contacts in the Acme HubSpot CRM. Local mock MCP server: no AI.', url: `${mocks}/hubspot/mcp`, credentialHint: 'MOCK_HUBSPOT_TOKEN in hackathon/.env',
+      id: 'hubspot', name: 'HubSpot', description: 'Contacts in the Acme HubSpot CRM. Mock MCP server: no AI.', url: `${mocks}/hubspot/mcp`, credentialHint: `MOCK_HUBSPOT_TOKEN in ${where}`,
     },
-    {
-      id: 'slack-mcp', name: 'Slack MCP', description: 'Post messages to Slack channels. Local mock MCP server.', url: `${mocks}/slack/mcp`, credentialHint: 'MOCK_SLACK_WEBHOOK_TOKEN in hackathon/.env',
-    },
-    {
-      id: 'email-mcp', name: 'Email MCP', description: 'Send email. Local mock MCP server.', url: `${mocks}/email/mcp`, credentialHint: 'MOCK_EMAIL_API_KEY in hackathon/.env',
-    },
-    {
-      id: 'salesforce-mcp', name: 'Salesforce MCP', description: 'Create cases and records. Local mock MCP server.', url: `${mocks}/salesforce/mcp`, credentialHint: 'MOCK_SALESFORCE_TOKEN in hackathon/.env',
-    },
+    ...(env.MOCKS_URL ? [
+      {
+        id: 'slack-mcp', name: 'Slack MCP', description: 'Post messages to Slack channels. Mock MCP server.', url: `${mocks}/slack/mcp`, credentialHint: `MOCK_SLACK_WEBHOOK_TOKEN in ${where}`,
+      },
+      {
+        id: 'email-mcp', name: 'Email MCP', description: 'Send email. Mock MCP server.', url: `${mocks}/email/mcp`, credentialHint: `MOCK_EMAIL_API_KEY in ${where}`,
+      },
+      {
+        id: 'salesforce-mcp', name: 'Salesforce MCP', description: 'Create cases and records. Mock MCP server.', url: `${mocks}/salesforce/mcp`, credentialHint: `MOCK_SALESFORCE_TOKEN in ${where}`,
+      },
+    ] : []),
   ].map((s) => ({ ...s, type: 'mcp', auth: { type: 'bearer' } }));
 }
 

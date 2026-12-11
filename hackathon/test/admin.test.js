@@ -913,3 +913,23 @@ test('the connections overview says what each connection is used by, how it is d
   assert.ok(activity.events.some((e) => /3 tools discovered/.test(e.text)));
   assert.equal((await call('GET', 'connections/nope/activity')).status, 404);
 });
+
+test('in AWS, "Ready to connect" offers the customer\'s mock systems while the presets stay real', async () => {
+  const sessionWith = async (env) => {
+    const gateway = await createGateway({
+      config: CONFIG, store: new MemoryStore(), env: { ...ENV, ...env }, fetchImpl: fakeFetch([]), engine: fakeEngine(), llm: null,
+    });
+    const response = await gateway.handle(new Request('https://gw.test/adobe/forms/af/admin/session', { headers: { authorization: 'Bearer dev-token' } }));
+    return (await response.json()).suggestions.connections;
+  };
+  const cloud = await sessionWith({ DEMO_MOCKS_URL: 'https://mocks.test/', MOCK_CREDENTIALS_IN: 'the demo secret' });
+  assert.deepEqual(cloud.map((c) => c.id), ['slack', 'email', 'salesforce', 'acme-policy-admin', 'hubspot']);
+  assert.equal(cloud.find((c) => c.id === 'slack').baseUrl, 'https://slack.com/api');
+  assert.equal(cloud.find((c) => c.id === 'hubspot').url, 'https://mocks.test/hubspot/mcp');
+  assert.equal(cloud.find((c) => c.id === 'acme-policy-admin').credentialHint, 'MOCK_POLICY_ADMIN_KEY in the demo secret');
+
+  const local = await sessionWith({ MOCKS_URL: 'https://mocks.test' });
+  assert.equal(local.find((c) => c.id === 'slack').baseUrl, 'https://mocks.test/slack/api');
+  assert.equal(local.find((c) => c.id === 'slack').credentialHint, 'MOCK_SLACK_WEBHOOK_TOKEN in hackathon/.env');
+  assert.ok(local.some((c) => c.id === 'email-mcp'));
+});

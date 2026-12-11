@@ -245,7 +245,7 @@ flowchart LR
 | Gateway admin API, generate and refine, status and resume API | `forms-workflow-api` Lambda (IMS for admin; a status link for the tracker) |
 | Gateway credential broker | Inside the runtime Lambda (`tools.js`): credentials from Secrets Manager, the automation's tool scope kept |
 | Engine adapter `local` | Runtime engine adapter: Activate writes the definition version, Test runs the runtime, Runs read the runs table |
-| Mocks (`:8792`) and the Acme Fraud Check MCP server (`:8791`) | Two demo Lambdas behind Function URLs ([demo services](#aws-demo-services-mocks-and-acme-fraud-check)): `MOCKS_URL` and `ACME_FRAUD_MCP_URL` |
+| Mocks (`:8792`) and the Acme Fraud Check MCP server (`:8791`) | Two demo Lambdas behind Function URLs ([demo services](#aws-demo-services-mocks-and-acme-fraud-check)): the API's `DEMO_MOCKS_URL`, and the connections' URLs |
 
 ### Decision log
 
@@ -361,8 +361,8 @@ placeholders); they use no shared policy, unlike the FSS roles' `vega-service-po
    with a Function URL, and the project's own collector `vega--forms-workflow-collector` with a
    Function URL (until the FSS team ships `workflow`). Deploys use the dev deploy bucket
    `helix-deploy-bucket-{account}`~~ (done; the event source mapping is disabled until phase 4).
-4. Data: the demo's connections pointed at the cloud mocks; `MOCKS_URL` and `ACME_FRAUD_MCP_URL` in
-   the API's secret.
+4. Data: the demo's connections pointed at the cloud mocks; the API redeployed with
+   `DEMO_MOCKS_URL`; the event source mapping enabled.
 5. A cloud end-to-end smoke test, then the README's "Run in the cloud".
 
 **Blockers:**
@@ -1415,8 +1415,10 @@ cd hackathon/aws/forms-workflow-api && npm install --registry=https://registry.n
   Ana's inbox) and the customer-owned **Acme Fraud Check** MCP server as two Lambda functions behind
   Function URLs, because a workflow Lambda can't reach the laptop. Same code as on the laptop; a
   small adapter runs a fetch handler behind a Function URL.
-- Their URLs become `MOCKS_URL` and `ACME_FRAUD_MCP_URL` in the workflow API's settings, so the
-  REST presets, the "Ready to connect" suggestions and the connections point at them.
+- The connections point at their URLs. The workflow API's `DEMO_MOCKS_URL` (not `MOCKS_URL`)
+  offers the customer's mock systems (HubSpot MCP, Acme Policy Admin REST) in "Ready to connect",
+  with `MOCK_CREDENTIALS_IN` naming the demo secret in the hints. The Slack and email presets stay
+  the real services in AWS: `MOCKS_URL` would point them at the mocks, as on the laptop.
 - The mock credentials come from one secret (`/helix-deploy/vega/forms-workflow-demo`); each is
   required, since the URLs are public. The inbox stays in memory, so the mocks function runs with
   reserved concurrency 1; every call is also logged to CloudWatch.
@@ -1589,6 +1591,15 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### "Ready to connect" in AWS (2026-12-11)
+
+- The workflow API's new `DEMO_MOCKS_URL` setting offers HubSpot MCP and Acme Policy Admin (the
+  customer's mock systems on the demo Lambda) while the Slack, email and Salesforce presets stay the
+  real services. `MOCKS_URL`, the laptop demo's setting, still points everything at the mocks.
+- The mock Slack, email and Salesforce MCP servers are offered only with `MOCKS_URL`.
+- Credential hints name `MOCK_CREDENTIALS_IN` (in AWS: the demo secret), else `hackathon/.env`.
+- Deployed with phase 4 (`aws/forms-workflow-api/env/params-dev.env`).
 
 ### Workflow Lambda, API and the project's own collector deployed (checkpoint, 2026-12-11)
 

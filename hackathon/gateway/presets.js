@@ -2,8 +2,8 @@
  * REST presets: Slack, Email and Salesforce as ready-made custom REST connectors (base URL, auth
  * and actions filled in). They replace the old fixed "app connections": the workflow steps that
  * used them (notify, create_record) are call_action steps on these actions now (see
- * packages/workflow-runtime/src/migrate.js). With MOCKS_URL set, the presets point at the local mocks; otherwise at the
- * real services, where the base URL may need your instance.
+ * packages/workflow-runtime/src/migrate.js). With MOCKS_URL set (the local demo), the presets point at the mocks;
+ * otherwise at the real services, where the base URL may need your instance.
  *   slack       Slack Web API, Bearer bot token: post_message (chat.postMessage)
  *   email       an HTTP email API, Bearer API key: send_email
  *   salesforce  Salesforce REST API, Bearer access token: create_case, create_record
@@ -14,6 +14,11 @@ const string = (name, description, required = true) => ({
 });
 
 export const PRESET_IDS = ['slack', 'email', 'salesforce'];
+
+/** Where the mock services' credentials are kept, for the app's hints (MOCK_CREDENTIALS_IN in AWS). */
+export function mockCredentialsIn(env = {}) {
+  return env.MOCK_CREDENTIALS_IN || 'hackathon/.env';
+}
 
 /** The sender address of the email preset. */
 export const EMAIL_FROM = 'claims@acme-insurance.example';
@@ -91,6 +96,7 @@ function actionsOf(id, { from = EMAIL_FROM, path = '/send', channel } = {}) {
  */
 export function restPresets(env = {}) {
   const mocks = (env.MOCKS_URL || '').replace(/\/$/, '');
+  const where = mockCredentialsIn(env);
   return [
     {
       id: 'slack',
@@ -102,7 +108,7 @@ export function restPresets(env = {}) {
       auth: { type: 'bearer' },
       actions: actionsOf('slack'),
       mock: Boolean(mocks),
-      credentialHint: mocks ? 'MOCK_SLACK_WEBHOOK_TOKEN in hackathon/.env' : 'A bot token (xoxb-…) with chat:write',
+      credentialHint: mocks ? `MOCK_SLACK_WEBHOOK_TOKEN in ${where}` : 'A bot token (xoxb-…) with chat:write',
     },
     {
       id: 'email',
@@ -114,7 +120,7 @@ export function restPresets(env = {}) {
       auth: { type: 'bearer' },
       actions: actionsOf('email'),
       mock: Boolean(mocks),
-      credentialHint: mocks ? 'MOCK_EMAIL_API_KEY in hackathon/.env' : 'Your email API key',
+      credentialHint: mocks ? `MOCK_EMAIL_API_KEY in ${where}` : 'Your email API key',
     },
     {
       id: 'salesforce',
@@ -126,7 +132,7 @@ export function restPresets(env = {}) {
       auth: { type: 'bearer' },
       actions: actionsOf('salesforce'),
       mock: Boolean(mocks),
-      credentialHint: mocks ? 'MOCK_SALESFORCE_TOKEN in hackathon/.env' : 'An OAuth access token',
+      credentialHint: mocks ? `MOCK_SALESFORCE_TOKEN in ${where}` : 'An OAuth access token',
     },
   ];
 }

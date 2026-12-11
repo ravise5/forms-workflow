@@ -7,8 +7,8 @@ these stand in for them. Same code as on the laptop (`mocks/apps.js`,
 
 | Function | Handler | Serves | In AWS it's |
 |---|---|---|---|
-| `forms-workflow-demo-mocks` | `aws/forms-workflow-demo-services/src/mocks.handler` | Slack, Email and Salesforce APIs (the REST presets); Slack, Email, Salesforce and HubSpot MCP servers; the Acme Policy Admin REST API; the inbox page `/` and `/api/messages` | `MOCKS_URL` |
-| `forms-workflow-demo-acme-fraud` | `aws/forms-workflow-demo-services/src/acme-fraud.handler` | `POST /mcp` (Bearer `ACME_FRAUD_API_KEY`), `GET /health` | `ACME_FRAUD_MCP_URL` = its URL + `/mcp` |
+| `forms-workflow-demo-mocks` | `aws/forms-workflow-demo-services/src/mocks.handler` | Slack, Email and Salesforce APIs (the REST presets); Slack, Email, Salesforce and HubSpot MCP servers; the Acme Policy Admin REST API; the inbox page `/` and `/api/messages` | `DEMO_MOCKS_URL` |
+| `forms-workflow-demo-acme-fraud` | `aws/forms-workflow-demo-services/src/acme-fraud.handler` | `POST /mcp` (Bearer `ACME_FRAUD_API_KEY`), `GET /health` | The `acme-fraud-check` connection's URL: its URL + `/mcp` |
 
 - `src/function-url.js`: runs a fetch handler behind a Function URL (payload format 2.0: query,
   headers, cookies, base64 bodies; binary answers base64). The handler is created on the first
@@ -34,8 +34,8 @@ npm run package   # dist/forms-workflow-demo-services.zip; imports the packaged 
 
 | Function | URL |
 |---|---|
-| `forms-workflow-demo-mocks` | https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/ (inbox page; `MOCKS_URL` is this URL without the trailing slash) |
-| `forms-workflow-demo-acme-fraud` | https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp (`ACME_FRAUD_MCP_URL`), `/health` |
+| `forms-workflow-demo-mocks` | https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/ (inbox page; `DEMO_MOCKS_URL` is this URL without the trailing slash) |
+| `forms-workflow-demo-acme-fraud` | https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp (the connection's URL), `/health` |
 
 Log groups `/aws/lambda/forms-workflow-demo-mocks` and `/aws/lambda/forms-workflow-demo-acme-fraud`
 were created first, with 14-day retention. The secret was created from a temporary file (mode
@@ -88,10 +88,11 @@ forms-workflow-demo-<fn> --zip-file fileb://dist/forms-workflow-demo-services.zi
 
 ## Connecting them
 
-- **Workflow API** (`/helix-deploy/vega/forms-workflow-api`): `MOCKS_URL` = the mocks URL (no
-  trailing slash), so the REST presets (Slack, Email, Salesforce) and the app's "Ready to connect"
-  suggestions (HubSpot and the other MCP servers, Acme Policy Admin) point at it;
-  `ACME_FRAUD_MCP_URL` = the fraud URL + `/mcp`.
+- **Workflow API** (`env/params-dev.env`, the Lambda's environment): `DEMO_MOCKS_URL` = the mocks
+  URL (no trailing slash), so the app's "Ready to connect" offers HubSpot MCP and Acme Policy Admin
+  on it, and `MOCK_CREDENTIALS_IN` names this secret in the hints. Not `MOCKS_URL`: that would
+  point the Slack, email and Salesforce presets at the mocks too, and in AWS they are the real
+  services.
 - **Connections** in the app (Connections tab): the same URLs, with the matching mock credential
   from the secret, stored as the connection's credential (Secrets Manager, one secret per
   connection).

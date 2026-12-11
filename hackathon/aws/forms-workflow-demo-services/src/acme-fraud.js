@@ -1,7 +1,7 @@
 /*
  * The customer-owned Acme Fraud Check MCP server as a Lambda function (Function URL): POST /mcp
  * with `Authorization: Bearer <ACME_FRAUD_API_KEY>`, GET /health. Its Function URL + /mcp is
- * ACME_FRAUD_MCP_URL in AWS. Deterministic, mock data, no AI (agents/acme-fraud-check).
+ * the acme-fraud-check connection's URL in AWS. Deterministic, mock data, no AI (agents/acme-fraud-check).
  * Settings: ACME_FRAUD_API_KEY (from the DEMO_SECRET_ID secret); required, since the URL is public.
  */
 import { createAcmeFraudHandler } from '../../../agents/acme-fraud-check/handler.js';
