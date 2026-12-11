@@ -31,7 +31,7 @@ import { createAwsClients, createAwsStores } from '@forms-workflow/runtime/aws';
 import { API_PREFIX, createGateway } from '../../../gateway/handler.js';
 
 const SITE = /^[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9-]*$/;
-const DEFAULT_ORIGINS = 'https://da.live,https://*.aem.page,https://*.aem.live,http://localhost:*';
+const DEFAULT_ORIGINS = 'https://da.live,https://*.preview.da.live,https://*.aem.page,https://*.aem.live,http://localhost:*';
 
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 

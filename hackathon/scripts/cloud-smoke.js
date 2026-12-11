@@ -3,7 +3,8 @@
  * account (ap-south-1), nothing on the laptop but the test browser:
  *   checks  the event source mapping is on, the queue and its dead-letter queue are empty,
  *           auto_claims_fnol is active, the demo's mock connections are on the cloud mocks, the
- *           workflow API asks for sign-in and the collector answers CORS for aem.page
+ *           workflow API asks for sign-in and answers CORS for the app in Experience Workspace
+ *           (preview.da.live), and the collector answers CORS for aem.page
  *   Raj:    the app on aem.page calls the cloud workflow API and asks for sign-in (its admin
  *           calls need IMS: nothing else is tried)
  *   Maya:   the DA claim form on aem.page, with no switch, a photo → the collector's Function URL
@@ -20,7 +21,7 @@
  * Uses the automation's mock connections only: no real Slack, email or Resend. The workflow
  * Lambda calls the LLM for the damage assessment.
  * --local-code serves blocks/form/ and tools/form-automations/ from this checkout (before they're
- * pushed). --headed shows the browser. AWS credentials: KLAM (the aws CLI and the SDK).
+ * pushed). --checks runs only the checks, with no submission. --headed shows the browser. AWS credentials: KLAM (the aws CLI and the SDK).
  */
 /* global document */
 import assert from 'node:assert/strict';
@@ -89,13 +90,19 @@ async function preChecks(local, account) {
   });
   const session = await fetch(`${api}admin/session`);
   assert.equal(session.status, 401, 'the workflow API asks for sign-in');
+  // the app in Experience Workspace runs in an iframe on {ref}--{site}--{org}.preview.da.live
+  const frame = host.replace(/\.aem\.page$/, '.preview.da.live');
+  const appPreflight = await fetch(`${api}admin/session`, {
+    method: 'OPTIONS', headers: { origin: `https://${frame}`, 'access-control-request-method': 'GET', 'access-control-request-headers': 'authorization, x-forms-site' },
+  });
+  assert.equal(appPreflight.headers.get('access-control-allow-origin'), `https://${frame}`, `the workflow API answers CORS for the app in Experience Workspace (${frame})`);
   const origin = `https://${host}`;
   const preflight = await fetch(`${collector}submit/x`, {
     method: 'OPTIONS', headers: { origin, 'access-control-request-method': 'POST' },
   });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
-  log(`checks: the event source mapping is on, the queues are empty, ${AUTOMATION} v${version} is active, its connections are on the cloud mocks, the API and the collector answer`);
+  log(`checks: the event source mapping is on, the queues are empty, ${AUTOMATION} v${version} is active, its connections are on the cloud mocks, the API (CORS for aem.page and Experience Workspace's preview.da.live) and the collector answer`);
 }
 
 async function localCode(context) {
@@ -135,6 +142,10 @@ async function main() {
   const { account } = await local.loadAwsSettings({ region: REGION });
   const tools = local.createAwsTools({ AWS_REGION: REGION, ATTACHMENTS_BUCKET: `forms-workflow-attachments-${account}-${REGION}` }, site);
   await preChecks(local, account);
+  if (argv.includes('--checks')) {
+    log('--checks: no submission');
+    return;
+  }
 
   const browser = await chromium.launch({ headless: !argv.includes('--headed') });
   const context = await browser.newContext();

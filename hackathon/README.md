@@ -343,7 +343,7 @@ existing resource was changed:
 | CloudWatch Logs | `/aws/lambda/forms-workflow-demo-mocks`, `/aws/lambda/forms-workflow-demo-acme-fraud` | Retention 14 days (2026-12-11) |
 | Lambda | `vega--forms-workflow-service`, alias `0_1_0` | The workflow runtime (helix-deploy). Node 22, 2048 MB, 600 s. Settings from `/helix-deploy/vega/forms-workflow-service` (2026-12-11) |
 | SQS event source mapping | `form-submission-workflow.fifo` → `vega--forms-workflow-service:0_1_0` | Batch size 1, `ReportBatchItemFailures`, maximum concurrency 5. Created disabled; **enabled** after the connections moved to the cloud mocks (2026-12-11). Off while `local:aws` runs: [switching](#switching-between-the-cloud-and-localaws) |
-| Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11). Version 3 adds `DEMO_MOCKS_URL` and `MOCK_CREDENTIALS_IN` (2026-12-11) |
+| Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11). Version 3 adds `DEMO_MOCKS_URL` and `MOCK_CREDENTIALS_IN`; version 4 adds the origin `https://*.preview.da.live` to `CORS_ALLOWED_ORIGINS`, where Experience Workspace frames the app (2026-12-11) |
 | Connections (data) | `slack`, `email`, `salesforce`, `acme-fraud-check` of `ravise5/forms-workflow` | On the demo services' Lambdas, with the demo secret's mock credentials (their secrets updated in place), by `npm run aws:connections -- cloud --yes`. Acme Fraud Check's tools rediscovered there. Other connections untouched (2026-12-11) |
 | Lambda + Function URL | `vega--forms-workflow-collector`, alias `1_10_2` | The project's own FSS collector: https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path} ([details](aws/forms-workflow-collector/README.md)). Node 22, 1024 MB, 60 s; only this site's forms (2026-12-11) |
 | Secrets Manager | `/helix-deploy/vega/forms-workflow-collector` | `{}`: helix-shared-secrets needs the function's secret to exist (2026-12-11) |
@@ -1647,6 +1647,21 @@ LLM](#enabling-a-real-llm).
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
 
+### The app in Experience Workspace reaches the cloud API (fix, 2026-12-11)
+
+- In da.live (`?ref=agentic-forms`) the app said "The workflow gateway is unreachable". da.live
+  runs it in an iframe on `{ref}--{site}--{org}.preview.da.live`, an origin the API's
+  `CORS_ALLOWED_ORIGINS` didn't allow: its preflight answered 204 without
+  `access-control-allow-origin`.
+- After approval: `https://*.preview.da.live` added to the API's origins (`params-dev.env`, its code
+  default, and `local:aws`'s API), and the API redeployed (version 4, same URL). helix-deploy's API
+  Gateway permission was removed again.
+- Checked: preflights and the 401 from that origin now carry `access-control-allow-origin`; other
+  origins are unchanged.
+- Nothing else the app calls has this allowlist. The collector and the mocks are called by the
+  forms on aem.page, not by the app; DA's and AEM's admin APIs aren't ours.
+- `smoke:cloud` checks the API's CORS for that origin, and `--checks` runs only the checks.
+
 ### Run in the cloud (docs, 2026-12-11)
 
 - A new [Run in the cloud](#run-in-the-cloud) section:
@@ -2326,7 +2341,7 @@ longer validate.
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test, the HubSpot moment, the Acme Policy Admin REST connector with actions imported from cURL and a test request, agent node and editor, refine, validation and undo), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>`, `-- --verbose` | Root `npm install` |
 | `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s published sheets and link-only pages, IMS sign-in, the site in the header, sheet forms (and an older document with the JSON inline) in the wizard, Activate writing the sheet's `submit-action-workflow` tab and publishing it (and the inline JSON of the document), the form block rendering the linking page as aem.page delivers it (the dev server delivers sheet tabs like AEM) with `?workflow-env=gateway` and `prod`, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
 | `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; the browser switched with `?workflow-env=local`; Maya's claim on the real DA form on aem.page (the sheet linked from `/forms/claim`, or an older page with the JSON inline) through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link (the switch kept), prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
-| `npm run smoke:cloud` | `hackathon/` | Chromium against the cloud deployment, nothing else on the laptop. Checks: the event source mapping on, the queue and dead-letter queue empty, `auto_claims_fnol` active, its connections on the cloud mocks. The app on aem.page calls the cloud API and asks for sign-in (admin calls need IMS: not tried). Maya's claim on `/forms/claim` with no switch → the collector's Function URL → SNS → the queue → the workflow Lambda → In review; Ana's review from the cloud mock Slack → Approved; the mock email and Salesforce case; the run read from the runs table; CloudWatch errors in the five functions (Node deprecation warnings listed apart). Deletes the submissions, runs, review links and photos. Options: `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account (the aws CLI and the SDK), root `npm install` |
+| `npm run smoke:cloud` | `hackathon/` | Chromium against the cloud deployment, nothing else on the laptop. Checks: the event source mapping on, the queue and dead-letter queue empty, `auto_claims_fnol` active, its connections on the cloud mocks, the API's CORS for the app in Experience Workspace (`{ref}--{site}--{org}.preview.da.live`) and the collector's for aem.page. The app on aem.page calls the cloud API and asks for sign-in (admin calls need IMS: not tried). Maya's claim on `/forms/claim` with no switch → the collector's Function URL → SNS → the queue → the workflow Lambda → In review; Ana's review from the cloud mock Slack → Approved; the mock email and Salesforce case; the run read from the runs table; CloudWatch errors in the five functions (Node deprecation warnings listed apart). Deletes the submissions, runs, review links and photos. Options: `--local-code`, `--keep`, `--headed`, `--checks` (only the checks, no submission) | AWS credentials for the Forms dev account (the aws CLI and the SDK), root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
 | `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
@@ -2528,6 +2543,10 @@ flowchart LR
    - The header shows `Experience Workspace · ravise5/forms-workflow`, and **Platform ▾ › Gateway**
      shows the cloud API. If this browser saved another gateway earlier (e.g. localhost), choose
      **Use the default** there.
+   - da.live runs the app in an iframe on
+     `https://agentic-forms--forms-workflow--ravise5.preview.da.live`, so the API allows
+     `https://*.preview.da.live` (`CORS_ALLOWED_ORIGINS`). Without it the app says "The workflow
+     gateway is unreachable".
    - **Automations**: `auto_claims_fnol` ("Report a car claim … (pre-configured)"), active.
    - **Connections**: Slack, Email and Salesforce (mocks) and Acme Fraud Check, on the demo
      Lambdas. Under **Ready to connect**: HubSpot and Acme Policy Admin. Their keys are in the secret

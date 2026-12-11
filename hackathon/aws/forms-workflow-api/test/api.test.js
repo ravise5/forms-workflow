@@ -250,6 +250,12 @@ describe('forms-workflow-api', () => {
     assert.equal(preflight.status, 204);
     assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://da.live');
     assert.match(preflight.headers.get('access-control-allow-headers'), /x-forms-site/);
+    // Experience Workspace frames the app from {ref}--{site}--{org}.preview.da.live
+    const framed = 'https://agentic-forms--forms-workflow--ravise5.preview.da.live';
+    const fromFrame = await call('OPTIONS', 'admin/session', null, {
+      token: null, headers: { origin: framed, 'access-control-request-method': 'GET' },
+    });
+    assert.equal(fromFrame.headers.get('access-control-allow-origin'), framed);
     assert.equal((await call('GET', 'admin/session', null, { headers: { 'x-forms-site': 'acme/insurance' } })).status, 400);
     assert.equal((await call('GET', 'admin/session', null, { headers: { 'x-forms-site': 'not a site' } })).status, 400);
     const { api, log } = setup();

@@ -31,7 +31,10 @@ differ:
   random UUID the collector returns as `x-message-id`), so `GET submissions/{uuid}/status` needs no
   token; gateway-created ids (`sub_…`, test runs) still need the status token.
 - **CORS**: in the gateway (`CORS_ALLOWED_ORIGINS`, with Private Network Access preflights). Don't
-  configure CORS on the Function URL: it would replace the gateway's answers.
+  configure CORS on the Function URL: it would replace the gateway's answers. The origins: `da.live`;
+  `*.preview.da.live`, where Experience Workspace frames the app
+  (`{ref}--{site}--{org}.preview.da.live`); `*.aem.page` and `*.aem.live` for the forms' tracker and
+  review prefill; `localhost`.
 
 ## Function URL, and streaming progress
 

@@ -293,7 +293,7 @@ async function main() {
     GATEWAY_PUBLIC_URL: api,
     GATEWAY_ALLOW_LOCAL_TARGETS: 'true',
     MOCKS_URL: mocks,
-    CORS_ALLOWED_ORIGINS: 'https://da.live,https://*.aem.page,https://*.aem.live,http://localhost:*,http://127.0.0.1:*',
+    CORS_ALLOWED_ORIGINS: 'https://da.live,https://*.preview.da.live,https://*.aem.page,https://*.aem.live,http://localhost:*,http://127.0.0.1:*',
     // local mode sign-in (Experience Workspace uses the DA IMS token, checked against IMS)
     ADMIN_DEV_TOKEN: process.env.ADMIN_DEV_TOKEN,
   };
