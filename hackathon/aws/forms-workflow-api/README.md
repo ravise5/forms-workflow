@@ -69,7 +69,7 @@ Secrets Manager `/helix-deploy/vega/forms-workflow-api` (JSON, loaded into `cont
 
 ## Role (`vega-service-role-forms-workflow-api`)
 
-Approved; waiting for a session with IAM permissions. Defined in [`iam/`](iam/), with `ACCOUNT_ID`
+Created on 2026-12-11. Defined in [`iam/`](iam/), with `ACCOUNT_ID`
 placeholders: [`trust-policy.json`](iam/trust-policy.json) (Lambda assumes the role) and
 [`vega-service-policy-forms-workflow-api.json`](iam/vega-service-policy-forms-workflow-api.json):
 
@@ -117,20 +117,41 @@ site checks, path prefixes, both entry points.
 It needs the gateway (`hackathon/gateway/`) and the runtime package: publish them (Artifactory),
 or copy them in and change the import of `../../../gateway/handler.js`.
 
-## Deploying (once access exists)
+## Deployed (Forms dev account, 2026-12-11)
+
+`vega--forms-workflow-api`, alias `0_1_0` (version 2), role `vega-service-role-forms-workflow-api`,
+Node 22, 1024 MB, 120 s, log group retention 14 days. Function URL on the alias (auth `NONE`,
+buffered, no URL-level CORS):
+
+```
+https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/
+```
 
 ```bash
 npm install && npm test
-# the dev deploy bucket is helix-deploy-bucket-<account> (wsk's vega-services also exists)
-npx hedy -v --deploy --target aws --aws-region ap-south-1 --aws-deploy-bucket helix-deploy-bucket-<account> \
-  --aws-role arn:aws:iam::<account>:role/vega-service-role-forms-workflow-api --params-file env/params-dev.env
-aws lambda create-function-url-config --function-name vega--forms-workflow-api:<alias> --auth-type NONE
-aws lambda add-permission --function-name vega--forms-workflow-api:<alias> --statement-id url \
+ACCT=$(aws sts get-caller-identity --query Account --output text)
+sed "s/ACCOUNT_ID/$ACCT/g" env/params-dev.env > /tmp/api-params.env
+npx hedy -v --deploy --target aws --aws-region ap-south-1 --aws-deploy-bucket helix-deploy-bucket-$ACCT \
+  --aws-role arn:aws:iam::$ACCT:role/vega-service-role-forms-workflow-api \
+  --aws-create-routes false --params-file /tmp/api-params.env
+# then remove helix-deploy's API Gateway permission from the alias (main README, helix-deploy notes)
+# once, after the first deploy:
+aws lambda create-function-url-config --function-name vega--forms-workflow-api --qualifier 0_1_0 \
+  --auth-type NONE --invoke-mode BUFFERED
+aws lambda add-permission --function-name vega--forms-workflow-api --qualifier 0_1_0 --statement-id url \
   --action lambda:InvokeFunctionUrl --principal '*' --function-url-auth-type NONE
 # public Function URLs need both permissions (since October 2025), else they answer 403
-aws lambda add-permission --function-name vega--forms-workflow-api:<alias> --statement-id url-invoke \
+aws lambda add-permission --function-name vega--forms-workflow-api --qualifier 0_1_0 --statement-id url-invoke \
   --action lambda:InvokeFunction --principal '*' --invoked-via-function-url
 ```
 
-Then point the app at the Function URL: its "Gateway URL" field (https URLs are accepted), or the
-`workflow-gateway` metadata.
+- `src/adapter.js` is the bundle's entry: helix-universal's adapter without its secrets plugin
+  (it would read the shared `/helix-deploy/vega/all`); `main` loads this function's secret.
+- `@aws-sdk/*` packages aren't bundled: the Lambda runtime ships them.
+- Checked: `admin/session` 401 without a token, 404 for an unknown submission, CORS for aem.page.
+
+Point the app at it: Platform ▾ › Gateway › Change (https URLs are accepted), or set
+`WORKFLOW_CLOUD.api` in `blocks/form/constant.js`, the default for the app and the form block.
+
+Teardown: `aws lambda delete-function --function-name vega--forms-workflow-api` (also its alias,
+URL and permissions), its log group, then the role.

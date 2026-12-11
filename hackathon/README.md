@@ -296,6 +296,12 @@ existing resource was changed:
 | Lambda + Function URL | `forms-workflow-demo-mocks` | Mock Slack, Email, Salesforce, HubSpot (MCP), Acme Policy Admin (REST) and the inbox page: https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/ . Node 22, 256 MB, 10 s, reserved concurrency 1 (the inbox is in memory). URL auth `NONE`; each mock checks its credential (2026-12-11) |
 | Lambda + Function URL | `forms-workflow-demo-acme-fraud` | The customer's Acme Fraud Check MCP server: https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp (Bearer), `/health`. Node 22, 256 MB, 10 s (2026-12-11) |
 | CloudWatch Logs | `/aws/lambda/forms-workflow-demo-mocks`, `/aws/lambda/forms-workflow-demo-acme-fraud` | Retention 14 days (2026-12-11) |
+| Lambda | `vega--forms-workflow-service`, alias `0_1_0` | The workflow runtime (helix-deploy). Node 22, 2048 MB, 600 s. Settings from `/helix-deploy/vega/forms-workflow-service` (2026-12-11) |
+| SQS event source mapping | `form-submission-workflow.fifo` → `vega--forms-workflow-service:0_1_0` | Batch size 1, `ReportBatchItemFailures`, maximum concurrency 5. **Disabled** until the demo's connections point at the cloud mocks and `local:aws` stops polling the same queue (2026-12-11) |
+| Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11) |
+| Lambda + Function URL | `vega--forms-workflow-collector`, alias `1_10_2` | The project's own FSS collector: https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path} ([details](aws/forms-workflow-collector/README.md)). Node 22, 1024 MB, 60 s; only this site's forms (2026-12-11) |
+| Secrets Manager | `/helix-deploy/vega/forms-workflow-collector` | `{}`: helix-shared-secrets needs the function's secret to exist (2026-12-11) |
+| CloudWatch Logs | `/aws/lambda/vega--forms-workflow-service`, `-api`, `-collector` | Retention 14 days (2026-12-11) |
 
 **DynamoDB key layout** (implemented by the runtime package's AWS store):
 
@@ -322,15 +328,39 @@ them, the runtime reads them, and IAM is scoped to that prefix.
 The roles are defined in the repository (a trust policy and a permissions policy each, `ACCOUNT_ID`
 placeholders); they use no shared policy, unlike the FSS roles' `vega-service-policy-basic`.
 
+**Finding these resources in the AWS console**:
+1. In KLAM, get credentials for the Forms dev account and choose **Go to AWS Console**.
+2. Switch the region to **Asia Pacific (Mumbai) ap-south-1**.
+3. Open **Resource Groups & Tag Editor › Tag Editor**:
+   - regions: `ap-south-1`, plus **Global** for the IAM roles and policies;
+   - resource types: **All supported resource types**;
+   - tag key `project`, value `forms-workflow`;
+   - **Search resources**.
+4. That lists the roles and policies, secrets, functions, the event source mapping and the log
+   groups. Function versions and aliases are found under each function (Lambda › Functions).
+   The queue, tables and bucket of the earlier setup are tagged `project=forms-workflow` too.
+   CloudWatch log groups are named `/aws/lambda/{function}`.
+
+**helix-deploy notes**, for redeploys:
+- It always adds an invoke permission for the shared FSS API Gateway on the alias, even with
+  `--aws-create-routes false` (no route is created). Remove that statement after each deploy:
+  `aws lambda remove-permission --function-name {function}:{alias} --statement-id {sid}`. The Sid
+  is the statement whose principal is `apigateway.amazonaws.com`.
+- The functions use `src/adapter.js`, helix-universal's adapter without its secrets plugin. That
+  plugin reads the shared `/helix-deploy/vega/all` first, which our roles may not read; `main`
+  loads the function's own secret.
+- `--update-package` and `--aws-update-secrets` stay off: they would write
+  `/helix-deploy/vega/all` and the function's secret.
+
 **Deploying in phases, each approved before it runs** (decided 2026-12-11):
 1. ~~IAM roles~~ (done).
 2. ~~Demo services: secret `/helix-deploy/vega/forms-workflow-demo` with the mock credentials,
    functions `forms-workflow-demo-mocks` and `forms-workflow-demo-acme-fraud` with public Function
    URLs~~ (done).
-3. Runtime: `vega--forms-workflow-service` and its SQS event source mapping, `vega--forms-workflow-api`
+3. ~~Runtime: `vega--forms-workflow-service` and its SQS event source mapping, `vega--forms-workflow-api`
    with a Function URL, and the project's own collector `vega--forms-workflow-collector` with a
    Function URL (until the FSS team ships `workflow`). Deploys use the dev deploy bucket
-   `helix-deploy-bucket-{account}`.
+   `helix-deploy-bucket-{account}`~~ (done; the event source mapping is disabled until phase 4).
 4. Data: the demo's connections pointed at the cloud mocks; `MOCKS_URL` and `ACME_FRAUD_MCP_URL` in
    the API's secret.
 5. A cloud end-to-end smoke test, then the README's "Run in the cloud".
@@ -1559,6 +1589,28 @@ LLM](#enabling-a-real-llm).
 
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
+
+### Workflow Lambda, API and the project's own collector deployed (checkpoint, 2026-12-11)
+
+- After approval, in the Forms dev account:
+  - `vega--forms-workflow-service` (alias `0_1_0`) and its SQS event source mapping, created
+    disabled;
+  - `vega--forms-workflow-api` with a Function URL;
+  - `vega--forms-workflow-collector` with a Function URL;
+  - the collector's settings secret and three log groups with 14-day retention.
+- URLs: [AWS deployment status](#aws-deployment-status).
+- The collector's Function URL adapter (`aws/forms-workflow-collector/`) runs the edge logic shared
+  with `local:aws` (now `lib/fss-edge.js`), then the collector in process. It serves only this
+  site's forms.
+- `src/adapter.js` in the service and the API: helix-universal's adapter without its secrets
+  plugin. That plugin reads the shared `/helix-deploy/vega/all`, which our roles may not read: the
+  first deploy answered 500, and the redeploy (version 2) fixed it.
+- helix-deploy's API Gateway invoke permission was removed from each alias: it was added
+  although no route is created.
+- Checked:
+  - API: 401 without a token, 404 for an unknown submission, CORS for aem.page;
+  - collector: CORS for aem.page only, 403 for another site's form;
+  - workflow Lambda: health check 200, its secret loaded.
 
 ### Demo services deployed (checkpoint, 2026-12-11)
 

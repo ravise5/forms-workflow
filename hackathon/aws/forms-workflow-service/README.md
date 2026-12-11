@@ -184,17 +184,37 @@ template's CI workflows, release configuration, `.claude` skills, `DoD.md` and E
 | Dashboard, alarms, Splunk log filter | Not started |
 | Real submission confirmed downstream | Blocked: shared-library release and collector redeploy |
 
-## Deploying (once access exists)
+## Deployed (Forms dev account, 2026-12-11)
+
+`vega--forms-workflow-service`, alias `0_1_0` (version 2), role
+`vega-service-role-forms-workflow-consumer`, Node 22, 2048 MB, 600 s, log group retention 14 days.
+The SQS event source mapping (`form-submission-workflow.fifo` → the alias, batch size 1,
+`ReportBatchItemFailures`, maximum concurrency 5) exists **disabled**: it is switched on once the
+demo's connections point at the cloud mocks, and `npm run local:aws` must not poll the same queue
+then.
 
 ```bash
-# with dev credentials (KLAM) and Artifactory access in ~/.npmrc
-npm install
-npm test
-# the dev deploy bucket is helix-deploy-bucket-<account> (wsk's vega-services also exists)
-npx hedy -v --deploy --target aws --aws-region ap-south-1 --aws-deploy-bucket helix-deploy-bucket-<account> \
-  --aws-role arn:aws:iam::<account>:role/vega-service-role-forms-workflow-consumer \
-  --params-file env/params-dev.env
-aws lambda create-event-source-mapping --function-name vega--forms-workflow-service:<alias> \
-  --event-source-arn <form-submission-workflow.fifo ARN> --batch-size 1 \
-  --function-response-types ReportBatchItemFailures --scaling-config MaximumConcurrency=5
+# with dev credentials (KLAM); the shared library comes from the local Verdaccio (see the main README)
+npm install && npm test
+ACCT=$(aws sts get-caller-identity --query Account --output text)
+sed "s/ACCOUNT_ID/$ACCT/g" env/params-dev.env > /tmp/service-params.env
+npx hedy -v --deploy --target aws --aws-region ap-south-1 --aws-deploy-bucket helix-deploy-bucket-$ACCT \
+  --aws-role arn:aws:iam::$ACCT:role/vega-service-role-forms-workflow-consumer \
+  --aws-create-routes false --params-file /tmp/service-params.env
+# then remove helix-deploy's API Gateway permission from the alias (main README, helix-deploy notes)
+# once, after the first deploy (created disabled):
+aws lambda create-event-source-mapping --function-name arn:aws:lambda:ap-south-1:$ACCT:function:vega--forms-workflow-service:0_1_0 \
+  --event-source-arn arn:aws:sqs:ap-south-1:$ACCT:form-submission-workflow.fifo --batch-size 1 \
+  --function-response-types ReportBatchItemFailures --scaling-config MaximumConcurrency=5 --no-enabled
 ```
+
+- `src/adapter.js` is the bundle's entry: helix-universal's adapter without its secrets plugin,
+  which would read the shared `/helix-deploy/vega/all`. `main` loads this function's secret.
+- `@aws-sdk/*` packages aren't bundled (helix-deploy marks them external): the Lambda Node.js 22
+  runtime ships them, including `s3-request-presigner` and `lib-dynamodb`. They're dev
+  dependencies here only for helix-deploy's local bundle check.
+- Health check: invoke the alias with a Function URL-style event whose `pathParameters.path` is
+  `_status_check/healthcheck.json`.
+
+Teardown: delete the event source mapping, then `aws lambda delete-function --function-name
+vega--forms-workflow-service`, its log group, then the role.

@@ -34,123 +34,18 @@ import {
 } from '../lib/node.js';
 import { createMockApps } from '../mocks/apps.js';
 import { seedDemo } from './seed.js';
+import { createEdge, SUBMIT } from '../lib/fss-edge.js';
+
+export { createEdge };
 
 export const PORTS = {
   edge: 3100, consumer: 3101, api: 3103, mocks: 3104, fraud: 3105, collector: 3106, web: 3107, ewApp: 3000, verdaccio: 4873,
 };
 export const SHARED_LIB = '@aemformssubmission/aem-forms-submissionconfig-reader';
 export const SHARED_LIB_VERSION = '1.7.0-workflow.2';
-const SUBMIT = '/adobe/forms/af/submit';
 const SERVICE_DIR = join(HACKATHON_DIR, 'aws', 'forms-workflow-service');
 const VERDACCIO = `http://127.0.0.1:${PORTS.verdaccio}`;
 const DEMO_AUTOMATION = 'auto_claims_fnol';
-
-const ALLOWED_ORIGINS = [/^https:\/\/da\.live$/, /^https:\/\/[a-z0-9-]+\.aem\.(page|live)$/, /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/];
-
-function corsHeaders(origin) {
-  return origin && ALLOWED_ORIGINS.some((re) => re.test(origin))
-    ? { 'access-control-allow-origin': origin, vary: 'origin' } : {};
-}
-
-const HOSTNAME = /^[a-zA-Z0-9][a-zA-Z0-9-_.]*[a-zA-Z0-9]$/;
-const hostOf = (value) => {
-  try {
-    return new URL(value).hostname;
-  } catch (e) {
-    return null;
-  }
-};
-
-/**
- * The local edge: what the Forms Fastly service (project-vega forms-service.vcl, with the
- * workflow patch) does for /adobe/forms/af/submit, in front of the collector's dev server.
- * The form's host comes from x-adobe-form-hostname, else the Referer (as on Fastly), else the
- * Origin (local only). Before forwarding, the form's FSS cache entry is dropped (dropFormCache),
- * so the collector reads the form again: FSS caches a form's configuration for 4 hours.
- * @param {Object} options
- * @param {string} options.collector - The collector's base URL, e.g. http://127.0.0.1:3106
- * @param {Function} [options.dropFormCache] - async (hostname, path)
- * @param {Function} [options.fetchImpl]
- * @param {Function} [options.log]
- * @returns {(request: Request) => Promise<Response>}
- */
-export function createEdge({
-  collector, dropFormCache = async () => {}, fetchImpl = fetch, log = () => {},
-}) {
-  return async (request) => {
-    const url = new URL(request.url);
-    const cors = corsHeaders(request.headers.get('origin'));
-    const fail = (status, message) => new Response('', { status, headers: { ...cors, 'x-error': message, 'access-control-expose-headers': 'x-error' } });
-    if (url.pathname === '/health') return Response.json({ ok: true });
-    if (url.pathname !== SUBMIT && !url.pathname.startsWith(`${SUBMIT}/`)) return fail(400, 'Path Not Supported');
-    if (request.method === 'OPTIONS') {
-      const privateNetwork = request.headers.get('access-control-request-private-network') === 'true';
-      return new Response(null, {
-        status: 204,
-        headers: {
-          ...cors,
-          'access-control-allow-methods': 'GET, POST, OPTIONS',
-          'access-control-allow-headers': 'Content-Type, x-adobe-routing, x-adobe-form-hostname',
-          'access-control-max-age': '600',
-          ...(privateNetwork && { 'access-control-allow-private-network': 'true' }),
-        },
-      });
-    }
-    if (request.method === 'GET' && url.pathname === SUBMIT) {
-      return Response.json({ supported: ['spreadsheet', 'email', 'workflow'] }, { headers: cors });
-    }
-    if (request.method !== 'POST') return fail(405, 'Method Not Allowed');
-
-    const type = request.headers.get('content-type') || '';
-    const body = Buffer.from(await request.arrayBuffer());
-    const typed = (/application\/json/.test(type) && body.length >= 16)
-      || (/application\/x-www-form-urlencoded/.test(type) && body.length >= 3)
-      || (/^multipart\/form-data; *boundary=/.test(type) && body.length >= 16);
-    if (!type) return fail(400, 'Content Type Missing');
-    if (!typed) return fail(400, 'Bad Request');
-
-    const header = request.headers.get('x-adobe-form-hostname');
-    if (header && (/^https?:\/\//.test(header) || header.includes('/') || !HOSTNAME.test(header))) {
-      return fail(400, 'Invalid hostname format in x-adobe-form-hostname');
-    }
-    const referer = request.headers.get('referer');
-    const hostname = header || hostOf(referer) || hostOf(request.headers.get('origin'));
-    if (!hostname) return fail(400, 'Missing x-adobe-form-hostname or referrer');
-
-    let path;
-    try {
-      path = Buffer.from(decodeURIComponent(url.pathname.slice(SUBMIT.length + 1).split('/')[0]), 'base64').toString('utf8');
-    } catch (e) {
-      path = '';
-    }
-    if (!path.startsWith('/') || !/^[/a-zA-Z0-9._-]*$/.test(path)) return fail(404, 'Unsupported characters in path');
-    if (path.includes('..') || path.includes('/./')) return fail(404, 'Invalid path');
-    if (path.includes('//')) return fail(400, 'Illegal path');
-
-    await dropFormCache(hostname, path).catch((e) => log(`couldn't drop the FSS cache entry of ${hostname}${path}: ${e.message}`));
-    let response;
-    try {
-      response = await fetchImpl(`${collector}${path}`, {
-        method: 'POST',
-        headers: { 'content-type': type, 'x-adobe-form-hostname': hostname, ...(referer && { referer }) },
-        body,
-      });
-    } catch (e) {
-      return fail(502, 'The collector is not running');
-    }
-    const headers = {
-      ...cors,
-      'access-control-expose-headers': 'x-message-id, x-request-id, x-error',
-      'content-type': response.headers.get('content-type') || 'text/plain; charset=utf-8',
-    };
-    ['x-message-id', 'x-request-id', 'x-error'].forEach((name) => {
-      const value = response.headers.get(name);
-      if (value) headers[name] = value;
-    });
-    log(`submit ${hostname}${path} → ${response.status}${headers['x-message-id'] ? ` ${headers['x-message-id']}` : ''}${headers['x-error'] ? ` (${headers['x-error']})` : ''}`);
-    return new Response(await response.arrayBuffer(), { status: response.status, headers });
-  };
-}
 
 /** The demo's claims workflow as an app automation for the DA claim form (seed). */
 export function demoAutomation({ reviewFormUrl, now = new Date() }) {

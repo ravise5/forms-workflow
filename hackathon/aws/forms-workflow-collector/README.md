@@ -38,4 +38,61 @@ aws iam attach-role-policy --role-name vega-service-role-forms-workflow-collecto
 
 Teardown: `detach-role-policy`, `delete-policy`, `delete-role`.
 
-The function and its Function URL come in the next deployment phase.
+## The function
+
+`vega--forms-workflow-collector`, alias `1_10_2`, deployed on 2026-12-11. Node 22, 1024 MB, 60 s,
+role above. Function URL (auth `NONE`, buffered, no URL-level CORS):
+
+```
+https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path}
+```
+
+- `function-url.js`: the Function URL handler. The edge logic (`../../lib/fss-edge.js`, shared
+  with `npm run local:aws`'s local edge) runs first:
+  - only `POST` (and `OPTIONS`) `/adobe/forms/af/submit/{base64 path}`, the path decoded and
+    checked as Fastly does;
+  - the form's host from `x-adobe-form-hostname`, else the Referer or Origin, and only hosts
+    matching `WORKFLOW_FORM_HOSTS` (403 otherwise);
+  - the form's FSS cache entry dropped, so the collector reads the form again and an automation
+    activated in the app applies at once;
+  - CORS for `https://*.aem.page`, `https://*.aem.live` and `https://da.live`, exposing
+    `x-message-id`.
+
+  Then the collector's own Lambda adapter runs in process, with the decoded path as its suffix, as
+  API Gateway's `{path+}` gives it.
+- `adapter.js`: the bundle's entry (helix-deploy `--adapter-file`), with the DynamoDB client for
+  the cache entry and the host pattern.
+- `scripts/build.mjs`: copies these files and `lib/fss-edge.js` into the collector checkout
+  (`FSS_COLLECTOR_DIR`, `src/forms-workflow/`, excluded from its git) and runs its helix-deploy.
+  - Name `vega/forms-workflow-collector@{version}`.
+  - Environment: `WORKFLOW_FORM_HOSTS=^[a-z0-9-]+--forms-workflow--ravise5\.aem\.(page|live)$`,
+    plus `FORMS_SOURCE_LOCATION_CACHE` and `CONFIG_CACHE_TTL_HOURS` from the collector's
+    `params/public.json`. With `--deploy` it also sets `AWS_FORMS_SNS_TOPIC` and
+    `ATTACHMENTS_BUCKET`.
+- The checkout: `aem-forms-collector` `garageweek/2026-dec` with the two workflow patches, and the
+  shared library `1.7.0-workflow.2` (local Verdaccio) installed.
+- Tests: `test/collector-function-url.test.js` (and `test/local-aws.test.js` for the edge).
+
+```bash
+cd hackathon/aws/forms-workflow-collector
+node scripts/build.mjs            # build and validate the bundle, no AWS call
+node scripts/build.mjs --deploy   # deploy a new version (the alias moves to it)
+# then remove helix-deploy's API Gateway permission (see the main README's helix-deploy notes)
+```
+
+Created once, after the first deploy:
+
+```bash
+F=vega--forms-workflow-collector; A=1_10_2
+aws lambda create-function-url-config --function-name $F --qualifier $A --auth-type NONE --invoke-mode BUFFERED
+aws lambda add-permission --function-name $F --qualifier $A --statement-id url \
+  --action lambda:InvokeFunctionUrl --principal '*' --function-url-auth-type NONE
+aws lambda add-permission --function-name $F --qualifier $A --statement-id url-invoke \
+  --action lambda:InvokeFunction --principal '*' --invoked-via-function-url
+```
+
+Its settings secret `/helix-deploy/vega/forms-workflow-collector` is `{}`; its log group has a
+14-day retention.
+
+Teardown: `aws lambda delete-function --function-name vega--forms-workflow-collector` (also its
+versions, alias, URL and permissions), the log group, the secret, then the role.

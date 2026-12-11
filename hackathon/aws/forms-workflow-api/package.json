@@ -23,7 +23,8 @@
     "testUrl": "/_status_check/healthcheck.json",
     "params-file": "env/params-dev.env",
     "memory": 1024,
-    "timeout": 120000
+    "timeout": 120000,
+    "adapterFile": "./src/adapter.js"
   },
   "mocha": {
     "require": "test/setup-env.js",
@@ -35,11 +36,17 @@
     "@adobe/helix-shared-secrets": "2.2.8",
     "@adobe/helix-shared-wrap": "2.0.2",
     "@adobe/helix-status": "10.1.2",
+    "@adobe/helix-universal": "5.4.4",
+    "@aws-sdk/client-dynamodb": "3.1188.0",
     "@aws-sdk/client-lambda": "^3.700.0",
+    "@aws-sdk/client-s3": "3.1188.0",
     "@aws-sdk/client-secrets-manager": "^3.700.0",
+    "@aws-sdk/lib-dynamodb": "3.1188.0",
+    "@aws-sdk/s3-request-presigner": "3.1188.0",
     "@forms-workflow/runtime": "file:../../packages/workflow-runtime"
   },
   "devDependencies": {
+    "@adobe/helix-deploy": "12.4.39",
     "c8": "10.1.2",
     "mocha": "10.4.0",
     "sinon": "^19.0.2"
