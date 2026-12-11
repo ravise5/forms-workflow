@@ -90,6 +90,24 @@ describe('Form Automations: make parameter (cURL import)', () => {
     assert.deepStrictEqual(flag.params[0].type, 'boolean');
   });
 
+  it('makes an element of a list of addresses a parameter (Resend: "to": ["you@example.com"])', () => {
+    let resend = {
+      method: 'POST',
+      path: '/emails',
+      body: {
+        from: 'Acme Claims <onboarding@resend.dev>', to: ['you@example.com'], subject: 'Claim received', text: 'Thanks',
+      },
+      params: [],
+    };
+    const to = find(resend, 'to[0]');
+    assert.equal(suggestName(to), 'to');
+    resend = makeParameter(resend, to, 'to');
+    assert.deepStrictEqual(resend.body.to, ['{{to}}']);
+    assert.deepStrictEqual(resend.params, [{
+      name: 'to', type: 'string', required: true, description: '', example: 'you@example.com',
+    }]);
+  });
+
   it('previews the request with {{parameters}} in place, JSON or form-encoded', () => {
     const json = previewRequest('https://sandbox.api.mailtrap.io/api/', { ...mailtrap(), body: { to: '{{toEmail}}' } });
     assert.strictEqual(json, 'POST https://sandbox.api.mailtrap.io/api/send/12345\ncontent-type: application/json\n\n{\n  "to": "{{toEmail}}"\n}');
