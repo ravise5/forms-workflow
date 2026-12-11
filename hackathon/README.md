@@ -17,7 +17,7 @@ the demo), and agent steps use their tools. APIs with no MCP server (the insurer
 Everything runs locally with mock data. No secrets are committed; `.env` is generated locally.
 Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-labeling).
 
-**Contents**: [Ways to run](#ways-to-run) · [Overview: architecture, decisions, AWS status](#overview-architecture-decisions-and-aws-status) · [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in Experience Workspace](#run-in-experience-workspace) · [Authoring workflow forms in DA](#authoring-workflow-forms-in-da) · [Test the full flow locally](#test-the-full-flow-locally) · [Local end-to-end with Verdaccio](#local-end-to-end-with-verdaccio-per-create-submission-processor) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
+**Contents**: [Ways to run](#ways-to-run) · [Overview: architecture, decisions, AWS status](#overview-architecture-decisions-and-aws-status) · [Features](#features) · [Changelog](#changelog) · [Getting started](#getting-started) · [Demo walkthrough](#demo-walkthrough) · [Run in the cloud](#run-in-the-cloud) · [Run in Experience Workspace](#run-in-experience-workspace) · [Authoring workflow forms in DA](#authoring-workflow-forms-in-da) · [Test the full flow locally](#test-the-full-flow-locally) · [Local end-to-end with Verdaccio](#local-end-to-end-with-verdaccio-per-create-submission-processor) · [Troubleshooting](#troubleshooting) · [Enabling a real LLM](#enabling-a-real-llm) · [Architecture](#architecture) · [Reference](#reference) · [Connecting Workfront Fusion](#connecting-workfront-fusion) · [Production mapping](#production-mapping) · [Limitations](#limitations)
 
 **Quick start**: `cd hackathon && npm start` (Node 22+), open the printed app link and follow the
 [Demo walkthrough](#demo-walkthrough). On the Forms dev account: `npm run local:aws -- --seed` and
@@ -152,7 +152,9 @@ Verdaccio isn't needed ([details](#local-end-to-end-with-verdaccio-per-create-su
 
 The same code deployed: the form block posts to FSS (`forms.adobe.com`), the queue triggers the
 runtime Lambda, and the app and tracker call the API Lambda. Detailed diagram, and how each laptop
-piece maps to AWS: [Target: AWS](#target-aws).
+piece maps to AWS: [Target: AWS](#target-aws). **Deployed in the Forms dev account**, with the
+project's own collector in place of FSS until it routes `workflow`:
+[Run in the cloud](#run-in-the-cloud).
 
 ```mermaid
 flowchart LR
@@ -407,8 +409,9 @@ placeholders); they use no shared policy, unlike the FSS roles' `vega-service-po
    `helix-deploy-bucket-{account}`~~ (done; the event source mapping is disabled until phase 4).
 4. ~~Data: the demo's connections pointed at the cloud mocks; the API redeployed with
    `DEMO_MOCKS_URL`; the event source mapping enabled~~ (done).
-5. ~~A cloud end-to-end smoke test~~ (passed, run #1058; `npm run smoke:cloud`), then the README's
-   "Run in the cloud".
+5. ~~A cloud end-to-end smoke test~~ (passed, runs #1058 and #1060 on the pushed code;
+   `npm run smoke:cloud`), then the README's
+   ~~"Run in the cloud"~~ ([done](#run-in-the-cloud)).
 
 **Blockers:**
 - New repositories for the runtime and API Lambdas.
@@ -1644,6 +1647,20 @@ LLM](#enabling-a-real-llm).
 Newest first. Each change on this branch adds an entry in the same commit; since a commit can't
 contain its own hash, `git log -- hackathon/README.md` shows which commit added an entry.
 
+### Run in the cloud (docs, 2026-12-11)
+
+- A new [Run in the cloud](#run-in-the-cloud) section:
+  - what's deployed;
+  - the steps for Raj, Maya and Ana with no laptop;
+  - real email with Resend through Import from cURL;
+  - real Slack through the existing connection;
+  - the teardown, in order.
+- Known gaps, noted there: Slack's HTTP 200 `"ok": false` isn't treated as a failure; Maya's
+  tracker isn't restored on reload; SVG photos aren't sent to the LLM, and there's no JPG or PNG
+  demo photo yet.
+- `npm run smoke:cloud` passed on the pushed code too (run #1060). A manual run from
+  `/forms/claim-sheet-page?workflow-env=cloud` (run #1059) also succeeded.
+
 ### Workflow forms default to the cloud; cloud smoke test (checkpoint, 2026-12-11)
 
 - `WORKFLOW_CLOUD` in `blocks/form/constant.js` holds the collector's and the workflow API's
@@ -2460,6 +2477,181 @@ policies: `P-66666` (fraud watchlist), `P-30017` (lapsed). `npm run reset` clear
 (submissions, secrets, MCP connections added in the app, app-created automations, form bindings).
 To repeat the HubSpot moment, reset (stop `npm start` first); **Connections → HubSpot → ⋯ → Remove
 connection** works only while no automation uses it.
+
+## Run in the cloud
+
+The whole flow in the Forms dev account (ap-south-1), with nothing on your laptop. Until the FSS
+team routes `workflow` submissions through `forms.adobe.com`, the project's own collector stands
+in for it. `WORKFLOW_CLOUD` in `blocks/form/constant.js` points this branch's forms and the app at
+the deployment, so pages need no settings and browsers no switch.
+
+### What's deployed
+
+| Piece | Function | URL |
+|---|---|---|
+| Collector (stand-in for FSS on `forms.adobe.com`) | `vega--forms-workflow-collector` | https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path} |
+| Workflow API: the app, Maya's tracker, the review form's prefill | `vega--forms-workflow-api` | https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ |
+| Workflow runtime | `vega--forms-workflow-service` | None: the SQS event source mapping on `form-submission-workflow.fifo` |
+| Mock Slack, email, Salesforce, HubSpot, Acme Policy Admin, and Ana's inbox | `forms-workflow-demo-mocks` | https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/ |
+| The customer's Acme Fraud Check MCP server (mock) | `forms-workflow-demo-acme-fraud` | https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp |
+| The forms (DA sheets, linked from pages) | aem.page, branch `agentic-forms` | https://agentic-forms--forms-workflow--ravise5.aem.page/forms/claim and `/forms/review` |
+
+Plus FSS's SNS topic `form-submission.fifo`, the workflow queue and its dead-letter queue, the three
+tables, the attachments bucket and the secrets: [AWS deployment status](#aws-deployment-status),
+which also says how to find them in the console (Tag Editor, `project=forms-workflow`).
+
+```mermaid
+flowchart LR
+  MAYA[Maya: /forms/claim<br/>on aem.page] -->|multipart POST| COL[forms-workflow-collector<br/>Function URL]
+  COL --> SNS[(SNS form-submission.fifo)] -->|submit-route = workflow| Q[(form-submission-workflow.fifo)]
+  Q -->|event source mapping| RT[forms-workflow-service]
+  RT --> LLM[LLM: damage assessment]
+  RT --> FRAUD[Acme Fraud Check MCP<br/>demo Lambda]
+  RT --> SVC[Slack, email, Salesforce<br/>mocks or real]
+  SVC -->|review link| ANA[Ana: /forms/review?resume=…]
+  ANA -->|her decision| COL
+  MAYA -. tracker .-> API[forms-workflow-api]
+  ANA -. prefill .-> API
+  RAJ[Raj: the app in Experience Workspace] --> API
+  RT --> STORES[(DynamoDB, S3, Secrets Manager)]
+  API --> STORES
+```
+
+### Steps
+
+1. **Optional check**: `npm run smoke:cloud` in `hackathon/` (KLAM credentials for the Forms dev
+   account). It runs steps 3 to 5 with the mock services and deletes what it made. `local:aws`
+   mustn't be running: [switching](#switching-between-the-cloud-and-localaws).
+2. **Raj, the app**: in Chrome, open
+   https://da.live/app/ravise5/forms-workflow/tools/form-automations?ref=agentic-forms and sign in
+   with your Adobe account. An `adobe.com` address is needed: the API's `ADMIN_ALLOWED_EMAIL_DOMAINS`.
+   - The header shows `Experience Workspace · ravise5/forms-workflow`, and **Platform ▾ › Gateway**
+     shows the cloud API. If this browser saved another gateway earlier (e.g. localhost), choose
+     **Use the default** there.
+   - **Automations**: `auto_claims_fnol` ("Report a car claim … (pre-configured)"), active.
+   - **Connections**: Slack, Email and Salesforce (mocks) and Acme Fraud Check, on the demo
+     Lambdas. Under **Ready to connect**: HubSpot and Acme Policy Admin. Their keys are in the secret
+     `/helix-deploy/vega/forms-workflow-demo` (`MOCK_HUBSPOT_TOKEN`, `MOCK_POLICY_ADMIN_KEY`):
+     `aws secretsmanager get-secret-value --region ap-south-1 --secret-id
+     /helix-deploy/vega/forms-workflow-demo --query SecretString --output text`.
+3. **Maya**: open https://agentic-forms--forms-workflow--ravise5.aem.page/forms/claim and fill it in:
+   - policy number `P-88231` (the seeded policy);
+   - a description with real damage, so it goes to review: "Rear-ended at a traffic light. The rear
+     bumper is crushed, the trunk lid is dented and no longer closes, and both tail lights are
+     broken." (about $4,000). Small, low-risk claims are approved at once.
+   - A photo: a JPG, PNG, GIF or WebP of a damaged car. The LLM's vision takes only those, so an
+     SVG such as [bumper-1.svg](https://raw.githubusercontent.com/ravise5/forms-workflow/agentic-forms/hackathon/demo/photos/bumper-1.svg)
+     is stored and linked for Ana but not sent to the model ("photos not sent"). There's no JPG or
+     PNG demo photo in `hackathon/demo/photos/` yet; aem.page doesn't serve `hackathon/` anyway.
+
+   Submit. The tracker goes Received → AI reviewing → **In review**: about 25 s, longer after an
+   idle spell (cold starts). Its "Reference" is the submission id.
+4. **Ana**: the mock inbox, https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/, has "Claim #… needs review" with the review link in its Slack
+   column (with [real Slack](#real-slack), your channel). The link opens `/forms/review`, prefilled
+   from the API: the claim, the AI estimate, the Acme Fraud Check result and the photo links. Choose
+   **Approve**, add a note, Submit.
+5. Maya's tracker shows **Approved** with the payout. The inbox has the email "Claim #… approved"
+   and the Salesforce case.
+6. **Raj, Runs**: the run as a diagram, with each step's input and output and the agent step's tool
+   calls.
+   - Without signing in, the tracker shows the statuses, and the public status endpoint
+     `https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/submissions/{Reference}/status?site=ravise5%2Fforms-workflow` gives
+     `{status, publicMessage, history}`. Step details need sign-in.
+
+Older pages that name endpoints in their metadata (e.g. `/forms/claim-sheet-page`, which names
+`localhost:3100`): open one once with `?workflow-env=cloud`. The browser keeps the switch, and
+`?workflow-env=prod` clears it.
+
+**Known gaps** (not fixed yet):
+- Maya's tracker isn't restored when she reloads the page. The status stays available at the
+  status endpoint above, and in Runs.
+- SVG photos aren't sent to the LLM (above).
+- Slack's HTTP 200 `"ok": false` counts as success ([Real Slack](#real-slack)).
+
+### Real email with Resend
+
+Resend sends real email. Without a verified domain it sends from `onboarding@resend.dev` and
+**delivers only to the address of the Resend account's owner**, so use that address as Maya's email.
+
+1. At resend.com, create an API key (**API Keys › Create API key**, sending access).
+2. In the app: **Connections › Add connection › Import from cURL**. Paste this, with your key and
+   address:
+
+   ```bash
+   curl -X POST https://api.resend.com/emails -H 'Authorization: Bearer re_xxx' -H 'Content-Type: application/json' -d '{"from":"Acme Claims <onboarding@resend.dev>","to":["you@example.com"],"subject":"Claim received","text":"Thanks, we have your claim."}'
+   ```
+
+   It shows the base URL `https://api.resend.com`, the action `POST /emails`, a Bearer token and
+   your key masked. Tick **Store this credential**: it goes to Secrets Manager and is never shown
+   again.
+3. **Make parameter** on the body's `to[0]` (name it `to`), `subject` and `text`. The body becomes
+   `{"from": "Acme Claims <onboarding@resend.dev>", "to": ["{{to}}"], "subject": "{{subject}}", "text": "{{text}}"}`.
+   Keep `from` fixed. Save, then **Test** with your address: the email arrives.
+   - A Resend connection imported earlier whose action lacks `to` or `subject` (Resend answers
+     422) needs these too: import again, or use **+ Add action › Import from cURL** in its
+     drawer.
+4. Use it: **Automations › Report a car claim › Edit workflow**. Click each customer email step
+   (auto-approved, approved, rejected, more information) and set **Connection** to Resend, action
+   `create_email`. Map `to` to `{{ input.email }}` and keep the subject and text. **Save**, then
+   **Activate**. Or, with the LLM, **Refine**: *Send the customer emails with Resend*.
+5. Submit a claim with your address: the email arrives from `onboarding@resend.dev`.
+
+### Real Slack
+
+1. At https://api.slack.com/apps: **Create New App › From scratch**. Under **OAuth & Permissions**,
+   add the bot token scope `chat:write`, then **Install to Workspace** and copy the bot token
+   (`xoxb-…`).
+2. In Slack, use the channel the workflow posts to, `#claims-review` (or change it in the review
+   step's notification), and invite the app: `/invite @your-app`.
+3. In the app: **Connections ›** *Slack: #claims-review (mock workspace)*. Set the base URL to
+   `https://slack.com/api`, rename it (e.g. "Slack: #claims-review"), save, then **Connect** with
+   the `xoxb-…` token.
+   - Changing the host drops the mock token, by design.
+   - The action `post_message` (`chat.postMessage`) stays the same, so the workflow needs no
+     change.
+   - **Test** `post_message` with `#claims-review`, and check the response says `"ok": true`.
+     Slack answers HTTP 200 with `"ok": false` for errors such as `not_in_channel`, and the
+     connector doesn't treat that as a failure yet: a run then shows the step as OK.
+4. Submit a claim that needs review: Ana's link arrives in the channel.
+
+Back to the mock: set the base URL to `https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/slack/api` and connect with
+`MOCK_SLACK_WEBHOOK_TOKEN` from the demo secret. `npm run aws:connections -- cloud --yes` then
+manages it again; it leaves connections on real services alone.
+
+### Teardown
+
+In the Forms dev account (ap-south-1), in this order:
+
+1. **The site's data**: `npm run local:aws -- --cleanup` lists, and `npm run local:aws -- --cleanup
+   --yes` deletes, the automations, runs, review links, connections (their secrets scheduled for
+   deletion), FSS cache entries and uploads of `ravise5/forms-workflow`.
+2. **The event source mapping**: `aws lambda delete-event-source-mapping --region ap-south-1 --uuid
+   6d711101-a881-4629-8279-5bd39a314d69`.
+3. **The five functions**, with their versions, aliases, Function URLs and permissions:
+   `aws lambda delete-function --region ap-south-1 --function-name {name}` for
+   `vega--forms-workflow-service`, `vega--forms-workflow-api`, `vega--forms-workflow-collector`,
+   `forms-workflow-demo-mocks` and `forms-workflow-demo-acme-fraud`.
+4. **Their log groups**: `aws logs delete-log-group --region ap-south-1 --log-group-name
+   /aws/lambda/{name}` for the same five.
+5. **The secrets**: `aws secretsmanager delete-secret --region ap-south-1 --secret-id {id}
+   --recovery-window-in-days 7` for `/helix-deploy/vega/forms-workflow-service`, `-api`,
+   `-collector` and `-demo`.
+6. **IAM**, for each of `consumer`, `api`, `demo` and `collector`:
+   - `aws iam detach-role-policy --role-name vega-service-role-forms-workflow-{x} --policy-arn
+     arn:aws:iam::{account}:policy/vega-service-policy-forms-workflow-{x}`;
+   - `aws iam delete-role --role-name vega-service-role-forms-workflow-{x}`;
+   - `aws iam delete-policy --policy-arn arn:aws:iam::{account}:policy/vega-service-policy-forms-workflow-{x}`.
+7. **The earlier setup**, if nothing else uses it:
+   - the SNS subscription on `form-submission.fifo` with the filter `submit-route = workflow`
+     (first);
+   - the queues `form-submission-workflow.fifo` and `form-submission-workflow-dlq.fifo`;
+   - the tables `forms-workflow-automations`, `-runs` and `-connections`;
+   - the bucket `forms-workflow-attachments-{account}-ap-south-1` (empty it first).
+8. **The code**: set `WORKFLOW_CLOUD` in `blocks/form/constant.js` back to empty strings, and push.
+   Workflow forms then default to `forms.adobe.com`.
+
+helix-deploy keeps no bundles in the deploy bucket, and it created no API Gateway routes; its
+invoke permissions were removed after each deploy.
 
 ## Run in Experience Workspace
 
