@@ -2003,7 +2003,7 @@ contain its own hash, `git log -- hackathon/README.md` shows which commit added 
 - Credential hints name `MOCK_CREDENTIALS_IN` (in AWS: the demo secret), else `hackathon/.env`.
 - Deployed with phase 4 (`aws/forms-workflow-api/env/params-dev.env`).
 
-### Workflow Lambda, API and the project's own collector deployed (checkpoint, 2026-12-11)
+### Workflow Lambda, workflow API and the FSS collector with the workflow submit type deployed in the Forms dev account (checkpoint, 2026-12-11)
 
 - After approval, in the Forms dev account:
   - `vega--forms-workflow-service` (alias `0_1_0`) and its SQS event source mapping, created
@@ -2011,7 +2011,7 @@ contain its own hash, `git log -- hackathon/README.md` shows which commit added 
   - `vega--forms-workflow-api` with a Function URL;
   - `vega--forms-workflow-collector` with a Function URL;
   - the collector's settings secret and three log groups with 14-day retention.
-- URLs: [AWS deployment status](#aws-deployment-status).
+- URLs: [AWS deployment status](#aws-deployment-status) and [Run in the cloud](#run-in-the-cloud).
 - The collector's Function URL adapter (`aws/forms-workflow-collector/`) runs the edge logic shared
   with `local:aws` (now `lib/fss-edge.js`), then the collector in process. It serves only this
   site's forms.
@@ -2035,14 +2035,14 @@ contain its own hash, `git log -- hackathon/README.md` shows which commit added 
 - URLs: [AWS deployment status](#aws-deployment-status).
 - Import from cURL handles Resend's `"to": ["…"]`: Make parameter on the element (unit test).
 
-### IAM roles in the Forms dev account (checkpoint, 2026-12-11)
+### IAM roles for the workflow consumer, API, demo services and collector (checkpoint, 2026-12-11)
 
 - Created, after approval:
   - `vega-service-role-forms-workflow-consumer`, `-api`, `-demo` and `-collector`;
   - one customer-managed policy each, from the repository's JSON;
   - tags `project=forms-workflow`, `env=dev`.
-- New `aws/forms-workflow-collector/`: the project's own collector's role (limited to this site's
-  FSS cache entries and uploads).
+- New `aws/forms-workflow-collector/`: the collector's role (limited to this site's FSS cache
+  entries and uploads).
 - Next phases: [deployment status](#aws-deployment-status).
 
 ### Published sheets on pages, no page metadata (checkpoint, 2026-12-11)
