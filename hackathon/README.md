@@ -4075,3 +4075,8 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
   `?ref=local` reaches a gateway on localhost; other refs need the gateway on an HTTPS URL.
   Forms in DA are documents with the form JSON as code: DA's editor isn't a form editor.
 - Workflow submit is for adaptive (JSON) forms; document-based forms aren't supported.
+- `da:seed --remove-sheets` / `--only-remove` didn't take effect on the real site: DA's `DELETE`
+  on `/source` answers 204 even when nothing was deleted, and admin.hlx.page refuses to unpublish
+  while it still sees the source. The old sheets (`/forms/claim.json`, `/forms/review.json`,
+  `/forms/claim-sheet.json`, `/forms/claim-sheet-page`) are left in place by choice; the forms
+  don't use them.
