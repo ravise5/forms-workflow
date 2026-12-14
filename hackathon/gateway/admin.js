@@ -57,6 +57,17 @@ const RUN_STATUSES = {
   failed: ['FAILED', 'DELIVERY_FAILED'],
 };
 
+/**
+ * What a finished run decided: the workflow's `decision.outcome` output when it sets one
+ * (approved, rejected), else its final status (completed, rejected). A rejection is an outcome,
+ * not a failure: the run succeeded.
+ */
+function runOutcome(submission) {
+  const outcome = submission.outputs?.decision?.outcome;
+  if (typeof outcome === 'string' && /^[a-z][a-z0-9_ -]{0,39}$/i.test(outcome)) return outcome.toLowerCase();
+  return submission.status.toLowerCase();
+}
+
 function readForm(form) {
   if (!isPlainObject(form) || typeof form.path !== 'string' || !form.path.startsWith('/')) {
     throw new HttpError(400, 'invalid_body', 'form.path is required');
@@ -182,7 +193,7 @@ export function createAdminApi({
     const stats = {};
     submissions.filter((s) => s.type === 'created').forEach((s) => {
       const entry = stats[s.automationId] || {
-        total: 0, tests: 0, done: 0, rejected: 0, waiting: 0, failed: 0, running: 0, lastRunAt: null,
+        total: 0, tests: 0, done: 0, rejected: 0, waiting: 0, failed: 0, running: 0, finished: 0, outcomes: {}, lastRunAt: null,
       };
       if (s.test) {
         entry.tests += 1;
@@ -190,6 +201,11 @@ export function createAdminApi({
         entry.total += 1;
         const bucket = Object.keys(RUN_STATUSES).find((k) => RUN_STATUSES[k].includes(s.status)) || 'running';
         entry[bucket] += 1;
+        if (bucket === 'done' || bucket === 'rejected') {
+          entry.finished += 1;
+          const outcome = runOutcome(s);
+          entry.outcomes[outcome] = (entry.outcomes[outcome] || 0) + 1;
+        }
         if (!entry.lastRunAt || s.createdAt > entry.lastRunAt) entry.lastRunAt = s.createdAt;
       }
       stats[s.automationId] = entry;

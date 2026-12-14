@@ -450,6 +450,11 @@ async function importFromCurl(raj, env) {
 }
 
 async function checkRuns(raj) {
+  // the list counts finished runs by outcome; the rate is about runs, not outcomes
+  await raj.click('a[href="#automations"]');
+  await raj.waitForSelector('[data-table="automations"] [data-runs]');
+  assert.deepEqual(await raj.$$eval('[data-table="automations"] [data-runs]', (l) => l.map((c) => c.textContent)), ['1 finished · 1 approved (100% succeeded)']);
+  log('Automations: the list says "1 finished · 1 approved (100% succeeded)"');
   await raj.click('a[href="#runs"]');
   await raj.waitForSelector('[data-table="runs"]');
   await raj.click('[data-table="runs"] tbody tr:has-text("submission"):not(:has-text("test")) a');

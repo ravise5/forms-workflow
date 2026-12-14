@@ -53,7 +53,8 @@ const STATUS_KINDS = {
   PROCESSING: 'info',
   IN_REVIEW: 'notice',
   AWAITING_INPUT: 'notice',
-  REJECTED: 'negative',
+  // an outcome, not a failure: the run succeeded
+  REJECTED: 'neutral',
   FAILED: 'negative',
   DELIVERY_FAILED: 'negative',
   succeeded: 'positive',
@@ -63,8 +64,13 @@ const STATUS_KINDS = {
   ok: 'positive',
 };
 
+const STATUS_HINTS = {
+  REJECTED: 'Finished with the outcome "rejected". The run succeeded.',
+  FAILED: 'The run failed',
+};
+
 export function statusBadge(status) {
-  return badge(String(status || 'unknown').replace(/_/g, ' ').toLowerCase(), STATUS_KINDS[status] || 'neutral');
+  return badge(String(status || 'unknown').replace(/_/g, ' ').toLowerCase(), STATUS_KINDS[status] || 'neutral', STATUS_HINTS[status]);
 }
 
 /** Says which generator produced a workflow. Only real LLM output is labeled as AI. */

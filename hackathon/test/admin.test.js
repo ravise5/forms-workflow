@@ -209,6 +209,37 @@ test('generating again updates the saved draft, with the new generation\'s label
   assert.equal((await call('GET', 'automations')).body.automations.length, 1);
 });
 
+test('counts finished runs by outcome: a rejection is an outcome, not a failure', async () => {
+  const { call, store } = await setup();
+  const generated = (await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' })).body;
+  const { body: draft } = await call('POST', 'automations', { name: 'Claims', form: DEMO_FORM, definition: generated.definition });
+  const run = (id, status, extra = {}) => store.put(`submission:${id}`, {
+    id, type: 'created', automationId: draft.id, status, createdAt: `2026-12-1${id.length}T00:00:00Z`, ...extra,
+  });
+  await run('a', 'COMPLETED', { outputs: { decision: { outcome: 'approved', by: 'adjuster' } } });
+  await run('bb', 'REJECTED', { outputs: { decision: { outcome: 'rejected', by: 'adjuster' } } });
+  await run('ccc', 'COMPLETED');
+  await run('dddd', 'IN_REVIEW');
+  await run('eeeee', 'FAILED');
+  await run('ffffff', 'COMPLETED', { test: true });
+  await store.put('submission:r', {
+    id: 'r', type: 'resumed', automationId: draft.id, status: 'COMPLETED', resumeOf: 'bb', createdAt: '2026-12-13T00:00:00Z',
+  });
+  const { stats } = (await call('GET', 'automations')).body.automations.find((a) => a.id === draft.id);
+  assert.deepEqual(stats, {
+    total: 5,
+    tests: 1,
+    done: 2,
+    rejected: 1,
+    waiting: 1,
+    failed: 1,
+    running: 0,
+    finished: 3,
+    outcomes: { approved: 1, rejected: 1, completed: 1 },
+    lastRunAt: '2026-12-15T00:00:00Z',
+  });
+});
+
 test('generates, saves, tests and activates an automation', async () => {
   const { call, engine, gateway } = await setup();
   await connect(call);

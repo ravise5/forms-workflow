@@ -343,7 +343,7 @@ existing resource was changed:
 | CloudWatch Logs | `/aws/lambda/forms-workflow-demo-mocks`, `/aws/lambda/forms-workflow-demo-acme-fraud` | Retention 14 days (2026-12-11) |
 | Lambda | `vega--forms-workflow-service`, alias `0_1_0` | The workflow runtime (helix-deploy). Node 22, 2048 MB, 600 s. Settings from `/helix-deploy/vega/forms-workflow-service` (2026-12-11) |
 | SQS event source mapping | `form-submission-workflow.fifo` → `vega--forms-workflow-service:0_1_0` | Batch size 1, `ReportBatchItemFailures`, maximum concurrency 5. Created disabled; **enabled** after the connections moved to the cloud mocks (2026-12-11). Off while `local:aws` runs: [switching](#switching-between-the-cloud-and-localaws) |
-| Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11). Version 3 adds `DEMO_MOCKS_URL` and `MOCK_CREDENTIALS_IN`; version 4 adds the origin `https://*.preview.da.live` to `CORS_ALLOWED_ORIGINS`, where Experience Workspace frames the app (2026-12-11) |
+| Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11). Version 3 adds `DEMO_MOCKS_URL` and `MOCK_CREDENTIALS_IN`; version 4 adds the origin `https://*.preview.da.live` to `CORS_ALLOWED_ORIGINS`, where Experience Workspace frames the app (2026-12-11); version 5 has the cURL import's `$'…'` quoting and values list (2026-12-14) |
 | Connections (data) | `slack`, `email`, `salesforce`, `acme-fraud-check` of `ravise5/forms-workflow` | On the demo services' Lambdas, with the demo secret's mock credentials (their secrets updated in place), by `npm run aws:connections -- cloud --yes`. Acme Fraud Check's tools rediscovered there. Other connections untouched (2026-12-11) |
 | Lambda + Function URL | `vega--forms-workflow-collector`, alias `1_10_2` | The project's own FSS collector: https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path} ([details](aws/forms-workflow-collector/README.md)). Node 22, 1024 MB, 60 s; only this site's forms (2026-12-11) |
 | Secrets Manager | `/helix-deploy/vega/forms-workflow-collector` | `{}`: helix-shared-secrets needs the function's secret to exist (2026-12-11) |
@@ -592,7 +592,7 @@ Experience Workspace, it uses the SDK's IMS token and site, and lists and update
 
 | Screen | What you can do |
 |---|---|
-| **Automations** (`#automations`) | List: form, status, generator, run counts and success rate. Detail: the workflow as a read-only diagram (click a step for its settings), field mapping, requirements, recent runs; **Edit workflow**, **Pause** / **Activate**, **Continue setup** for drafts. The pre-configured automation is read-only. |
+| **Automations** (`#automations`) | List: form, status, generator, and runs by outcome with the success rate, e.g. *2 finished · 1 approved · 1 rejected (100% succeeded)*. An outcome is the workflow's `decision.outcome` output (else its final status); a rejection is an outcome, not a failure, so the rate counts runs that failed (`FAILED`, `DELIVERY_FAILED`) against those that finished. Waiting, running and failed runs are listed only when there are some. In **Runs**, `rejected` is a neutral badge, not red. Detail: the workflow as a read-only diagram (click a step for its settings), field mapping, requirements, recent runs; **Edit workflow**, **Pause** / **Activate**, **Continue setup** for drafts. The pre-configured automation is read-only. |
 | **New automation** (`#new`) | The wizard below. |
 | **Connections** (`#connections`) | A catalog of everything automations can use, connected once by an admin ([details](#connections-catalog)). Tiles grouped **Needs attention** (errors, missing credentials, and services automations are waiting for), **Connected** and **Available** (presets and mock services not added yet), with search (names, tools and actions) and filter chips; each tile opens a **drawer** with Test, tools or actions, credentials, *Used by* and activity. One **Add connection** picker: suggested services, then **MCP server**, **REST API**, **REST preset…** or **Import from cURL**. Two kinds of connection: MCP servers and REST APIs. The tab shows how many need attention. |
 | Header | **Platform chip**: `✦ AI: <model> · Local engine ▾` (or `No AI · rules`) on every tab; its popover shows the LLM provider and the engines, and opens **All secrets** (every secret the gateway holds, masked). |
@@ -1723,6 +1723,19 @@ LLM](#enabling-a-real-llm).
 
 ## Changelog
 
+### Runs by outcome (checkpoint, 2026-12-14)
+
+- The Automations list said *2 · 1 done (50% success)* for two successful cloud runs, one approved
+  and one rejected by the adjuster. It now says *2 finished · 1 approved · 1 rejected (100%
+  succeeded)*: finished runs by outcome, then waiting, running and failed ones when there are any;
+  the rate is about runs (failed or not), not outcomes.
+- The gateway's run stats add `finished` and `outcomes` (`decision.outcome`, else the final status);
+  the existing counts stay. With an older gateway, the app shows *completed* and *rejected*.
+- **Runs**: the `rejected` badge is neutral (it was red, like `failed`), with a tooltip.
+- Code: `gateway/admin.js` (`runStats`, `runOutcome`), `views/run-stats.js` (new, `describeRuns`),
+  `views/automations.js`, `dom.js`. Tests: `test/admin.test.js`,
+  `../test/unit/form-automations-run-stats.test.js`.
+
 ### Import from cURL: Resend's own sample, and the values in the request (checkpoint, 2026-12-14)
 
 - **`$'…'` quoting**: the parser reads bash ANSI-C quoting with its escapes (`\n`, `\t`, `\'`,
@@ -1740,8 +1753,8 @@ LLM](#enabling-a-real-llm).
   (`$'…'` with `\n`, `\'` and `\u`; Resend's exact sample), `test/admin.test.js`,
   `../test/unit/form-automations-curl-params.test.js`, `../test/unit/form-automations-wizard.test.js`,
   `smoke:browser`.
-- The parser runs on the gateway, so the cloud needs the API Lambda redeployed for this; until
-  then the cloud reads `'…'` quoting only and imports every value as fixed (switch the rows by hand).
+- The parser runs on the gateway: the cloud API was redeployed (version 5, same URL); helix-deploy's
+  API Gateway permission was removed again.
 
 ### New automation wizard, Option A v2 "Guided" (checkpoint, 2026-12-14)
 
@@ -2480,7 +2493,7 @@ longer validate.
 | `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; the browser switched with `?workflow-env=local`; Maya's claim on the real DA form on aem.page (the sheet linked from `/forms/claim`, or an older page with the JSON inline) through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link (the switch kept), prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
 | `npm run smoke:cloud` | `hackathon/` | Chromium against the cloud deployment, nothing else on the laptop. Checks: the event source mapping on, the queue and dead-letter queue empty, `auto_claims_fnol` active, its connections on the cloud mocks, the API's CORS for the app in Experience Workspace (`{ref}--{site}--{org}.preview.da.live`) and the collector's for aem.page. The app on aem.page calls the cloud API and asks for sign-in (admin calls need IMS: not tried). Maya's claim on `/forms/claim` with no switch → the collector's Function URL → SNS → the queue → the workflow Lambda → In review; Ana's review from the cloud mock Slack → Approved; the mock email and Salesforce case; the run read from the runs table; CloudWatch errors in the five functions (Node deprecation warnings listed apart). Deletes the submissions, runs, review links and photos. Options: `--local-code`, `--keep`, `--headed`, `--checks` (only the checks, no submission) | AWS credentials for the Forms dev account (the aws CLI and the SDK), root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
-| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) the cURL values list (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
+| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) the cURL values list (`test/unit/form-automations-curl-params.test.js`), the list's runs by outcome (`test/unit/form-automations-run-stats.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
 
@@ -2752,9 +2765,6 @@ Resend sends real email. Without a verified domain it sends from `onboarding@res
    It shows the base URL `https://api.resend.com`, the action `POST /emails`, a Bearer token and
    your key masked. Tick **Store this credential**: it goes to Secrets Manager and is never shown
    again.
-   - Until the cloud API is redeployed with the 2026-12-14 parser (see the changelog), it doesn't
-     read `$'…'`: delete the `$` before the body's quote, then switch `to[0]`, `subject` and
-     `html` to **Filled in per automation** yourself.
 3. **Values in the request** lists the body: `to[0]`, `subject` and `html` are **Filled in per
    automation** (`{{to}}`, `{{subject}}`, `{{html}}`), and `from` is **Fixed**. Keep it so, or
    switch any row. Name the connector *Resend*, **Create connector and action**, then **Test**:

@@ -6,6 +6,7 @@ import {
 import {
   createDiagram, icon, summarize, TYPE_INFO,
 } from './diagram.js';
+import { RATE_HINT, describeRuns } from './run-stats.js';
 import { locate } from './workflow-edit.js';
 import { refinedBadge } from './workflow-editor.js';
 
@@ -62,16 +63,13 @@ function workflowView(app, definition, { connections, formTitle }) {
 }
 
 function runsCell(stats) {
-  if (!stats.total) return h('span', { class: 'fa-muted' }, stats.tests ? `${stats.tests} test run(s)` : 'none yet');
-  const finished = stats.done + stats.rejected + stats.failed;
-  const rate = finished ? Math.round((stats.done / finished) * 100) : null;
+  const runs = describeRuns(stats);
+  if (!runs) return h('span', { class: 'fa-muted' }, stats.tests ? `${stats.tests} test run(s)` : 'none yet');
   return h(
     'span',
-    {},
-    `${stats.total} · ${stats.done} done`,
-    stats.waiting ? ` · ${stats.waiting} waiting` : '',
-    stats.failed ? ` · ${stats.failed} failed` : '',
-    rate !== null ? h('span', { class: 'fa-muted' }, ` (${rate}% success)`) : null,
+    { dataset: { runs: runs.text } },
+    runs.text,
+    runs.rate !== null ? h('span', { class: 'fa-muted', title: RATE_HINT }, ` (${runs.rate}% succeeded)`) : null,
   );
 }
 
