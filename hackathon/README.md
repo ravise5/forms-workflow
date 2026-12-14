@@ -343,7 +343,7 @@ existing resource was changed:
 | CloudWatch Logs | `/aws/lambda/forms-workflow-demo-mocks`, `/aws/lambda/forms-workflow-demo-acme-fraud` | Retention 14 days (2026-12-11) |
 | Lambda | `vega--forms-workflow-service`, alias `0_1_0` | The workflow runtime (helix-deploy). Node 22, 2048 MB, 600 s. Settings from `/helix-deploy/vega/forms-workflow-service` (2026-12-11) |
 | SQS event source mapping | `form-submission-workflow.fifo` → `vega--forms-workflow-service:0_1_0` | Batch size 1, `ReportBatchItemFailures`, maximum concurrency 5. Created disabled; **enabled** after the connections moved to the cloud mocks (2026-12-11). Off while `local:aws` runs: [switching](#switching-between-the-cloud-and-localaws) |
-| Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11). Version 3 adds `DEMO_MOCKS_URL` and `MOCK_CREDENTIALS_IN`; version 4 adds the origin `https://*.preview.da.live` to `CORS_ALLOWED_ORIGINS`, where Experience Workspace frames the app (2026-12-11); version 5 has the cURL import's `$'…'` quoting and values list (2026-12-14) |
+| Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11). Version 3 adds `DEMO_MOCKS_URL` and `MOCK_CREDENTIALS_IN`; version 4 adds the origin `https://*.preview.da.live` to `CORS_ALLOWED_ORIGINS`, where Experience Workspace frames the app (2026-12-11); version 5 has the cURL import's `$'…'` quoting and values list; version 6 counts runs by outcome (2026-12-14) |
 | Connections (data) | `slack`, `email`, `salesforce`, `acme-fraud-check` of `ravise5/forms-workflow` | On the demo services' Lambdas, with the demo secret's mock credentials (their secrets updated in place), by `npm run aws:connections -- cloud --yes`. Acme Fraud Check's tools rediscovered there. Other connections untouched (2026-12-11) |
 | Lambda + Function URL | `vega--forms-workflow-collector`, alias `1_10_2` | The project's own FSS collector: https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path} ([details](aws/forms-workflow-collector/README.md)). Node 22, 1024 MB, 60 s; only this site's forms (2026-12-11) |
 | Secrets Manager | `/helix-deploy/vega/forms-workflow-collector` | `{}`: helix-shared-secrets needs the function's secret to exist (2026-12-11) |
@@ -1782,7 +1782,8 @@ LLM](#enabling-a-real-llm).
   succeeded)*: finished runs by outcome, then waiting, running and failed ones when there are any;
   the rate is about runs (failed or not), not outcomes.
 - The gateway's run stats add `finished` and `outcomes` (`decision.outcome`, else the final status);
-  the existing counts stay. With an older gateway, the app shows *completed* and *rejected*.
+  the existing counts stay. With an older gateway, the app shows *completed* and *rejected*. The
+  cloud API has it since version 6 (helix-deploy's API Gateway permission removed again).
 - **Runs**: the `rejected` badge is neutral (it was red, like `failed`), with a tooltip.
 - Code: `gateway/admin.js` (`runStats`, `runOutcome`), `views/run-stats.js` (new, `describeRuns`),
   `views/automations.js`, `dom.js`. Tests: `test/admin.test.js`,
