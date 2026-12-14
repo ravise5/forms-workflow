@@ -2,7 +2,8 @@
 import assert from 'assert';
 import {
   checkGatewayUrl, formDocument, isFormDefinition, LOCAL_GATEWAY, pagesRef, readFormDocument,
-  readFormLink, readSheetForm, resolveGateway, writeFormDocument, writeSheetWorkflow,
+  readFormLink, readSheetForm, resolveGateway, sheetWorkflowProblem, writeFormDocument,
+  writeSheetWorkflow,
 } from '../../tools/form-automations/ew.js';
 
 describe('Form Automations in Experience Workspace', () => {
@@ -179,6 +180,16 @@ describe('Form Automations in Experience Workspace', () => {
       const noSubmit = single();
       noSubmit.data.pop();
       assert.throws(() => writeSheetWorkflow(noSubmit, 'a', { action: ACTION }), /no submit button/);
+    });
+
+    it('says up front why a sheet can\'t submit to an automation, without changing it', () => {
+      assert.equal(sheetWorkflowProblem(single()), null);
+      assert.equal(sheetWorkflowProblem(workbook()), null);
+      const external = single();
+      external.data[3].Action = 'https://docs.google.com/spreadsheets/d/x';
+      const before = JSON.stringify(external);
+      assert.match(sheetWorkflowProblem(external), /SharePoint or Google/);
+      assert.equal(JSON.stringify(external), before);
     });
   });
 });

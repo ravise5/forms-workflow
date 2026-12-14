@@ -344,8 +344,11 @@ const GROUP_TITLES = {
 
 /* ---------- drawer ---------- */
 
-function alerts(c, { back, showPanel, refreshTools }) {
+function alerts(c, {
+  back, note, showPanel, refreshTools,
+}) {
   const list = [];
+  if (note) list.push(h('div', { class: 'fa-alert fa-alert-info', dataset: { panel: 'for-step' } }, h('div', {}, note)));
   if (back) {
     list.push(h(
       'div',
@@ -614,7 +617,9 @@ function connectionDrawer(app, ctx, id, { panel: firstPanel = null, arg: firstAr
       h(
         'div',
         { class: 'fa-drawer-body' },
-        alerts(c, { back: ctx.back, showPanel: drawer.showPanel, refreshTools }),
+        alerts(c, {
+          back: ctx.back, note: ctx.note, showPanel: drawer.showPanel, refreshTools,
+        }),
         panel ? h('div', { class: 'fa-drawer-panel' }, panel) : null,
         c.type === 'mcp' ? toolsSection(c, drawer.showPanel) : rest.list,
         credentialsSection(app, c, drawer.showPanel),
@@ -647,10 +652,13 @@ const TYPE_CHOICES = [
 /**
  * The "Add connection" picker. ctx: {overview, suggestions, added(connection, info), back}.
  * @param {Object} start - {form: 'mcp' | 'rest' | 'curl' | 'presets' | 'service', preset, name,
- *   command, needed}
+ *   command, needed, wizard}. wizard: {service, note, presets: {mcp, rest}} opens it over the New
+ *   automation wizard for one service: "Connect <service>", a "Connect with" switch instead of the
+ *   other connection types, and "Open in Connections".
  */
 function addConnectionModal(app, ctx, start = {}) {
-  const overlay = openOverlay(app.layer, { kind: 'modal', label: 'Add connection', className: 'fa-modal-picker' });
+  const { wizard } = start;
+  const overlay = openOverlay(app.layer, { kind: 'modal', label: wizard ? `Connect ${wizard.service}` : 'Add connection', className: 'fa-modal-picker' });
   const body = h('div', { class: 'fa-modal-body', dataset: { panel: 'add-connection' } });
   const forWhom = start.needed?.automations?.length
     ? h('div', { class: 'fa-alert fa-alert-info' }, h('div', {}, `For ${start.needed.automations.map((a) => `“${a.name}”${a.stepName ? ` (step “${a.stepName}”)` : ''}`).join(', ')}.`))
@@ -658,23 +666,48 @@ function addConnectionModal(app, ctx, start = {}) {
   const backNote = ctx.back
     ? h('div', { class: 'fa-alert fa-alert-info', dataset: { panel: 'back' } }, h('div', {}, 'For your new automation. You\'ll go back to it when you\'re done. ', h('a', { href: '#new' }, 'Back to the automation')))
     : null;
+  const close = h('button', {
+    type: 'button', class: 'fa-icon-button', 'aria-label': 'Close', onClick: overlay.close,
+  }, '×');
+  const described = wizard && (wizard.presets?.mcp || wizard.presets?.rest)?.description;
+  const openInConnections = wizard ? h('a', {
+    class: 'fa-link',
+    href: `#connections?${new URLSearchParams({ add: start.preset?.id || '', kind: start.form, name: wizard.service })}`,
+    onClick: () => overlay.close(),
+  }, 'Open in Connections ↗') : null;
   setContent(
     overlay.panel,
-    h('div', { class: 'fa-modal-head' }, h('h2', {}, 'Add connection'), h('button', {
-      type: 'button', class: 'fa-icon-button', 'aria-label': 'Close', onClick: overlay.close,
-    }, '×')),
-    h('div', { class: 'fa-modal-notes' }, backNote, forWhom),
+    wizard
+      ? h('div', { class: 'fa-modal-head' }, logo(wizard.service, { size: 36, ghost: !described }), h('div', { class: 'fa-grow' }, h('h2', {}, `Connect ${wizard.service}`), described ? h('p', { class: 'fa-muted' }, described) : null), close)
+      : h('div', { class: 'fa-modal-head' }, h('h2', {}, 'Add connection'), close),
+    h('div', { class: 'fa-modal-notes' }, backNote, forWhom, wizard?.note ? h('div', { class: 'fa-alert fa-alert-info', dataset: { panel: 'for-step' } }, h('div', {}, wizard.note)) : null),
     body,
-    h('div', { class: 'fa-modal-foot' }, h('span', { class: 'fa-muted fa-grow' }, 'Connected once, usable by every automation.'), button('Cancel', overlay.close, { kind: 'link' })),
+    h('div', { class: 'fa-modal-foot' }, h('span', { class: 'fa-muted fa-grow' }, 'Connected once, usable by every automation. ', openInConnections), wizard ? null : button('Cancel', overlay.close, { kind: 'link' })),
   );
   const added = (connection, info) => {
     overlay.close();
     ctx.added(connection, info);
   };
   let showChoices;
+  // eslint-disable-next-line prefer-const
+  let showForm;
   const backButton = () => button('← All connection types', () => showChoices(), { kind: 'link' });
-  const showForm = (form, options = {}) => {
-    const onCancel = () => showChoices();
+  // over the wizard: one service, three ways to connect it
+  const connectWith = (current) => h(
+    'div',
+    { class: 'fa-connect-with' },
+    h('span', { class: 'fa-connect-with-label' }, 'Connect with'),
+    h('div', { class: 'fa-seg', role: 'group', 'aria-label': 'Connect with' }, [['mcp', 'MCP server'], ['rest', 'REST API'], ['curl', 'Import from cURL']].map(([kind, label]) => h('button', {
+      type: 'button',
+      'aria-pressed': String(kind === current),
+      dataset: { connectWith: kind },
+      onClick: () => showForm(kind, {
+        name: wizard.service, preset: wizard.presets?.[kind] || { name: wizard.service },
+      }),
+    }, label))),
+  );
+  showForm = (form, options = {}) => {
+    const onCancel = () => (wizard ? overlay.close() : showChoices());
     let content;
     if (form === 'mcp') {
       content = addMcpForm(app, { preset: options.preset || { name: options.name || '' }, onAdded: (c) => added(c, { kind: 'mcp' }), onCancel });
@@ -724,7 +757,7 @@ function addConnectionModal(app, ctx, start = {}) {
         ))),
       );
     }
-    setContent(body, backButton(), content);
+    setContent(body, wizard ? connectWith(form) : backButton(), content);
     body.querySelector('input:not([type="hidden"]), textarea')?.focus();
   };
   showChoices = () => {
@@ -809,6 +842,67 @@ function addConnectionModal(app, ctx, start = {}) {
   if (start.form) showForm(start.form, start);
   else showChoices();
   return overlay;
+}
+
+/**
+ * Connects the service a placeholder step waits for without leaving the New automation wizard: the
+ * Add connection form over it, prefilled from the "Ready to connect" suggestion. onConnected(c)
+ * runs once the connection can serve the step: an MCP server, or a REST connector with actions
+ * (one added without any opens its drawer to import them; closing the drawer connects the step).
+ * @param {Object} options - {service, stepName, automationName, onConnected}
+ */
+export async function connectInPlace(app, {
+  service, stepName, automationName, onConnected,
+}) {
+  const suggestions = app.session.suggestions?.connections || [];
+  let overview = await app.api.get('connections');
+  let drawer = null;
+  const forService = (kind) => suggestions.find((sg) => (sg.type || 'mcp') === kind && !sg.preset
+    && (squash(sg.name).includes(squash(service)) || squash(sg.id).includes(squash(service))));
+  const presets = { mcp: forService('mcp'), rest: forService('rest') };
+  const note = `For “${stepName}”${automationName ? ` in “${automationName}”` : ''}. When it's added, the step is connected in place and you stay here.`;
+  const ctx = {
+    back: false,
+    get overview() { return overview; },
+    suggestions,
+    find: (id) => overview.connections.find((c) => c.id === id),
+    examplesFor: (c) => suggestions
+      .find((sg) => sg.id === c.id || (sg.baseUrl && sg.baseUrl === c.baseUrl))?.curl || [],
+    onClose: () => {},
+    reload: async () => {
+      overview = await app.api.get('connections');
+      app.setAttention?.(attentionCount(overview));
+      if (drawer?.isOpen()) drawer.render();
+    },
+  };
+  ctx.added = async (connection) => {
+    await ctx.reload();
+    const added = ctx.find(connection.id) || connection;
+    if (added.type !== 'rest' || (added.actions || []).length) {
+      await onConnected(added);
+      return;
+    }
+    // a REST connector without actions: import them from cURL, then the step is connected
+    drawer = connectionDrawer(app, {
+      ...ctx,
+      note: `${note.replace(/ When it's added.*$/, '')} Add the action it needs (Import from cURL), then close this panel: the step is connected to ${added.name}.`,
+      onClose: async () => {
+        drawer = null;
+        await ctx.reload();
+        const latest = ctx.find(added.id);
+        if (latest?.actions?.length) await onConnected(latest);
+        else app.toast(`${added.name} has no actions yet, so the step isn't connected. Add one in Connections, then Connect again.`, 'negative');
+      },
+    }, added.id, { panel: 'import' });
+  };
+  let form = 'mcp';
+  if (presets.rest && !presets.mcp) form = 'rest';
+  return addConnectionModal(app, ctx, {
+    form,
+    preset: presets[form] || { name: service },
+    name: service,
+    wizard: { service, note, presets },
+  });
 }
 
 /* ---------- page ---------- */

@@ -11,8 +11,8 @@
  *    instead.
  */
 import {
-  isFormDefinition, pagesRef, readFormDocument, readFormLink, readSheetForm, writeFormDocument,
-  writeSheetWorkflow,
+  isFormDefinition, pagesRef, readFormDocument, readFormLink, readSheetForm, sheetWorkflowProblem,
+  writeFormDocument, writeSheetWorkflow,
 } from './ew.js';
 
 export class ApiError extends Error {
@@ -147,8 +147,11 @@ function describeForm(path, definition, pageUrl) {
   };
 }
 
-/** A DA sheet form, described like an adaptive form (`kind: 'sheet'`). */
-function describeSheetForm(path, sheet, pageUrl) {
+/**
+ * A DA sheet form, described like an adaptive form (`kind: 'sheet'`). `unsupported`: why
+ * Activate couldn't point it at an automation (e.g. it submits to a SharePoint spreadsheet).
+ */
+function describeSheetForm(path, sheet, pageUrl, unsupported = null) {
   return {
     path,
     title: sheet.title || path.split('/').pop().replace(/\.json$/, ''),
@@ -158,6 +161,7 @@ function describeSheetForm(path, sheet, pageUrl) {
     resumeOnly: sheet.resumeOnly,
     pageUrl,
     kind: 'sheet',
+    unsupported,
   };
 }
 
@@ -231,7 +235,10 @@ export function createContent({
    */
   function describe(path, source, page = null) {
     const sheet = sheetOf(path, source);
-    if (sheet) return describeSheetForm(path, sheet, page ? pageUrl(page) : null);
+    if (sheet) {
+      const problem = sheetWorkflowProblem(source);
+      return describeSheetForm(path, sheet, page ? pageUrl(page) : null, problem);
+    }
     return describeForm(path, definitionOf(path, source), pageUrl(path));
   }
 

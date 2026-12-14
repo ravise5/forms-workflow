@@ -239,6 +239,19 @@ export function writeSheetWorkflow(json, automationId, { action }) {
 }
 
 /**
+ * Why a sheet form can't be pointed at an automation (writeSheetWorkflow would refuse it), or
+ * null: shown in the wizard before anyone picks the form.
+ */
+export function sheetWorkflowProblem(json) {
+  try {
+    writeSheetWorkflow(json, 'check', { action: '/check.json' });
+    return null;
+  } catch (e) {
+    return e.message;
+  }
+}
+
+/**
  * The sheet a DA document's form block links to (the recommended way to place a sheet form on a
  * page): its path, when the link is relative or on the site's aem.page|live hosts; else null.
  * @param {string} html - The document's DA source

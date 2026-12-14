@@ -1,17 +1,21 @@
-// Editable workflow diagram for the wizard's review screen: the diagram, a side panel to edit
-// the selected step or insert a new one, live validation against forms-workflow/v1 (by the
-// gateway, so it's the same check as on save), undo, and refinement with a follow-up
-// instruction that shows what changed.
+// Editable workflow diagram for the wizard's Review step: the diagram at full width, a side panel
+// that opens beside it only while a step (or the Trigger's field mapping) is selected, live
+// validation against forms-workflow/v1 (by the gateway, so it's the same check as on save, shown
+// in the wizard's bottom bar), undo, and "Ask for a change": a follow-up instruction whose result
+// is one line with Undo.
 /* eslint-disable no-use-before-define -- the editor's functions call each other */
 import {
-  badge, button, details, h, jsonBlock, setContent,
+  badge, button, h, jsonBlock, openOverlay, openPopover, setContent,
 } from '../dom.js';
 import { createDiagram, humanize, readable } from './diagram.js';
 import { runWithProgress } from './progress.js';
 import { renderInsertMenu, renderStepEditor } from './step-editor.js';
 import {
-  allSteps, createStep, insertStep, listAt, locate, placeholderSteps,
+  allSteps, createStep, insertStep, listAt, locate,
 } from './workflow-edit.js';
+
+/** The Trigger's key in the diagram: selecting it opens the field mapping. */
+export const TRIGGER = ':start';
 
 const MAX_HISTORY = 60;
 
@@ -84,22 +88,40 @@ function changeList(changes, before, after) {
   return h('ul', { class: 'fa-changes' }, rows, general);
 }
 
+/** The first change of a refinement as text parts: [name, what, before, after]. */
+function firstChange(changes) {
+  const step = changes.steps.find((c) => c.settings?.length) || changes.steps[0];
+  if (step?.settings?.length) {
+    const [setting] = step.settings;
+    const path = setting.path.replace(/^when\.(all|any)\[(\d+)\]\./, (m, g, i) => `condition ${Number(i) + 1} `)
+      .replace(/^notify\./, 'review request ').replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+    return [step.name, `${path.replace(/\s*value$/, '')}:`, readable(setting.before ?? '(none)'), readable(setting.after ?? '(none)')];
+  }
+  if (step) return [step.name, step.kinds.join(', '), null, null];
+  const [general] = changes.general;
+  return general ? [general.path, '', general.before ?? '(none)', general.after ?? '(none)'] : ['', '', null, null];
+}
+
 /**
  * @param {Object} options
  * @param {Object} options.app
- * @param {Object} options.state - wizard state: definition, history, refinementIds, refinements,
- *   selected, generator, reviewFormUrl
+ * @param {Object} options.state - wizard state: definition, baseline, history, refinementIds,
+ *   refinements, selected, generator, reviewFormUrl
  * @param {Array} options.connections
  * @param {Object} options.form - {path, title, fields}
- * @param {Function} options.onChange - ({valid, pending, errors}) => void
+ * @param {Function} options.onChange - ({valid, pending, failed, errors, general}) => void
  * @param {Function} [options.renderConnect] - (step) => element: how to connect a placeholder
+ * @param {Function} [options.renderTrigger] - (close) => element: the Trigger's panel
+ * @param {Array} [options.menuItems] - more [label, onClick] entries for the ⋯ menu
+ * @returns {{el, askEl, changeEl, apply, select, undo, flush, valid, validation}}
  */
 export function createWorkflowEditor({
-  app, state, connections, form, onChange = () => {}, renderConnect,
+  app, state, connections, form, onChange = () => {}, renderConnect, renderTrigger, menuItems = [],
 }) {
   state.history = state.history || [];
   state.refinementIds = state.refinementIds || [];
   state.refinements = state.refinements || [];
+  const { llm } = app.session;
   let lastKey = null;
   let validation = {
     valid: true, pending: true, errors: {}, general: [],
@@ -110,19 +132,26 @@ export function createWorkflowEditor({
   let changed = {};
   let inserting = null;
 
-  const panel = h('aside', { class: 'fa-panel', 'aria-label': 'Step settings' });
-  const status = h('div', { class: 'fa-validation', role: 'status', 'aria-live': 'polite' });
-  const refineResult = h('div', { class: 'fa-refine-result' });
-  const definitionJson = h('div', {});
-  const undoButton = button('Undo', () => undo(), { title: 'Undo the last change' });
+  const panel = h('aside', { class: 'fa-panel', 'aria-label': 'Step settings', hidden: true });
+  const changeLine = h('div', { class: 'fa-change-slot' });
+  const refineProgress = h('div', { class: 'fa-progress-slot fa-progress-compact' });
+  const undoButton = h('button', {
+    type: 'button', class: 'fa-icon-button fa-tool-button', title: 'Undo the last change', 'aria-label': 'Undo', onClick: () => undo(),
+  }, '↶');
+  const moreButton = h('button', {
+    type: 'button', class: 'fa-icon-button fa-tool-button', title: 'More', 'aria-label': 'More', 'aria-haspopup': 'menu',
+  }, '⋯');
+  const tools = h('div', { class: 'fa-canvas-tools' }, undoButton, moreButton);
 
   // eslint-disable-next-line prefer-const
   let diagram;
+  // eslint-disable-next-line prefer-const
+  let el;
   const ctx = {
     get definition() { return state.definition; },
     connections,
     renderConnect,
-    llm: app.session.llm,
+    llm,
     ruleTasks: app.session.assess?.ruleTasks,
     get errors() { return validation.errors; },
     toast: (message, kind) => app.toast(message, kind),
@@ -131,8 +160,9 @@ export function createWorkflowEditor({
   };
 
   function renderPanel() {
+    let content = null;
     if (inserting) {
-      setContent(panel, renderInsertMenu(ctx, inserting, (type) => {
+      content = renderInsertMenu(ctx, inserting, (type) => {
         const { list, index } = inserting;
         const target = listAt(state.definition, list, false) || [];
         const step = createStep(type, state.definition, {
@@ -142,33 +172,23 @@ export function createWorkflowEditor({
         apply((def) => insertStep(def, list, index, step), {
           structural: true, select: step.id,
         });
-      }));
-      return;
+      });
+    } else if (state.selected === TRIGGER && renderTrigger) {
+      content = renderTrigger(() => select(null));
+    } else if (state.selected) {
+      content = renderStepEditor(ctx, state.selected);
+      if (!content) state.selected = null;
     }
-    const editor = state.selected && renderStepEditor(ctx, state.selected);
-    if (editor) {
-      setContent(panel, editor);
-      return;
-    }
-    state.selected = null;
-    const steps = allSteps(state.definition);
-    setContent(
-      panel,
-      h(
-        'div',
-        { class: 'fa-panel-body fa-panel-empty' },
-        h('h3', {}, 'Edit the workflow'),
-        h('p', {}, 'Click a step in the diagram to change its settings, move it or delete it. Use the + on an arrow to add a step there.'),
-        h('p', { class: 'fa-muted' }, `${steps.length} steps, ${steps.filter((s) => ['decision', 'human_review'].includes(s.type)).length} branching.`),
-        validation.general.length ? h('ul', { class: 'fa-step-errors' }, validation.general.map((e) => h('li', {}, e))) : null,
-      ),
-    );
+    panel.hidden = !content;
+    el.classList.toggle('fa-canvas-with-panel', Boolean(content));
+    setContent(panel, content);
   }
 
   function refreshPanelErrors() {
+    if (panel.hidden || state.selected === TRIGGER || inserting) return;
     const body = panel.querySelector('[data-editing]');
     if (!body) {
-      if (!inserting) renderPanel();
+      renderPanel();
       return;
     }
     const errors = validation.errors[body.dataset.editing] || [];
@@ -179,55 +199,9 @@ export function createWorkflowEditor({
     else if (list) body.querySelector('.fa-panel-head').after(list);
   }
 
-  function renderStatus() {
-    const count = Object.values(validation.errors).flat().length + validation.general.length;
-    const items = [
-      ...validation.general.map((message) => ({ message })),
-      ...Object.entries(validation.errors)
-        .flatMap(([stepId, messages]) => messages.map((message) => ({ stepId, message }))),
-    ];
-    let summary;
-    if (validation.pending) summary = h('span', { class: 'fa-validation-pending' }, 'Checking…');
-    else if (validation.failed) summary = h('span', { class: 'fa-validation-pending' }, `Couldn't check the workflow now (${validation.failed}); it's checked again when you save.`);
-    else if (validation.valid) summary = h('span', { class: 'fa-validation-ok' }, '✓ Valid forms-workflow/v1');
-    else summary = h('span', { class: 'fa-validation-bad' }, `✗ ${count} problem${count === 1 ? '' : 's'} to fix before saving`);
-    // placeholders: the draft can be saved, but not tested or activated
-    const waiting = placeholderSteps(state.definition);
-    const goTo = (id) => (e) => {
-      e.preventDefault();
-      select(id);
-    };
-    setContent(
-      status,
-      summary,
-      waiting.length ? h(
-        'p',
-        { class: 'fa-validation-placeholders', dataset: { placeholders: String(waiting.length) } },
-        `⚠ ${waiting.length} step${waiting.length === 1 ? ' needs' : 's need'} a connection: `,
-        waiting.map((s, i) => [i ? ', ' : '', h('a', { href: '', onClick: goTo(s.id) }, `${s.name || s.id} (${s.needsConnection.service})`)]),
-        '. You can save the draft; testing and activating wait until they\'re connected.',
-      ) : null,
-      !validation.pending && items.length ? h('ul', { class: 'fa-validation-list' }, items.slice(0, 8).map((item) => h(
-        'li',
-        {},
-        item.stepId ? h('a', {
-          href: '',
-          onClick: (e) => {
-            e.preventDefault();
-            select(item.stepId);
-          },
-        }, locate(state.definition, item.stepId)?.step.name || item.stepId) : null,
-        item.stepId ? ': ' : null,
-        item.message,
-      ))) : null,
-    );
-    status.dataset.valid = validation.pending ? 'pending' : String(validation.valid);
-  }
-
   function emit() {
     undoButton.disabled = !state.history.length;
-    setContent(definitionJson, details('Workflow definition (JSON)', jsonBlock(state.definition)));
-    onChange({ valid: validation.valid, pending: validation.pending, errors: validation.errors });
+    onChange({ ...validation });
   }
 
   async function validate() {
@@ -256,14 +230,12 @@ export function createWorkflowEditor({
       };
     }
     diagram.setMarks({ errors: validation.errors, changed });
-    renderStatus();
     refreshPanelErrors();
     emit();
   }
 
   function scheduleValidate(delay = 350) {
     validation = { ...validation, pending: true };
-    renderStatus();
     emit();
     clearTimeout(validateTimer);
     validateTimer = setTimeout(validate, delay);
@@ -303,7 +275,8 @@ export function createWorkflowEditor({
       state.refinements.push(refinement);
     }
     if (nextSelect !== undefined) state.selected = nextSelect;
-    if (state.selected && !locate(next, state.selected)) state.selected = null;
+    const gone = state.selected && state.selected !== TRIGGER && !locate(next, state.selected);
+    if (gone) state.selected = null;
     clearTimeout(renderTimer);
     const redraw = () => {
       diagram.update(state.definition);
@@ -319,6 +292,12 @@ export function createWorkflowEditor({
     return true;
   }
 
+  function clearChange() {
+    changed = {};
+    diagram.setMarks({ errors: validation.errors, changed });
+    changeLine.replaceChildren();
+  }
+
   function undo() {
     const entry = state.history.pop();
     if (!entry) return;
@@ -326,13 +305,12 @@ export function createWorkflowEditor({
     state.definition = entry.definition;
     state.refinementIds = entry.refinementIds;
     state.refinements = entry.refinements;
-    const keep = entry.selected && locate(entry.definition, entry.selected);
+    const keep = entry.selected
+      && (entry.selected === TRIGGER || locate(entry.definition, entry.selected));
     state.selected = keep ? entry.selected : null;
     inserting = null;
-    changed = {};
-    refineResult.replaceChildren();
     diagram.update(state.definition);
-    diagram.setMarks({ errors: validation.errors, changed });
+    clearChange();
     diagram.select(state.selected);
     renderPanel();
     scheduleValidate(0);
@@ -341,12 +319,15 @@ export function createWorkflowEditor({
   diagram = createDiagram({
     definition: state.definition,
     mode: 'edit',
-    llm: app.session.llm,
+    llm,
     ruleTasks: app.session.assess?.ruleTasks,
     connections,
     renderConnect,
     formTitle: form.title,
+    compactAi: true,
+    toolbarStart: tools,
     onSelect: (id) => select(state.selected === id && !inserting ? null : id),
+    onTrigger: renderTrigger ? () => select(state.selected === TRIGGER ? null : TRIGGER) : null,
     onInsert: (position) => {
       inserting = position;
       state.selected = null;
@@ -356,11 +337,61 @@ export function createWorkflowEditor({
     },
   });
 
+  /* ---------- Ask for a change ---------- */
+
   const instruction = h('input', {
-    type: 'text', class: 'fa-refine-input', placeholder: 'e.g. Auto-approve under $1,500 instead', 'aria-label': 'Follow-up instruction',
+    type: 'text', class: 'fa-refine-input', placeholder: 'Ask for a change, e.g. “Auto-approve under $1,500 instead”', 'aria-label': 'Ask for a change',
   });
   const refine = button('Refine', null, { kind: 'secondary' });
-  const refineProgress = h('div', { class: 'fa-progress-slot' });
+  refine.classList.add('fa-button-sm');
+  const showChange = (result, before, record, applied) => {
+    const [name, what, from, to] = applied ? firstChange(result.changes) : [];
+    const count = result.changes.steps.length + result.changes.general.length;
+    const handled = (result.sentences || []).flatMap((s) => s.matched);
+    const more = h(
+      'div',
+      { class: 'fa-change-more', hidden: true },
+      result.refinedBy.fallbackReason ? h('p', { class: 'fa-muted' }, `The LLM was tried first: ${result.refinedBy.fallbackReason}`) : null,
+      h('p', { class: 'fa-muted' }, `“${record.instruction}” · ${result.refinedBy.label}`),
+      handled.length ? h('div', { class: 'fa-badges' }, handled.map((m) => badge(m, 'positive'))) : null,
+      applied ? changeList(result.changes, before, result.definition) : null,
+      result.notes?.length ? h('ul', { class: 'fa-notes' }, result.notes.map((n) => h('li', {}, n))) : null,
+    );
+    const toggle = button('Details', () => {
+      more.hidden = !more.hidden;
+      toggle.setAttribute('aria-expanded', String(!more.hidden));
+    }, { kind: 'link' });
+    toggle.setAttribute('aria-expanded', 'false');
+    setContent(
+      changeLine,
+      h(
+        'div',
+        { class: `fa-change-line${applied ? '' : ' fa-change-line-empty'}`, dataset: { refinedBy: result.refinedBy.type } },
+        h(
+          'div',
+          { class: 'fa-change-row' },
+          refinedBadge(result.refinedBy),
+          applied ? h(
+            'span',
+            { class: 'fa-change-text' },
+            '✎ ',
+            h('strong', {}, name),
+            what ? ` ${what} ` : ' ',
+            from !== null ? [h('del', {}, from), ' → ', h('ins', {}, to)] : null,
+            count > 1 ? h('span', { class: 'fa-muted' }, ` and ${count - 1} more`) : null,
+          ) : h('span', { class: 'fa-change-text' }, `Nothing changed: “${record.instruction}”`),
+          h('span', { class: 'fa-grow' }),
+          toggle,
+          applied ? button('Undo', () => undo(), { kind: 'secondary', title: 'Undo this change' }) : null,
+          h('button', {
+            type: 'button', class: 'fa-icon-button', title: 'Dismiss', 'aria-label': 'Dismiss', onClick: clearChange,
+          }, '×'),
+        ),
+        more,
+      ),
+    );
+    changeLine.querySelector('.fa-change-row .fa-button-secondary')?.classList.add('fa-button-sm');
+  };
   const runRefine = async (result, before) => {
     if (!same(state.definition, before)) {
       throw new Error('The workflow changed while refining. '
@@ -373,35 +404,7 @@ export function createWorkflowEditor({
     changed = Object.fromEntries(result.changes.steps.filter((c) => !c.kinds.includes('removed'))
       .map((c) => [c.stepId, c.kinds.includes('added') ? 'added' : 'changed']));
     diagram.setMarks({ errors: validation.errors, changed });
-    const handled = (result.sentences || []).flatMap((s) => s.matched);
-    setContent(
-      refineResult,
-      h(
-        'div',
-        { class: `fa-refine-card${applied ? '' : ' fa-refine-card-empty'}`, dataset: { refinedBy: result.refinedBy.type } },
-        h(
-          'header',
-          {},
-          refinedBadge(result.refinedBy),
-          h('strong', {}, applied ? ` What changed: “${record.instruction}”` : ` Nothing changed: “${record.instruction}”`),
-          h('span', { class: 'fa-muted' }, ` ${result.refinedBy.label}`),
-        ),
-        result.refinedBy.fallbackReason ? h('p', { class: 'fa-muted' }, `The LLM was tried first: ${result.refinedBy.fallbackReason}`) : null,
-        handled.length ? h('div', { class: 'fa-badges' }, handled.map((m) => badge(m, 'positive'))) : null,
-        applied ? changeList(result.changes, before, result.definition) : null,
-        result.notes?.length ? h('ul', { class: 'fa-notes' }, result.notes.map((n) => h('li', {}, n))) : null,
-        h(
-          'div',
-          { class: 'fa-actions' },
-          applied ? button('Undo this change', () => undo()) : null,
-          button('Dismiss', () => {
-            changed = {};
-            diagram.setMarks({ errors: validation.errors, changed });
-            refineResult.replaceChildren();
-          }),
-        ),
-      ),
-    );
+    showChange(result, before, record, applied);
     if (applied) instruction.value = '';
   };
   const startRefine = async () => {
@@ -442,36 +445,57 @@ export function createWorkflowEditor({
       refine.click();
     }
   });
+  const askEl = h(
+    'div',
+    { class: 'fa-ask', dataset: { panel: 'ask' } },
+    h('span', { class: 'fa-ask-icon', 'aria-hidden': 'true' }, '✦'),
+    instruction,
+    refine,
+  );
 
-  const { llm } = app.session;
+  /* ---------- ⋯ menu ---------- */
+
   const saved = Boolean(state.automation);
-  const reset = button(saved ? 'Revert to saved' : 'Reset to generated', () => {
+  const reset = () => {
     // eslint-disable-next-line no-alert
     if (!window.confirm(`Discard all edits and go back to the ${saved ? 'saved' : 'generated'} workflow? You can undo this.`)) return;
-    changed = {};
-    refineResult.replaceChildren();
+    clearChange();
     apply(() => JSON.parse(JSON.stringify(state.baseline)), {
       structural: true, select: null, clearRefinements: true,
     });
+  };
+  const showJson = () => {
+    const overlay = openOverlay(app.layer, { kind: 'modal', label: 'Workflow definition', className: 'fa-modal-json' });
+    setContent(
+      overlay.panel,
+      h('div', { class: 'fa-modal-head' }, h('div', { class: 'fa-grow' }, h('h2', {}, 'Workflow definition'), h('p', { class: 'fa-muted' }, 'forms-workflow/v1, as it will be saved. Edit a step as JSON in its settings.')), h('button', {
+        type: 'button', class: 'fa-icon-button', 'aria-label': 'Close', onClick: overlay.close,
+      }, '×')),
+      h('div', { class: 'fa-modal-body', dataset: { panel: 'definition-json' } }, jsonBlock(state.definition)),
+    );
+  };
+  moreButton.addEventListener('click', () => {
+    const items = [
+      ['View as JSON', showJson],
+      [saved ? 'Revert to saved' : 'Reset to generated', reset],
+      ...menuItems,
+    ];
+    const menu = openPopover(tools, moreButton, h('div', { class: 'fa-menu', role: 'menu' }, items.map(([label, onClick]) => h('button', {
+      type: 'button',
+      role: 'menuitem',
+      dataset: { menu: label },
+      onClick: () => {
+        menu.close();
+        onClick();
+      },
+    }, label))));
   });
 
-  const el = h(
+  el = h(
     'div',
-    { class: 'fa-editor', dataset: { editor: 'workflow' } },
-    h(
-      'div',
-      { class: 'fa-refine' },
-      h('label', { for: (instruction.id = `fa-refine-${Date.now().toString(36)}`) }, 'Refine with a follow-up instruction'),
-      h('div', { class: 'fa-inline-row' }, instruction, refine),
-      h('p', { class: 'fa-help' }, llm.configured
-        ? `Uses ${llm.label}, with the rule-based refiner (no AI) as fallback. Changes are shown below and in the diagram.`
-        : 'No LLM is configured, so a rule-based refiner (no AI) applies changes it recognizes, such as amount thresholds, the review channel or the Salesforce case, and says what it did not understand.'),
-    ),
-    refineProgress,
-    refineResult,
-    h('div', { class: 'fa-editor-bar' }, status, h('div', { class: 'fa-actions' }, undoButton, reset)),
-    h('div', { class: 'fa-diagram-layout' }, diagram.el, panel),
-    definitionJson,
+    { class: 'fa-canvas fa-editor', dataset: { editor: 'workflow' } },
+    diagram.el,
+    panel,
   );
 
   diagram.select(state.selected || null);
@@ -479,8 +503,12 @@ export function createWorkflowEditor({
   scheduleValidate(0);
   return {
     el,
+    askEl,
+    changeEl: h('div', { class: 'fa-change-wrap' }, refineProgress, changeLine),
     apply,
+    undo,
     select: (id) => select(id),
+    get validation() { return validation; },
     get valid() { return validation.valid && !validation.pending; },
     flush: async () => {
       clearTimeout(validateTimer);

@@ -381,6 +381,11 @@ function notifyActionFields(ctx, step) {
   ];
 }
 
+/** Less used settings, closed: "More settings". */
+function more(children) {
+  return h('details', { class: 'fa-details fa-more' }, h('summary', {}, 'More settings'), children);
+}
+
 function agentFields(ctx, step) {
   const llm = ctx.llm?.configured ? ctx.llm : null;
   const reviews = reviewsAfter(ctx.definition, step.id);
@@ -402,22 +407,24 @@ function agentFields(ctx, step) {
         : badge('Requires an LLM', 'negative', 'No LLM is configured'),
       llm ? null : h('span', { class: 'fa-help' }, ' None is configured, so runs follow “If it fails”. See the README to enable one.'),
     ),
-    textField(ctx, step, 'instructions', 'Instructions', { multiline: true, rows: 6, help: 'What the agent should do, in plain language. It decides which tools to call.' }),
+    textField(ctx, step, 'instructions', 'Instructions', { multiline: true, rows: 6, help: 'Plain language. The agent decides which tools to call.' }),
     h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'MCP tools it may use'), toolsEditor(ctx, step)),
-    h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Input'), inputEditor(ctx, step)),
-    h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Output'), outputFieldsEditor(ctx, step)),
-    h(
-      'div',
-      { class: 'fa-field-row' },
-      numberField(ctx, step, 'maxToolCalls', 'Max tool calls', { min: 0, max: 50 }),
-      numberField(ctx, step, 'timeoutSeconds', 'Timeout (seconds)', { min: 5, max: 900 }),
-    ),
     selectField(ctx, step, 'onError', 'If it fails (no LLM, error or timeout)', [
       ['human_review', `Hand to a person${target ? ` (${target.name || target.id})` : ' (needs a review step after it)'}`],
       ['continue', 'Continue without its result'],
       ['fail', 'Fail the run'],
     ], 'Also used when the agent answers needs_human or request_more_info.'),
-    field('Hand the run to', escalate, 'The review step that takes over when the agent needs a person.'),
+    more([
+      h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Input'), inputEditor(ctx, step)),
+      h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Output'), outputFieldsEditor(ctx, step)),
+      h(
+        'div',
+        { class: 'fa-field-row' },
+        numberField(ctx, step, 'maxToolCalls', 'Max tool calls', { min: 0, max: 50 }),
+        numberField(ctx, step, 'timeoutSeconds', 'Timeout (seconds)', { min: 5, max: 900 }),
+      ),
+      field('Hand the run to', escalate, 'The review step that takes over when the agent needs a person.'),
+    ]),
   ];
 }
 
@@ -555,13 +562,15 @@ function typeFields(ctx, step) {
       else if (rules) auto = 'Automatic: rules (no AI) until an LLM is configured';
       return [
         h('p', {}, 'Runs on: ', badge(label.text, label.kind, label.title)),
-        selectField(ctx, step, 'mode', 'Mode', [
-          ['auto', auto],
-          ['rules', rules ? 'Rules only (no AI)' : 'Rules only (not available for this task)'],
-          ['llm', llm ? `AI only (${llm}): fails if the call fails` : 'AI only (no LLM configured: runs fail)'],
-        ], `Tasks with rule-based logic: ${ruleTasks.join(', ')}. In automatic mode they run on rules when no LLM is configured or a call fails, and the run says so.`),
-        textField(ctx, step, 'task', 'Task'),
         textField(ctx, step, 'instructions', 'Instructions', { multiline: true, rows: 4 }),
+        more([
+          selectField(ctx, step, 'mode', 'Mode', [
+            ['auto', auto],
+            ['rules', rules ? 'Rules only (no AI)' : 'Rules only (not available for this task)'],
+            ['llm', llm ? `AI only (${llm}): fails if the call fails` : 'AI only (no LLM configured: runs fail)'],
+          ], `Tasks with rule-based logic: ${ruleTasks.join(', ')}. In automatic mode they run on rules when no LLM is configured or a call fails, and the run says so.`),
+          textField(ctx, step, 'task', 'Task'),
+        ]),
       ];
     }
     case 'lookup':
@@ -585,15 +594,17 @@ function typeFields(ctx, step) {
       ];
     case 'human_review':
       return [
-        textField(ctx, step, 'assignee', 'Assignee'),
         textField(ctx, step, 'form', 'Review form page', { type: 'url', help: 'Reviewers get a prefilled link to this page.' }),
         ...(step.notify?.tool ? [
           selectField(ctx, step, 'notify.connection', 'Send the review request via (MCP)', connectionOptions(ctx, ['mcp'])),
           textField(ctx, step, 'notify.tool', 'Tool', { help: 'Called directly, without an LLM, so reviews still go out when the LLM is down.' }),
           h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Tool arguments'), h('ul', { class: 'fa-kv' }, Object.keys(step.notify.arguments || {}).map((name) => h('li', {}, h('code', {}, name), textControl(ctx, step, `notify.arguments.${name}`, { multiline: name === 'text' || name === 'body', rows: 4 }))))),
         ] : notifyActionFields(ctx, step)),
-        textField(ctx, step, 'publicMessage', 'Status message shown to the customer', { multiline: true, rows: 2 }),
         h('fieldset', { class: 'fa-fieldset' }, h('legend', {}, 'Decisions'), outcomesEditor(ctx, step)),
+        more([
+          textField(ctx, step, 'assignee', 'Assignee'),
+          textField(ctx, step, 'publicMessage', 'Status message shown to the customer', { multiline: true, rows: 2 }),
+        ]),
       ];
     default:
       return [];
@@ -682,6 +693,11 @@ export function renderStepEditor(ctx, id) {
     if (nested && !window.confirm(`Delete “${step.name || id}” and the ${nested} step(s) inside it?`)) return;
     ctx.apply((def) => removeStep(def, id), { structural: true, select: null });
   };
+  // the type's less used settings are in "More settings", and Edit as JSON with them
+  const fields = typeFields(ctx, step);
+  const json = jsonEditor(ctx, step);
+  const moreEl = fields.flat(Infinity).find((f) => f?.classList?.contains('fa-more'));
+  moreEl?.append(json);
   return h(
     'div',
     { class: `fa-panel-body fa-step-editor fa-step-editor-${step.type.replace(/_/g, '-')}`, dataset: { editing: id } },
@@ -704,8 +720,8 @@ export function renderStepEditor(ctx, id) {
       ctx.renderConnect ? ctx.renderConnect(step) : null,
     ) : null,
     textField(ctx, step, 'name', 'Name'),
-    typeFields(ctx, step),
-    jsonEditor(ctx, step),
+    fields,
+    moreEl ? null : more([json]),
     h(
       'div',
       { class: 'fa-actions fa-panel-actions' },

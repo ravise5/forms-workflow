@@ -25,6 +25,8 @@ import { join } from 'node:path';
 import { chromium } from '@playwright/test';
 // eslint-disable-next-line import/no-relative-packages
 import { formDocument } from '../../tools/form-automations/ew.js';
+// eslint-disable-next-line import/no-relative-packages
+import { WORKFLOW_CLOUD } from '../../blocks/form/constant.js';
 import { DEMO_PROMPT } from '../gateway/generator/demo.js';
 import { HACKATHON_DIR } from '../lib/node.js';
 import { seed } from './da-seed.js';
@@ -100,40 +102,45 @@ async function signedIn(page) {
   return frame;
 }
 
-/** The wizard on a form, from Generate to Activate; returns the automation id. */
+/** The wizard on a form: Describe, Generate, Review, Activate without testing; the automation id. */
 async function generateAndActivate(frame, formPath) {
   await frame.locator('text=New automation').click();
-  await frame.locator(`[data-form="${formPath}"] .fa-button-primary`).click();
+  await frame.locator(`.fa-form-row[data-form="${formPath}"]`).click();
   await frame.locator('.fa-prompt-input').fill(DEMO_PROMPT);
-  await frame.locator('.fa-wizard-body select >> nth=0').selectOption('template');
-  await frame.locator('text=Generate workflow').click();
+  await frame.locator('[data-panel="options"] summary').click();
+  await frame.locator('[data-generator="template"]').click();
+  await frame.locator('.fa-wz-bar [data-primary]:has-text("Generate workflow")').click();
   await frame.locator('[data-generated-by="template"]').waitFor();
-  await frame.locator('.fa-validation[data-valid="true"]').waitFor();
-  await frame.locator('text=Save draft and continue').click();
-  await frame.locator('[data-list="requirements"]').waitFor();
-  await frame.locator('text=Continue to test').click();
-  await frame.locator('text=Skip to activate').click();
-  await frame.locator('.fa-wizard-body .fa-button-primary').click();
+  await frame.locator('.fa-wz-bar[data-status="ready"]').waitFor();
+  await frame.locator('[data-action="continue"]').click();
+  await frame.locator('[data-panel="sample"]').waitFor();
+  await frame.locator('[data-action="activate"]:has-text("Activate without testing")').click();
+  await frame.locator('.fa-modal [data-panel="activate"]').waitFor();
+  await frame.locator('.fa-modal [data-primary]').click();
   await frame.locator('[data-state="activated"]').waitFor();
   return (await frame.locator('[data-state="activated"] a[href^="#automations/"]').getAttribute('href')).split('/')[1];
 }
 
 async function activate(frame, da) {
   await frame.locator('text=New automation').click();
-  await frame.locator('[data-form="/forms/claim.json"]').waitFor();
-  assert.match(await frame.locator('.fa-lead').first().textContent(), new RegExp(`DA: ${ORG}/${SITE}/forms`));
-  assert.equal(await frame.locator('[data-form="/forms/claim.json"] h3').textContent(), 'Report a car claim');
-  assert.equal(await frame.locator('[data-form="/forms/claim.json"] .fa-badge').textContent(), 'Sheet');
-  assert.match(await frame.locator('[data-form="/forms/claim.json"]').textContent(), /Full name.*Photos of the damage.*workflow \(auto_claims_fnol\)/s);
-  assert.deepEqual(await frame.locator('[data-form="/forms/review.json"] .fa-badge').allTextContents(), ['Sheet', 'Review form']);
+  const row = frame.locator('.fa-form-row[data-form="/forms/claim.json"]');
+  await row.waitFor();
+  assert.match(await frame.locator('.fa-wz-q .fa-muted').first().textContent(), new RegExp(`DA: ${ORG}/${SITE}/forms`));
+  assert.equal(await row.locator('.fa-form-name').textContent(), 'Report a car claim');
+  assert.equal(await row.locator('.fa-pill').textContent(), 'Sheet');
+  await row.click();
+  assert.match(await row.textContent(), /\/forms\/claim\.json · \d+ fields.*Submits to .*today: activating this one replaces it\./s);
+  assert.equal(await frame.locator('[data-form="/forms/review.json"]').count(), 0, 'a review form is not a trigger');
+  await frame.locator('[data-panel="options"] summary').click();
+  assert.match(await frame.locator('[data-panel="options"] select').textContent(), /\/forms\/review\.json/, 'reviewers decide in the review form');
   assert.equal(await frame.locator('[data-form="/forms/claim.html"]').count(), 0, 'a page that links a sheet is not a form of its own');
-  assert.equal(await frame.locator('[data-form="/forms/legacy-claim.html"]').count(), 1, 'documents with the form JSON inline are still listed');
+  assert.equal(await frame.locator('.fa-form-row[data-form="/forms/legacy-claim.html"] .fa-pill').textContent(), 'Document', 'documents with the form JSON inline are still listed');
   assert.equal(await frame.locator('[data-form="/forms/placeholders.json"]').count(), 0, 'DA sheets that aren\'t forms are not listed');
   await frame.locator('a[href="#automations"]').first().click();
 
   const automationId = await generateAndActivate(frame, '/forms/claim.json');
   assert.match(await frame.locator('[data-state="activated"]').textContent(), /previewed and published/);
-  assert.equal(await frame.locator('[data-state="activated"] a:text-is("Open the form")').getAttribute('href'), `https://agentic-forms--${SITE}--${ORG}.aem.page/forms/claim`);
+  assert.equal(await frame.locator('[data-state="activated"] a:has-text("Open the form")').getAttribute('href'), `https://agentic-forms--${SITE}--${ORG}.aem.page/forms/claim`);
   const workbook = JSON.parse(da.documents.get(`/${ORG}/${SITE}/forms/claim.json`).text);
   assert.deepEqual(workbook['submit-action-workflow'].data, [{ Id: '1', AutomationId: automationId }]);
   assert.deepEqual(workbook[':names'], ['default', 'submit-action-workflow', 'workflow-labels'], 'the other tabs are kept');
@@ -185,8 +192,10 @@ async function renders(page, da, automationId) {
   assert.equal(await page.getAttribute('form', 'data-action'), expected, 'the browser stays switched');
   await page.goto(`${url}?workflow-env=prod`);
   await page.waitForSelector('form[data-submit-type="workflow"]');
-  assert.equal(await page.getAttribute('form', 'data-action'), `https://forms.adobe.com/adobe/forms/af/submit/${btoa(sheet)}`);
-  log('the form block renders the page as aem.page delivers it (a link to the sheet, no metadata): production endpoints by default, the laptop gateway after ?workflow-env=gateway, until ?workflow-env=prod');
+  // the default: the project's cloud collector while WORKFLOW_CLOUD is set, else forms.adobe.com
+  const collector = WORKFLOW_CLOUD.collector || 'https://forms.adobe.com/adobe/forms/af/';
+  assert.equal(await page.getAttribute('form', 'data-action'), `${collector}submit/${btoa(sheet)}`);
+  log('the form block renders the page as aem.page delivers it (a link to the sheet, no metadata): the default endpoints (the cloud deployment), the laptop gateway after ?workflow-env=gateway, until ?workflow-env=prod');
 }
 
 async function unreachable(page) {

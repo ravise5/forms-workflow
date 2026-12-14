@@ -249,7 +249,8 @@ export function createProgress({
 }
 
 /**
- * Runs `work({signal, phase, progress})` with a progress panel in `slot`.
+ * Runs `work({signal, phase, progress})` with a progress panel in `slot`. options: those of
+ * createProgress, plus retry and onDismiss (a failure's buttons), cancelledText and linger.
  * @returns {Promise<{ok: boolean, result?, cancelled?: boolean, error?}>}
  */
 export async function runWithProgress(slot, options, work) {
@@ -270,7 +271,7 @@ export async function runWithProgress(slot, options, work) {
       progress.cancelled(options.cancelledText);
       return { ok: false, cancelled: true };
     }
-    progress.fail(e.message, { onRetry: options.retry });
+    progress.fail(e.message, { onRetry: options.retry, onDismiss: options.onDismiss });
     return { ok: false, error: e };
   }
 }

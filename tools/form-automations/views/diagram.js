@@ -505,7 +505,17 @@ function terminalContent(node, options) {
   ];
 }
 
-function chipFor(step, entry, options) {
+/** "AI: <model>, rules if it fails" → "AI", the rest in the tooltip (the header has the model). */
+function compactChip(chip) {
+  if (!chip || chip.kind !== 'ai') return chip;
+  return {
+    ...chip,
+    text: /^AI only/.test(chip.text) ? 'AI only' : 'AI',
+    title: [chip.text, chip.title].filter(Boolean).join('. '),
+  };
+}
+
+function fullChipFor(step, entry, options) {
   if (unbound(step)) return { text: 'Not connected', kind: 'negative', title: `Needs a connection to ${step.needsConnection.service}` };
   if (step.type === 'ai_assess') {
     const source = entry?.source;
@@ -532,6 +542,11 @@ function chipFor(step, entry, options) {
   return null;
 }
 
+function chipFor(step, entry, options) {
+  const chip = fullChipFor(step, entry, options);
+  return options.compactAi ? compactChip(chip) : chip;
+}
+
 /**
  * @param {Object} options
  * @param {Object} options.definition
@@ -541,6 +556,12 @@ function chipFor(step, entry, options) {
  * @param {Array} [options.connections] - For connection names on agent steps
  * @param {string} [options.formTitle]
  * @param {Function} [options.onSelect] - (stepId|null) => void
+ * @param {Function} [options.onTrigger] - () => void: makes the Trigger node a button (its
+ *   field mapping), selected as ':start'
+ * @param {boolean} [options.compactAi] - AI chips say "AI", with the model in the tooltip
+ * @param {'full'|'compact'} [options.legend] - run mode: every state, or the four main ones
+ * @param {Element} [options.toolbarStart] - replaces the legend or hint on the toolbar's left
+ * @param {string} [options.label] - before the run legend, e.g. "Test run #12"
  * @param {Function} [options.onInsert] - ({list, index}, anchorElement) => void
  * @returns {{el, update(definition), setRun(engineRun), select(id), setMarks(marks)}}
  */
@@ -572,14 +593,24 @@ export function createDiagram(options) {
     applyZoom();
   };
 
-  const legend = options.mode === 'run'
-    ? h('ul', { class: 'fa-legend' }, ['done', 'running', 'waiting', 'escalated', 'warning', 'failed', 'skipped', 'pending'].map((state) => h(
-      'li',
-      { class: `fa-legend-${state}` },
-      h('span', { class: 'fa-legend-swatch' }),
-      STATE_LABELS[state],
-    )), h('li', { class: 'fa-legend-path' }, h('span', { class: 'fa-legend-line' }), 'Path taken'))
+  const compactLegend = options.legend === 'compact';
+  const states = compactLegend ? ['done', 'running', 'waiting', 'failed'] : ['done', 'running', 'waiting', 'escalated', 'warning', 'failed', 'skipped', 'pending'];
+  const runLabel = h('strong', { class: 'fa-legend-label' }, options.label || '');
+  let legend = options.mode === 'run'
+    ? h(
+      'ul',
+      { class: `fa-legend${compactLegend ? ' fa-legend-compact' : ''}` },
+      options.label !== undefined ? h('li', {}, runLabel) : null,
+      states.map((state) => h(
+        'li',
+        { class: `fa-legend-${state}` },
+        h('span', { class: 'fa-legend-swatch' }),
+        compactLegend && state === 'waiting' ? 'Waiting for a person' : STATE_LABELS[state],
+      )),
+      compactLegend ? null : h('li', { class: 'fa-legend-path' }, h('span', { class: 'fa-legend-line' }), 'Path taken'),
+    )
     : h('p', { class: 'fa-legend-hint' }, options.mode === 'edit' ? 'Click a step to edit it. Use + on an arrow to add a step.' : 'Click a step to see its settings.');
+  if (options.toolbarStart) legend = options.toolbarStart;
 
   const toolbar = h(
     'div',
@@ -700,7 +731,8 @@ export function createDiagram(options) {
       changed ? `fa-node-changed fa-node-${changed}` : '',
       selected && selected === node.key ? 'fa-node-selected' : '',
     ].filter(Boolean).join(' ');
-    const clickable = !node.terminal && options.onSelect;
+    const trigger = node.terminal === 'start' && options.onTrigger;
+    const clickable = (!node.terminal && options.onSelect) || trigger;
     const title = [
       node.terminal ? null : summarize(step, options),
       ...(errors || []),
@@ -712,10 +744,11 @@ export function createDiagram(options) {
         type: clickable ? 'button' : null,
         style: `left:${node.x}px;top:${node.y}px;width:${node.w}px;height:${node.h}px`,
         dataset: node.terminal ? { terminal: node.terminal } : { stepId: step.id, stepType: step.type, state: state || '' },
-        'aria-label': label,
+        'aria-label': trigger ? 'Trigger: form submitted. Its field mapping' : label,
         'aria-pressed': clickable ? String(selected === node.key) : null,
-        title: title || null,
-        onClick: clickable ? () => options.onSelect(step.id) : null,
+        title: (trigger ? 'Form fields: which field feeds each workflow input' : title) || null,
+        onClick: (trigger && (() => options.onTrigger()))
+          || (clickable ? () => options.onSelect(step.id) : null),
       },
       content,
       timing ? h('span', { class: 'fa-node-time', title: 'Duration' }, timing) : null,
@@ -857,6 +890,10 @@ export function createDiagram(options) {
     setMarks(next) {
       marks = { errors: {}, changed: {}, ...next };
       render();
+    },
+    /** The text before the run legend (legend label option). */
+    setLabel(text) {
+      runLabel.textContent = text || '';
     },
     get overlay() {
       return overlay;

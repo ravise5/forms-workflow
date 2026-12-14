@@ -344,8 +344,11 @@ function statusAndCalls(run) {
 /**
  * A run's diagram, step panel and timeline. update(run) refreshes it in place, keeping the
  * selected step, zoom and scroll position.
+ * @param {Object} [options] - {canvas: true} for the wizard's Test step: the diagram at full width,
+ *   a step's details beside it only while selected, the rest behind details(); {label}: the text
+ *   before the legend
  */
-export function createRunView(app) {
+export function createRunView(app, { canvas = false, label } = {}) {
   let diagram = null;
   let definitionKey = null;
   let traceKey = null;
@@ -356,14 +359,22 @@ export function createRunView(app) {
   const diagramSlot = h('div', { class: 'fa-run-diagram' });
   const panel = h('aside', { class: 'fa-panel', 'aria-label': 'Step details' });
   const rest = h('div', { class: 'fa-run-rest' });
-  const el = h('div', { class: 'fa-timeline fa-run-view' }, h('div', { class: 'fa-diagram-layout' }, diagramSlot, panel), rest);
+  const el = canvas
+    ? h('div', { class: 'fa-canvas fa-run-canvas fa-timeline' }, diagramSlot, panel)
+    : h('div', { class: 'fa-timeline fa-run-view' }, h('div', { class: 'fa-diagram-layout' }, diagramSlot, panel), rest);
+  let runLabel = label;
 
   const renderPanel = () => {
     const info = selected && diagram?.overlay?.states[selected];
     const step = selected && locate(current.definition, selected)?.step;
+    if (canvas) {
+      panel.hidden = !(info && step);
+      el.classList.toggle('fa-canvas-with-panel', !panel.hidden);
+    }
     if (!info || !step) {
       selected = null;
-      setContent(panel, runSummary({ ...current, overlay: diagram?.overlay }));
+      if (canvas) panel.replaceChildren();
+      else setContent(panel, runSummary({ ...current, overlay: diagram?.overlay }));
       return;
     }
     const { scrollTop } = panel;
@@ -385,10 +396,11 @@ export function createRunView(app) {
           diagram = createDiagram({
             definition: run.definition,
             mode: 'run',
+            ...(canvas && { compactAi: true, legend: 'compact', label: runLabel || '' }),
             llm: app.session.llm,
             ruleTasks: app.session.assess?.ruleTasks,
             connections,
-            formTitle: (run.formPath || '').split('/').slice(-2).join('/'),
+            formTitle: run.formTitle || (run.formPath || '').split('/').slice(-2).join('/'),
             onSelect: (id) => {
               selected = selected === id ? null : id;
               diagram.select(selected);
@@ -401,7 +413,7 @@ export function createRunView(app) {
         }
         // only redraw when the run changed, so animations don't restart on every poll
         const nextTrace = JSON.stringify([run.engineRun?.status, run.engineRun?.steps]);
-        if (nextTrace !== traceKey) {
+        if (nextTrace !== traceKey && (run.engineRun || !canvas)) {
           traceKey = nextTrace;
           diagram.setRun(run.engineRun);
           if (selected) diagram.select(selected);
@@ -411,7 +423,13 @@ export function createRunView(app) {
         diagramSlot.replaceChildren(empty('The workflow definition for this run is not available.'));
       }
       renderPanel();
-      setContent(rest, statusAndCalls(run));
+      if (!canvas) setContent(rest, statusAndCalls(run));
+    },
+    /** Status, step log, calls made and data: the Test step's Details. */
+    details: () => (current ? statusAndCalls(current) : []),
+    setLabel(text) {
+      runLabel = text;
+      diagram?.setLabel(text);
     },
   };
   // connection names for agent steps' tool chips and calls
