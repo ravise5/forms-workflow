@@ -18,7 +18,9 @@
  *
  * --remove-sheets: then removes the earlier sheet layout, once both documents hold the form
  *   inline: /forms/claim.json, /forms/review.json, /forms/claim-sheet.json and
- *   /forms/claim-sheet-page are unpublished, removed from preview and deleted in DA.
+ *   /forms/claim-sheet-page are deleted in DA, then unpublished and removed from preview
+ *   (admin.hlx.page refuses both while the source exists).
+ * --only-remove: only that removal; the documents are read, not written or previewed again.
  * --dry-run: prints what it would write and remove; nothing is sent.
  *
  * No page metadata: the form block submits to the production endpoints unless the browser was
@@ -35,6 +37,8 @@ import { pathToFileURL } from 'node:url';
 import {
   FORM_SHEET, formDocument, LABELS_SHEET, readSheetForm, WORKFLOW_SHEET,
 } from '../../tools/form-automations/ew.js';
+// eslint-disable-next-line import/no-relative-packages
+import { WORKFLOW_CLOUD } from '../../blocks/form/constant.js';
 import { loadEnv } from '../lib/node.js';
 import { DA_DOCUMENTS } from './da-forms.js';
 
@@ -241,14 +245,14 @@ export const SHEET_LAYOUT = [
 export const formPage = (definition) => formDocument(definition);
 
 /**
- * @param {Object} options - {org, site, token, ref, force, removeSheets, daAdmin, aemAdmin,
- *   fetchImpl, log}
+ * @param {Object} options - {org, site, token, ref, force, removeSheets, onlyRemove, daAdmin,
+ *   aemAdmin, fetchImpl, log}
  * @returns {Promise<{documents: Array<{path, automationId, created, migrated, kept, previewed,
  *   published, url, error?}>, removed: Array<{path, inDa, unpublished, unpreviewed, deleted,
  *   error?}>}>}
  */
 export async function seed({
-  org, site, token, ref = 'main', force = false, removeSheets = false,
+  org, site, token, ref = 'main', force = false, removeSheets = false, onlyRemove = false,
   daAdmin = 'https://admin.da.live', aemAdmin = 'https://admin.hlx.page', fetchImpl = fetch, log = () => {},
 }) {
   const auth = { authorization: `Bearer ${token}` };
@@ -306,6 +310,13 @@ export async function seed({
       path, automationId, created: false, migrated: false, kept: false, previewed: false, published: false, url: `${pages}${path}`,
     };
     documents.push(entry);
+    if (onlyRemove) {
+      entry.kept = page !== null;
+      entry.inline = Boolean(inline);
+      log(`${path}: ${inline ? 'holds the form JSON inline' : `${page === null ? 'not in DA' : 'doesn\'t hold the form inline'}`} (not written: --only-remove)`);
+      // eslint-disable-next-line no-continue
+      continue;
+    }
     if (page !== null && !force) {
       entry.kept = true;
       entry.inline = Boolean(inline);
@@ -324,37 +335,39 @@ export async function seed({
   }
 
   const removed = [];
-  if (removeSheets) {
+  if (removeSheets || onlyRemove) {
     const notInline = documents.filter((d) => !d.inline);
     if (notInline.length) {
       log(`The sheets stay: ${notInline.map((d) => d.path).join(' and ')} ${notInline.length === 1 ? "doesn't" : "don't"} hold the form inline yet (use --force)`);
     } else {
-      // unpublish, remove from preview, delete in DA (a preview that refuses while the source
-      // exists is removed again once it's gone)
+      // admin.hlx.page refuses to unpublish or unpreview while the DA source exists: delete it
+      // first. A 404 (not live, not previewed, not in DA) counts as done, so a re-run finishes.
+      const done = (response) => response.ok || response.status === 404;
       for (let i = 0; i < SHEET_LAYOUT.length; i += 1) {
         const { path, source: sourceFile } = SHEET_LAYOUT[i];
         const result = {
-          path, inDa: false, unpublished: false, unpreviewed: false, deleted: false,
+          path, inDa: false, deleted: false, unpublished: false, unpreviewed: false,
         };
         removed.push(result);
         /* eslint-disable no-await-in-loop */
         result.inDa = await read(sourceFile) !== null;
-        const live = await fetchImpl(adminUrl('live', path), { method: 'DELETE', headers: adminHeaders });
-        result.unpublished = live.ok || live.status === 404;
-        let preview = await fetchImpl(adminUrl('preview', path), { method: 'DELETE', headers: adminHeaders });
         if (result.inDa) {
           const deleted = await fetchImpl(source(sourceFile), { method: 'DELETE', headers: auth });
-          result.deleted = deleted.ok || deleted.status === 404;
+          result.deleted = done(deleted);
           if (!result.deleted) result.error = `deleting in DA failed (${failure(deleted)})`;
-          if (!preview.ok && preview.status !== 404 && result.deleted) {
-            preview = await fetchImpl(adminUrl('preview', path), { method: 'DELETE', headers: adminHeaders });
-          }
+        } else {
+          result.deleted = true;
         }
-        result.unpreviewed = preview.ok || preview.status === 404;
-        if (!result.unpublished) result.error = `unpublishing failed (${failure(live)})`;
-        else if (!result.unpreviewed) result.error = `removing the preview failed (${failure(preview)})`;
+        if (result.deleted) {
+          const live = await fetchImpl(adminUrl('live', path), { method: 'DELETE', headers: adminHeaders });
+          result.unpublished = done(live);
+          const preview = await fetchImpl(adminUrl('preview', path), { method: 'DELETE', headers: adminHeaders });
+          result.unpreviewed = done(preview);
+          if (!result.unpublished) result.error = `unpublishing failed (${failure(live)})`;
+          else if (!result.unpreviewed) result.error = `removing the preview failed (${failure(preview)})`;
+        }
         /* eslint-enable no-await-in-loop */
-        log(`${path}: ${result.error || `unpublished, removed from preview${result.inDa ? ', deleted in DA' : ' (not in DA)'}`}`);
+        log(`${path}: ${result.error || `${result.inDa ? 'deleted in DA' : 'not in DA'}, unpublished, removed from preview`}`);
       }
     }
   }
@@ -362,17 +375,22 @@ export async function seed({
 }
 
 /** What a run would do, without sending anything (--dry-run). */
-export function plan({ org, site, removeSheets = false }) {
+export function plan({
+  org, site, removeSheets = false, onlyRemove = false,
+}) {
   const lines = [`In DA ${org}/${site}:`];
-  DA_DOCUMENTS.forEach(({ name, path }) => {
+  if (onlyRemove) {
+    lines.push(`  check that ${DA_DOCUMENTS.map((d) => d.path).join(' and ')} hold the form JSON inline (not written or previewed)`);
+  }
+  (onlyRemove ? [] : DA_DOCUMENTS).forEach(({ name, path }) => {
     lines.push(`  write ${path}.html: a form block with the form JSON inline${name === 'claim'
       ? ' (fd:submit automationId: the one in /forms/claim.json\'s submit-action-workflow tab, else the current page\'s, else auto_claims_fnol; statusLabels "Automated review", "Approved")'
       : ' (fd:submit: resumeOnly; statusLabels "Decision recorded")'}`);
     lines.push(`    only if it doesn't exist, or with --force; then preview ${path}, and publish it if ${path}.json or ${path} is published`);
   });
-  if (removeSheets) {
+  if (removeSheets || onlyRemove) {
     lines.push('  then, once both hold the form inline, remove the sheet layout:');
-    SHEET_LAYOUT.forEach(({ path, source }) => lines.push(`    ${path}: DELETE live, DELETE preview, delete ${source} in DA`));
+    SHEET_LAYOUT.forEach(({ path, source }) => lines.push(`    ${path}: delete ${source} in DA, then DELETE live, DELETE preview`));
   } else {
     lines.push('  the sheet layout stays (add --remove-sheets to remove it)');
   }
@@ -393,6 +411,7 @@ function args(argv) {
     mode: value('mode'),
     force: flags.has('--force'),
     removeSheets: flags.has('--remove-sheets'),
+    onlyRemove: flags.has('--only-remove'),
     dryRun: flags.has('--dry-run'),
   };
 }
@@ -402,20 +421,24 @@ async function main() {
   const options = args(process.argv.slice(2));
   const [org, site] = String(options.site || '').split('/');
   if (!org || !site) {
-    process.stderr.write('Usage: npm run da:seed -- --site {org}/{site} [--ref {branch}] [--force] [--remove-sheets] [--dry-run]\n');
+    process.stderr.write('Usage: npm run da:seed -- --site {org}/{site} [--ref {branch}] [--force] [--remove-sheets] [--only-remove] [--dry-run]\n');
     process.exit(1);
   }
   if (options.mode) {
     throw new Error('--mode is gone: the forms carry no submit metadata now. Switch your browser instead: open a form page once with ?workflow-env=local (npm run local:aws) or ?workflow-env=gateway (npm start); ?workflow-env=prod switches back.');
   }
   if (options.dryRun) {
-    process.stdout.write(`${plan({ org, site, removeSheets: options.removeSheets })}\n\n`);
+    process.stdout.write(`${plan({
+      org, site, removeSheets: options.removeSheets, onlyRemove: options.onlyRemove,
+    })}\n\n`);
     DA_DOCUMENTS.forEach(({ name, path, form }) => {
       process.stdout.write(`--- ${org}/${site}${path}.html\n${formPage(form(name === 'claim' ? { automationId: 'auto_claims_fnol' } : {}))}\n`);
     });
     return;
   }
-  process.stdout.write(`${plan({ org, site, removeSheets: options.removeSheets })}\n`
+  process.stdout.write(`${plan({
+    org, site, removeSheets: options.removeSheets, onlyRemove: options.onlyRemove,
+  })}\n`
     + 'In a da.live tab, open the browser console and run: copy(adobeIMS.getAccessToken().token)\n');
   const token = await askSecret('Paste the token (not shown, not stored): ');
   if (!token) throw new Error('No token');
@@ -426,13 +449,15 @@ async function main() {
     ref: options.ref,
     force: options.force,
     removeSheets: options.removeSheets,
+    onlyRemove: options.onlyRemove,
     daAdmin: process.env.DA_ADMIN_URL || undefined,
     aemAdmin: process.env.AEM_ADMIN_URL || undefined,
     log: (line) => process.stdout.write(`  ${line}\n`),
   });
   const claim = documents.find((r) => r.path === '/forms/claim');
   const review = documents.find((r) => r.path === '/forms/review');
-  process.stdout.write(`\nThe forms submit to the production endpoints. To test them locally, open ${claim.url} once with`
+  const where = WORKFLOW_CLOUD.collector ? `the project's cloud deployment (WORKFLOW_CLOUD in blocks/form/constant.js; ${WORKFLOW_CLOUD.collector})` : 'the Forms Submission Service (forms.adobe.com)';
+  process.stdout.write(`\nThe forms submit to ${where}. To test them locally, open ${claim.url} once with`
     + ' ?workflow-env=local (npm run local:aws) or ?workflow-env=gateway (npm start); ?workflow-env=prod switches back.\n'
     + `For adjuster review links of the laptop demo, set REVIEW_FORM_URL=${review.url} in hackathon/.env and restart.\n`);
   if ([...documents, ...removed].some((r) => r.error)) process.exitCode = 1;

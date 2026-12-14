@@ -1803,9 +1803,10 @@ LLM](#enabling-a-real-llm).
   (`displayFormat: "currency/USD"`).
 - **Migration**: `--force` replaces the pages that linked the sheets, keeping the automation the
   claim sheet names, and publishes the documents when the sheets were published.
-  `--remove-sheets` then unpublishes, removes from preview and deletes in DA `/forms/claim.json`,
-  `/forms/review.json`, `/forms/claim-sheet.json` and `/forms/claim-sheet-page` (only once both
-  documents hold the form inline). `--dry-run` prints the plan offline.
+  `--remove-sheets` then deletes in DA, unpublishes and removes from preview `/forms/claim.json`,
+  `/forms/review.json`, `/forms/claim-sheet.json` and `/forms/claim-sheet-page`, in that order
+  (admin.hlx.page refuses to unpublish while the source exists; only once both documents hold the
+  form inline). `--only-remove` does only the removal. `--dry-run` prints the plan offline.
 - **`npm run aws:forms`** (new): points the site's automations whose form is a removed sheet at
   its document (`form.path` `/forms/claim.json` → `/forms/claim`) and drops the sheets' FSS cache
   entries; a dry run unless `--yes`.
@@ -3210,9 +3211,11 @@ and Activate writes it), but this project's forms don't use it any more.
 `/forms/claim.json` and `/forms/review.json` with the inline documents (the claim keeps the
 automation the sheet's `submit-action-workflow` tab names), previews them and publishes them when
 the sheets were published. Then it removes the sheet layout: `/forms/claim.json`,
-`/forms/review.json`, `/forms/claim-sheet.json` and `/forms/claim-sheet-page` are unpublished
-(`DELETE /live`), removed from preview (`DELETE /preview`) and deleted in DA, so aem.page and
-aem.live answer 404. `--dry-run` prints the plan first, without a token. Then
+`/forms/review.json`, `/forms/claim-sheet.json` and `/forms/claim-sheet-page` are deleted in DA,
+then unpublished (`DELETE /live`) and removed from preview (`DELETE /preview`), so aem.page and
+aem.live answer 404 (admin.hlx.page refuses both deletes while the DA source exists; a 404 counts
+as done, so a re-run finishes). `--only-remove` does only the removal: the documents are checked,
+not written or previewed again. `--dry-run` prints the plan first, without a token. Then
 `npm run aws:forms` lists the automations whose form is a removed sheet and points them at the
 document (`/forms/claim.json` → `/forms/claim`; `--yes` applies) and drops the sheets' FSS cache
 entries.

@@ -92,7 +92,7 @@ async function seedForms(da) {
     ['/forms/claim-sheet.json', true, true, true], ['/forms/claim-sheet-page', true, true, true],
   ]);
   assert.deepEqual([...da.documents.keys()].sort(), [`/${ORG}/${SITE}/forms/claim.html`, `/${ORG}/${SITE}/forms/review.html`]);
-  assert.deepEqual(da.removed.filter((r) => r.path.includes('claim-sheet-page')).map((r) => r.kind), ['live', 'preview', 'source']);
+  assert.deepEqual(da.removed.filter((r) => r.path.includes('claim-sheet-page')).map((r) => r.kind), ['source', 'live', 'preview'], 'deleted in DA first');
   const again = await seed({
     org: ORG, site: SITE, token: RAJ, daAdmin: fake, aemAdmin: fake,
   });
@@ -102,7 +102,7 @@ async function seedForms(da) {
     ':type': 'sheet', total: 1, offset: 0, limit: 1, data: [{ Key: 'a', Text: 'b' }],
   }), 'application/json');
   put('/forms/legacy-sheet.json', JSON.stringify(formSheet({ ...DA_FORMS[0], title: 'Legacy claim (sheet)' })), 'application/json');
-  log('da:seed migrated the sheet layout: /forms/claim and /forms/review hold the form JSON inline (fd:submit: auto_claims_fnol, from the sheet; review: resumeOnly), published like the sheets were; the four sheet paths were unpublished, removed from preview and deleted in DA');
+  log('da:seed migrated the sheet layout: /forms/claim and /forms/review hold the form JSON inline (fd:submit: auto_claims_fnol, from the sheet; review: resumeOnly), published like the sheets were; the four sheet paths were deleted in DA, then unpublished and removed from preview');
 }
 
 async function signedIn(page) {

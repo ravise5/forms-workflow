@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readSheetForm } from '../../tools/form-automations/ew.js';
-import { PHOTO_LINKS_RULE } from '../scripts/da-forms.js';
+import { claimForm, PHOTO_LINKS_RULE, reviewForm } from '../scripts/da-forms.js';
 import {
-  formSheet, DA_FORMS, linkPage, plan, readDefinition, readFormLink, seed,
+  formPage, formSheet, DA_FORMS, linkPage, plan, readDefinition, readFormLink, seed,
 } from '../scripts/da-seed.js';
 
 /**
  * A stand-in for the DA source API and admin.hlx.page: documents by path, admin calls, what's
  * live, and (optionally) admin.hlx.page refusing to remove a preview while its source exists.
  */
-function fakeDa(documents = {}, { live = [], refusePreviewWhileSource = false } = {}) {
+function fakeDa(documents = {}, { live = [] } = {}) {
   const puts = [];
   const calls = [];
   const fetchImpl = async (url, init = {}) => {
@@ -22,7 +22,8 @@ function fakeDa(documents = {}, { live = [], refusePreviewWhileSource = false } 
       if (action === 'status') return Response.json({ live: { status: live.includes(path) ? 200 : 404 } });
       calls.push(`${method} ${action} ${path}`);
       const source = path.endsWith('.json') ? path : `${path}.html`;
-      if (method === 'DELETE' && action === 'preview' && refusePreviewWhileSource && documents[source]) return new Response(null, { status: 403 });
+      // as admin.hlx.page: no unpublishing or unpreviewing while the source exists
+      if (method === 'DELETE' && documents[source]) return new Response(null, { status: 403, headers: { 'x-error': '[admin] delete not allowed while source exists.' } });
       return new Response(null, { status: 200 });
     }
     const path = pathname.replace(/^\/source\/org\/site/, '');
@@ -88,7 +89,7 @@ test('migrates the sheet layout with --force: keeps the sheet\'s automation, pub
     '/forms/review.html': linkPage('/forms/review.json'),
     '/forms/claim-sheet.json': JSON.stringify(formSheet(DA_FORMS[0])),
     '/forms/claim-sheet-page.html': linkPage('/forms/claim-sheet.json'),
-  }, { live: ['/forms/claim.json', '/forms/review.json'], refusePreviewWhileSource: true });
+  }, { live: ['/forms/claim.json', '/forms/review.json'] });
   const logs = [];
   const { documents, removed } = await seed({
     ...options(da.fetchImpl), force: true, removeSheets: true, log: (line) => logs.push(line),
@@ -98,16 +99,16 @@ test('migrates the sheet layout with --force: keeps the sheet\'s automation, pub
   ]);
   assert.equal(readDefinition(da.documents['/forms/claim.html']).properties['fd:submit'].workflow.automationId, 'auto_bound_by_app');
   assert.equal(readFormLink(da.documents['/forms/claim.html']), null);
-  assert.deepEqual(removed.map((r) => [r.path, r.inDa, r.unpublished, r.unpreviewed, r.deleted, r.error]), [
+  assert.deepEqual(removed.map((r) => [r.path, r.inDa, r.deleted, r.unpublished, r.unpreviewed, r.error]), [
     ['/forms/claim.json', true, true, true, true, undefined],
     ['/forms/review.json', true, true, true, true, undefined],
     ['/forms/claim-sheet.json', true, true, true, true, undefined],
     ['/forms/claim-sheet-page', true, true, true, true, undefined],
   ]);
   assert.deepEqual(Object.keys(da.documents).sort(), ['/forms/claim.html', '/forms/review.html'], 'only the documents are left');
-  // unpublished first; the preview goes once its source is deleted
+  // deleted in DA first: admin.hlx.page refuses to unpublish or unpreview while the source exists
   assert.deepEqual(da.calls.filter((c) => c.includes('claim-sheet-page')), [
-    'DELETE live /forms/claim-sheet-page', 'DELETE preview /forms/claim-sheet-page', 'DELETE source /forms/claim-sheet-page.html', 'DELETE preview /forms/claim-sheet-page',
+    'DELETE source /forms/claim-sheet-page.html', 'DELETE live /forms/claim-sheet-page', 'DELETE preview /forms/claim-sheet-page',
   ]);
   assert.ok(logs.some((l) => l === '/forms/claim: replaced: a form block with the form JSON inline (fd:submit: auto_bound_by_app, automation auto_bound_by_app from /forms/claim.json)'), logs.join('\n'));
 });
@@ -132,9 +133,32 @@ test('keeps existing pages without --force, and then keeps the sheets too', asyn
   assert.equal(readDefinition(linkPage('/forms/x.json')), null);
 });
 
+test('--only-remove removes the sheets without writing or previewing the documents, and a re-run finishes', async () => {
+  const da = fakeDa({
+    '/forms/claim.html': formPage(claimForm({ automationId: 'auto_k9dw3vupik' })),
+    '/forms/review.html': formPage(reviewForm()),
+    '/forms/claim.json': JSON.stringify(formSheet(DA_FORMS[0])),
+    '/forms/review.json': JSON.stringify(formSheet(DA_FORMS[1])),
+  }, { live: ['/forms/claim.json'] });
+  const { documents, removed } = await seed({ ...options(da.fetchImpl), onlyRemove: true });
+  assert.deepEqual(da.puts, []);
+  assert.ok(!da.calls.some((c) => c.startsWith('POST')), 'nothing previewed or published');
+  assert.deepEqual(documents.map((d) => [d.path, d.inline]), [['/forms/claim', true], ['/forms/review', true]]);
+  assert.deepEqual(removed.map((r) => [r.path, r.inDa, r.error]), [
+    ['/forms/claim.json', true, undefined], ['/forms/review.json', true, undefined],
+    ['/forms/claim-sheet.json', false, undefined], ['/forms/claim-sheet-page', false, undefined],
+  ]);
+  assert.deepEqual(Object.keys(da.documents).sort(), ['/forms/claim.html', '/forms/review.html']);
+  // a document without the form inline: nothing is removed
+  const linked = fakeDa({ '/forms/claim.html': linkPage('/forms/claim.json'), '/forms/claim.json': '{}' });
+  assert.deepEqual((await seed({ ...options(linked.fetchImpl), onlyRemove: true })).removed, []);
+  assert.ok(linked.documents['/forms/claim.json']);
+});
+
 test('the dry run lists what it would write and remove', () => {
   const text = plan({ org: 'org', site: 'site', removeSheets: true });
   assert.match(text, /write \/forms\/claim\.html: a form block with the form JSON inline/);
-  assert.match(text, /\/forms\/claim-sheet-page: DELETE live, DELETE preview, delete \/forms\/claim-sheet-page\.html in DA/);
+  assert.match(text, /\/forms\/claim-sheet-page: delete \/forms\/claim-sheet-page\.html in DA, then DELETE live, DELETE preview/);
+  assert.doesNotMatch(plan({ org: 'org', site: 'site', onlyRemove: true }), /write /);
   assert.match(plan({ org: 'org', site: 'site' }), /the sheet layout stays \(add --remove-sheets to remove it\)/);
 });

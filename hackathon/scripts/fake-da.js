@@ -142,6 +142,12 @@ export async function startFakeDa({ port, appPort, users }) {
     const live = (adminPath) => published.some((p) => p.path === adminPath) && !removed.some((r) => r.kind === 'live' && r.path === adminPath);
     if (kind === 'status' && req.method === 'GET') return send(res, 200, { live: { status: live(path) ? 200 : 404 } });
     if ((kind === 'preview' || kind === 'live') && req.method === 'DELETE') {
+      // as admin.hlx.page: not while the DA source exists (/{org}/{site}/{ref}/x → /{org}/{site}/x)
+      const sourcePath = path.replace(/^(\/[^/]+\/[^/]+)\/[^/]+/, '$1');
+      if (documents.has(sourcePath.endsWith('.json') ? sourcePath : `${sourcePath}.html`)) {
+        res.writeHead(403, { ...cors, 'x-error': '[admin] delete not allowed while source exists.' });
+        return res.end();
+      }
       removed.push({ kind, path });
       return send(res, 204, '');
     }
