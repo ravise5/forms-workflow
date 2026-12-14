@@ -30,13 +30,13 @@ Nothing is presented as AI unless an LLM actually ran: see [AI labeling](#ai-lab
 ## Ways to run
 
 The same form block, app and workflow definitions run in three setups. Every step of the demo
-works in the first two; the third is the target and isn't deployed yet.
+works in all three; the third is the target, all in AWS.
 
 | | 1. Laptop demo | 2. Local + dev AWS | 3. Target: all in AWS |
 |---|---|---|---|
-| **Start** | `npm start` | `npm run local:aws` ([walkthrough](#test-the-full-flow-locally)) | Deploys, not done yet ([status](#aws-deployment-status)) |
+| **Start** | `npm start` | `npm run local:aws` ([walkthrough](#test-the-full-flow-locally)) | Deployed in the Forms dev account ([Run in the cloud](#run-in-the-cloud), [status](#aws-deployment-status)) |
 | **Needs** | Node 22+ | Node 22+, KLAM credentials for the Forms dev account, a patched collector checkout | The FSS team's release with `workflow`, the IAM roles, the deploys |
-| **Form submit** | Form block → gateway `:8787` | Form block in **FSS mode** → local edge `:3100` → collector `:3106` → dev SNS → dev SQS | Form block → Fastly → collector Lambda → SNS → SQS (until FSS ships: the project's own collector Function URL) |
+| **Form submit** | Form block → gateway `:8787` | Form block in **FSS mode** → local edge `:3100` → collector `:3106` → dev SNS → dev SQS | Form block → `forms.adobe.com` (Fastly) → the FSS collector Lambda (`workflow` submit type, files to S3) → SNS `form-submission.fifo` → the workflow queue |
 | **Runs the workflow** | Engine `:8790`, notified by a signed webhook | `forms-workflow-service` (the Lambda's code, dev server `:3101`), **polling** the queue | `forms-workflow-service` Lambda, SQS event source mapping |
 | **App backend, tracker, review prefill** | Gateway `:8787` | `forms-workflow-api` (the Lambda's code, `:3103`) | `forms-workflow-api` Lambda, Function URL |
 | **Definitions, runs, review links** | JSON files in `.data/` | Dev DynamoDB (three tables) | Same |
@@ -44,7 +44,7 @@ works in the first two; the third is the target and isn't deployed yet.
 | **Connection credentials** | `.data/`, encrypted with `SECRETS_MASTER_KEY` | Dev Secrets Manager, one secret per connection | Same |
 | **LLM** | Bedrock, with the key in `.env` (rules without one) | Bedrock, with the key in the dev service and API secrets | Same |
 | **Mock apps, Acme Fraud Check** | `:8792`, `:8791` | `:3104`, `:3105` | [Demo services Lambdas](#aws-demo-services-mocks-and-acme-fraud-check) |
-| **Forms** | `localhost:3001/hackathon/demo/…`, or the DA forms after `?workflow-env=gateway` | The DA forms on aem.page after `?workflow-env=local` ([sheets linked from a page](#authoring-workflow-forms-in-da)) | The same DA forms on aem.page and aem.live, no switch |
+| **Forms** | `localhost:3001/hackathon/demo/…`, or the DA forms after `?workflow-env=gateway` | The DA forms on aem.page after `?workflow-env=local` ([the form JSON inline](#authoring-workflow-forms-in-da)) | The same DA forms on aem.page and aem.live, no switch |
 | **App** | `localhost:3001`, or Experience Workspace `?ref=local` | Experience Workspace `?ref=local` or `localhost:3107`, pointed at `:3103` | Experience Workspace, pointed at the API Lambda |
 | **Checked by** | `npm run smoke`, `smoke:browser`, `smoke:ew` | `npm run smoke:local-aws` | `npm run smoke:cloud` |
 
@@ -151,17 +151,18 @@ Verdaccio isn't needed ([details](#local-end-to-end-with-verdaccio-per-create-su
 ### 3. Target: all in AWS
 
 The same code deployed: the form block posts to FSS (`forms.adobe.com`), the queue triggers the
-runtime Lambda, and the app and tracker call the API Lambda. Detailed diagram, and how each laptop
-piece maps to AWS: [Target: AWS](#target-aws). **Deployed in the Forms dev account**, with the
-project's own collector in place of FSS until it routes `workflow`:
-[Run in the cloud](#run-in-the-cloud).
+runtime Lambda, and the app and tracker call the API Lambda through the same edge. Detailed
+diagram, and how each laptop piece maps to AWS: [Target: AWS](#target-aws). **Deployed in the
+Forms dev account**: [Run in the cloud](#run-in-the-cloud).
 
 ```mermaid
 flowchart LR
-  FORM[Form block] -->|submit| FSS[Fastly → collector Lambda] --> SNS[(SNS)] -->|workflow| Q[(SQS)]
+  FORM[Form block] -->|submit, multipart| EDGE[forms.adobe.com<br/>Fastly]
+  EDGE --> COLL[FSS collector Lambda<br/>workflow submit type] --> SNS[(SNS form-submission.fifo)] -->|submit-route = workflow| Q[(workflow queue)]
   Q -->|event source mapping| RT[forms-workflow-service Lambda]
-  APP[App in Experience Workspace] --> API[forms-workflow-api Lambda]
-  FORM -->|status, review prefill| API
+  APP[App in Experience Workspace] -->|"/adobe/forms/af/workflow/*"| EDGE
+  FORM -->|status, review prefill| EDGE
+  EDGE -->|"/adobe/forms/af/workflow/*"| API[forms-workflow-api Lambda]
   RT --> STORES[(DynamoDB, S3, Secrets Manager)]
   API --> STORES
   RT --> BR[Amazon Bedrock]
@@ -244,7 +245,7 @@ flowchart LR
     FORM[EDS form block<br/>workflow action + tracker]
   end
   subgraph FSS["Forms Submission Service (existing)"]
-    EDGE[forms.adobe.com] --> COLL[Collector Lambda]
+    EDGE[forms.adobe.com<br/>Fastly] --> COLL[Collector Lambda<br/>workflow submit type in aem-forms-shared]
     COLL --> SNS[(SNS form-submission.fifo)]
     SNS -->|submit-route = spreadsheet, email, ...| OTHER[(other consumers' queues)]
   end
@@ -261,15 +262,21 @@ flowchart LR
   RT --> DDB & S3 & SM
   RT -->|tools| EXT[MCP servers, REST APIs]
   RT -->|LLM| BR[Amazon Bedrock]
-  APP -->|IMS| API
-  FORM -->|status, review prefill| API
+  APP -->|IMS| EDGE
+  FORM -->|status, review prefill| EDGE
+  EDGE -->|"/adobe/forms/af/workflow/*"| API
   API --> DDB & SM
   APP -->|fd:submit binding| DA[(DA content)]
 ```
 
-- A form whose `fd:submit` action is `workflow` submits to FSS like any form. The collector
-  publishes it to SNS; the `workflow` route delivers it to `form-submission-workflow.fifo`, and the
-  queue triggers the **runtime Lambda** (`forms-workflow-service`, built on the FSS consumer
+- A form whose `fd:submit` action is `workflow` submits to FSS like any form, multipart with its
+  files, to `https://forms.adobe.com/adobe/forms/af/submit/{base64 form path}`. The edge (Fastly)
+  passes multipart bodies, lets the browser read `x-message-id` (the tracker's submission id) and
+  routes `/adobe/forms/af/workflow/*` to the workflow API. The shared FSS collector, with
+  `workflow` registered as a submit type in `aem-forms-shared` (its validator reads
+  `fd:submit.workflow.automationId`), stores the files in S3 and publishes the submission to SNS
+  `form-submission.fifo` with `submit-route` = `workflow`; that route delivers it to
+  `form-submission-workflow.fifo`, and the queue triggers the **runtime Lambda** (`forms-workflow-service`, built on the FSS consumer
   template). It reads the automation's active definition from DynamoDB, runs the steps (agents call
   tools with credentials from Secrets Manager, and Bedrock), and stores the run, the status and any
   review links in DynamoDB.
@@ -278,16 +285,17 @@ flowchart LR
   and goes through FSS and the same queue like any other; the runtime claims the link (hashed,
   single use, with an expiry) and continues the run. No process waits for days, no webhook.
 - The **workflow API Lambda** (`forms-workflow-api`) is the gateway's admin API (IMS sign-in) and
-  public status and review-prefill routes, on the same stores. Activate writes the definition
+  public status and review-prefill routes, on the same stores, at
+  `https://forms.adobe.com/adobe/forms/af/workflow/` through the edge's route. Activate writes the definition
   version to DynamoDB; Test runs the runtime.
 
 | Today (laptop) | Target (AWS) |
 |---|---|
-| Gateway submission intake | FSS collector (exists), plus attachment upload to S3 (new) |
+| Gateway submission intake | The FSS edge (multipart, `x-message-id`) and collector (exists), with `workflow` registered as a submit type in `aem-forms-shared`; the collector stores the files in S3 (new) |
 | Gateway → engine signed webhook | Gone: SNS → SQS → runtime Lambda reads the submission directly |
 | Engine interpreter and run state | `forms-workflow-service` Lambda (runtime package), state in DynamoDB |
 | Review wait and resume (`?resume=` on the gateway) | Run stored as waiting; the review form's submission carries `resumeToken` through FSS and the queue |
-| Gateway admin API, generate and refine, status and resume API | `forms-workflow-api` Lambda (IMS for admin; a status link for the tracker) |
+| Gateway admin API, generate and refine, status and resume API | `forms-workflow-api` Lambda behind `forms.adobe.com/adobe/forms/af/workflow/*` (IMS for admin; a status link for the tracker) |
 | Gateway credential broker | Inside the runtime Lambda (`tools.js`): credentials from Secrets Manager, the automation's tool scope kept |
 | Engine adapter `local` | Runtime engine adapter: Activate writes the definition version, Test runs the runtime, Runs read the runs table |
 | Mocks (`:8792`) and the Acme Fraud Check MCP server (`:8791`) | Two demo Lambdas behind Function URLs ([demo services](#aws-demo-services-mocks-and-acme-fraud-check)): the API's `DEMO_MOCKS_URL`, and the connections' URLs |
@@ -336,7 +344,6 @@ existing resource was changed:
 | IAM role + policy | `vega-service-role-forms-workflow-consumer` / `vega-service-policy-forms-workflow-consumer` | Trust: Lambda only. [Policy](aws/forms-workflow-service/iam/): its log group, the workflow queue, the three workflow tables, FSS cache read, `uploads/*` read, its settings secret, connection secrets read (2026-12-11) |
 | IAM role + policy | `vega-service-role-forms-workflow-api` / `vega-service-policy-forms-workflow-api` | [Policy](aws/forms-workflow-api/iam/): its log group, the three tables, `attachments/*`, its settings secret, connection secrets read and write, invoking the workflow Lambda (2026-12-11) |
 | IAM role + policy | `vega-service-role-forms-workflow-demo` / `vega-service-policy-forms-workflow-demo` | [Policy](aws/forms-workflow-demo-services/iam/): the two demo functions' log groups and the demo secret (2026-12-11) |
-| IAM role + policy | `vega-service-role-forms-workflow-collector` / `vega-service-policy-forms-workflow-collector` | [Policy](aws/forms-workflow-collector/iam/): its log group, publishing to `form-submission.fifo`, this site's entries in the FSS cache (`dynamodb:LeadingKeys`), this site's `uploads/` keys, its settings secret (2026-12-11) |
 | Secrets Manager | `/helix-deploy/vega/forms-workflow-demo` | The demo services' mock credentials: six random values, not real credentials (2026-12-11) |
 | Lambda + Function URL | `forms-workflow-demo-mocks` | Mock Slack, Email, Salesforce, HubSpot (MCP), Acme Policy Admin (REST) and the inbox page: https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/ . Node 22, 256 MB, 10 s, reserved concurrency 1 (the inbox is in memory). URL auth `NONE`; each mock checks its credential (2026-12-11) |
 | Lambda + Function URL | `forms-workflow-demo-acme-fraud` | The customer's Acme Fraud Check MCP server: https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp (Bearer), `/health`. Node 22, 256 MB, 10 s (2026-12-11) |
@@ -345,9 +352,7 @@ existing resource was changed:
 | SQS event source mapping | `form-submission-workflow.fifo` → `vega--forms-workflow-service:0_1_0` | Batch size 1, `ReportBatchItemFailures`, maximum concurrency 5. Created disabled; **enabled** after the connections moved to the cloud mocks (2026-12-11). Off while `local:aws` runs: [switching](#switching-between-the-cloud-and-localaws) |
 | Lambda + Function URL | `vega--forms-workflow-api`, alias `0_1_0` | The workflow API: https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ . Node 22, 1024 MB, 120 s; URL auth `NONE`, buffered; the API checks IMS sign-in for admin calls and answers CORS itself (2026-12-11). Version 3 adds `DEMO_MOCKS_URL` and `MOCK_CREDENTIALS_IN`; version 4 adds the origin `https://*.preview.da.live` to `CORS_ALLOWED_ORIGINS`, where Experience Workspace frames the app (2026-12-11); version 5 has the cURL import's `$'…'` quoting and values list; version 6 counts runs by outcome; version 7 deletes automations (2026-12-14) |
 | Connections (data) | `slack`, `email`, `salesforce`, `acme-fraud-check` of `ravise5/forms-workflow` | On the demo services' Lambdas, with the demo secret's mock credentials (their secrets updated in place), by `npm run aws:connections -- cloud --yes`. Acme Fraud Check's tools rediscovered there. Other connections untouched (2026-12-11) |
-| Lambda + Function URL | `vega--forms-workflow-collector`, alias `1_10_2` | The project's own FSS collector: https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path} ([details](aws/forms-workflow-collector/README.md)). Node 22, 1024 MB, 60 s; only this site's forms (2026-12-11) |
-| Secrets Manager | `/helix-deploy/vega/forms-workflow-collector` | `{}`: helix-shared-secrets needs the function's secret to exist (2026-12-11) |
-| CloudWatch Logs | `/aws/lambda/vega--forms-workflow-service`, `-api`, `-collector` | Retention 14 days (2026-12-11) |
+| CloudWatch Logs | `/aws/lambda/vega--forms-workflow-service`, `-api` | Retention 14 days (2026-12-11) |
 
 **DynamoDB key layout** (implemented by the runtime package's AWS store):
 
@@ -403,9 +408,8 @@ placeholders); they use no shared policy, unlike the FSS roles' `vega-service-po
 2. ~~Demo services: secret `/helix-deploy/vega/forms-workflow-demo` with the mock credentials,
    functions `forms-workflow-demo-mocks` and `forms-workflow-demo-acme-fraud` with public Function
    URLs~~ (done).
-3. ~~Runtime: `vega--forms-workflow-service` and its SQS event source mapping, `vega--forms-workflow-api`
-   with a Function URL, and the project's own collector `vega--forms-workflow-collector` with a
-   Function URL (until the FSS team ships `workflow`). Deploys use the dev deploy bucket
+3. ~~Runtime: `vega--forms-workflow-service` and its SQS event source mapping, and
+   `vega--forms-workflow-api` with a Function URL. Deploys use the dev deploy bucket
    `helix-deploy-bucket-{account}`~~ (done; the event source mapping is disabled until phase 4).
 4. ~~Data: the demo's connections pointed at the cloud mocks; the API redeployed with
    `DEMO_MOCKS_URL`; the event source mapping enabled~~ (done).
@@ -416,8 +420,8 @@ placeholders); they use no shared policy, unlike the FSS roles' `vega-service-po
 **Blockers:**
 - New repositories for the runtime and API Lambdas.
 - The FSS team's release of the shared library with the `workflow` submit type (patch handed
-  over), and a redeploy of the dev collector with it and the attachments change. Until then only a
-  locally run collector with the Verdaccio build delivers submissions to the workflow queue.
+  over), a redeploy of the dev collector with it and the attachments change, and the edge changes
+  (multipart, `x-message-id`, the `/adobe/forms/af/workflow/*` route).
 - Short-lived AWS credentials (KLAM) expire every few hours.
 
 **Remaining tasks, in order:**
@@ -1789,6 +1793,16 @@ LLM](#enabling-a-real-llm).
 
 ## Changelog
 
+### Architecture: the permanent submit path (docs only, 2026-12-14)
+
+- Ways to run, Overview (Target: AWS, AWS deployment status), Architecture and Production mapping
+  describe the permanent path: form block → `forms.adobe.com` (Fastly: multipart, `x-message-id`,
+  `/adobe/forms/af/workflow/*` routed to the workflow API) → the shared FSS collector with
+  `workflow` registered as a submit type in `aem-forms-shared` (files to S3) → SNS
+  `form-submission.fifo` (`submit-route` = `workflow`) → the workflow queue → the workflow service.
+- The deployed collector's resources moved from the Overview's status table to
+  [Run in the cloud](#run-in-the-cloud).
+
 ### DA forms back to inline JSON; the sheets removed (checkpoint, 2026-12-14)
 
 - **`da:seed`** creates `/forms/claim` and `/forms/review` as DA documents with the adaptive form
@@ -2779,25 +2793,35 @@ connection** works only while no automation uses it.
 
 ## Run in the cloud
 
-The whole flow in the Forms dev account (ap-south-1), with nothing on your laptop. Until the FSS
-team routes `workflow` submissions through `forms.adobe.com`, the project's own collector stands
-in for it. `WORKFLOW_CLOUD` in `blocks/form/constant.js` points this branch's forms and the app at
-the deployment, so pages need no settings and browsers no switch.
+The whole flow in the Forms dev account (ap-south-1), with nothing on your laptop. Submissions go
+to the collector deployed in that account, `vega--forms-workflow-collector` (the FSS collector's
+code with the `workflow` submit type, behind a Function URL). `WORKFLOW_CLOUD` in
+`blocks/form/constant.js` points this branch's forms and the app at the deployment, so pages need
+no settings and browsers no switch.
 
 ### What's deployed
 
 | Piece | Function | URL |
 |---|---|---|
-| Collector (stand-in for FSS on `forms.adobe.com`) | `vega--forms-workflow-collector` | https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path} |
+| Collector: the claim's and the review's submissions | `vega--forms-workflow-collector`, alias `1_10_2` | https://7gmutomfgc767s2ys2v4nf445q0bcoog.lambda-url.ap-south-1.on.aws/adobe/forms/af/submit/{base64 form path} |
 | Workflow API: the app, Maya's tracker, the review form's prefill | `vega--forms-workflow-api` | https://q3xhmo63bhbqk4jurr6gdgrmbu0ndqid.lambda-url.ap-south-1.on.aws/adobe/forms/af/ |
 | Workflow runtime | `vega--forms-workflow-service` | None: the SQS event source mapping on `form-submission-workflow.fifo` |
 | Mock Slack, email, Salesforce, HubSpot, Acme Policy Admin, and Ana's inbox | `forms-workflow-demo-mocks` | https://jj7qpa7wplc55g6z3thczcnp3e0jfujv.lambda-url.ap-south-1.on.aws/ |
 | The customer's Acme Fraud Check MCP server (mock) | `forms-workflow-demo-acme-fraud` | https://yi2maasirmmby3xbtclyqbhabm0nvrin.lambda-url.ap-south-1.on.aws/mcp |
-| The forms (DA sheets, linked from pages) | aem.page, branch `agentic-forms` | https://agentic-forms--forms-workflow--ravise5.aem.page/forms/claim and `/forms/review` |
+| The forms (DA documents, the form JSON inline) | aem.page, branch `agentic-forms` | https://agentic-forms--forms-workflow--ravise5.aem.page/forms/claim and `/forms/review` |
 
 Plus FSS's SNS topic `form-submission.fifo`, the workflow queue and its dead-letter queue, the three
 tables, the attachments bucket and the secrets: [AWS deployment status](#aws-deployment-status),
 which also says how to find them in the console (Tag Editor, `project=forms-workflow`).
+
+The collector's own resources (2026-12-11, tagged `project=forms-workflow` too):
+
+| Resource | Name | Settings |
+|---|---|---|
+| Lambda + Function URL | `vega--forms-workflow-collector`, alias `1_10_2` | Node 22, 1024 MB, 60 s; accepts only this site's forms; decodes the base64 form path and answers CORS for aem.page, aem.live and da.live itself ([details](aws/forms-workflow-collector/README.md)) |
+| IAM role + policy | `vega-service-role-forms-workflow-collector` / `vega-service-policy-forms-workflow-collector` | [Policy](aws/forms-workflow-collector/iam/): its log group, publishing to `form-submission.fifo`, this site's entries in the FSS cache, this site's `uploads/` keys, its settings secret |
+| Secrets Manager | `/helix-deploy/vega/forms-workflow-collector` | `{}`: helix-shared-secrets needs the function's secret to exist |
+| CloudWatch Logs | `/aws/lambda/vega--forms-workflow-collector` | Retention 14 days |
 
 ```mermaid
 flowchart LR
@@ -3810,8 +3834,11 @@ returns masked values and secret ids only.
 
 In AWS (decided: definitions in DynamoDB, the Forms dev account, an SQS event source mapping, the
 Bedrock API key in Secrets Manager, real FSS changes in dev) the same runtime package runs in the
-workflow Lambda: the FSS collector publishes the submission, SNS routes it (`submit-route` =
-`workflow`) to a FIFO queue, and the Lambda calls `createWorkflowRuntime().submit()`, which reads
+workflow Lambda: the form posts to `forms.adobe.com` (Fastly: multipart, `x-message-id` exposed,
+`/adobe/forms/af/workflow/*` routed to the workflow API), the shared FSS collector (with `workflow`
+registered as a submit type in `aem-forms-shared`) stores the files in S3 and publishes the
+submission, SNS routes it (`submit-route` = `workflow`) to a FIFO queue, and the Lambda calls
+`createWorkflowRuntime().submit()`, which reads
 the active definition from DynamoDB, calls tools with credentials from Secrets Manager, and stores
 the run, the status and review links in DynamoDB. There's no webhook and no engine key: the review
 form's submission (with `resumeToken`) comes through the same queue. The workflow API (the
@@ -4001,8 +4028,9 @@ The API can't create a scenario from a blueprint (`POST /scenarios/validate` onl
 
 | Hackathon | Production |
 |---|---|
-| Gateway runtime routes | FSS collector + `workflow` validator in `aem-forms-shared`'s `aem-forms-submissionconfig-reader` (reads `fd:submit` from the published form instead of trusting `?automationId`) |
-| In-process delivery with retries | SNS → SQS FIFO workflow queue (filter on `submit-route`), workflow consumer Lambda, DLQ |
+| Gateway runtime routes | The `forms.adobe.com` edge (multipart, `x-message-id`) and the FSS collector + `workflow` validator in `aem-forms-shared`'s `aem-forms-submissionconfig-reader` (reads `fd:submit` from the published form instead of trusting `?automationId`); the collector stores the files in S3 |
+| Gateway status and resume routes | The workflow API Lambda, behind the edge's `/adobe/forms/af/workflow/*` route |
+| In-process delivery with retries | SNS `form-submission.fifo` → SQS FIFO workflow queue (filter `submit-route` = `workflow`), workflow consumer Lambda, DLQ |
 | `MemoryStore` / `FileStore` | Submission Store and Automation Config Store |
 | Secret store with `SECRETS_MASTER_KEY` | Secrets manager / KMS |
 | Admin API with dev token | Config API with IMS auth and org/site permissions |
