@@ -28,6 +28,9 @@
  *   POST   automations/bind              {definition, stepId, connectionId, form} → the placeholder connected in place
  *   GET    automations   POST automations {name, form, prompt, definition, generationId, refinementIds}
  *   GET|PATCH automations/{id}            PATCH {name, definition, refinementIds, generationId?}
+ *   DELETE automations/{id}               drafts and paused ones (409 while active): its engine
+ *                                         workflow and versions, own secrets and generated draft;
+ *                                         its runs stay (with its name) until they expire
  *   POST   automations/{id}/test         sample submission (multipart or JSON) → test run
  *   POST   automations/{id}/activate | automations/{id}/deactivate
  *   GET    runs?automationId=&limit=     GET runs/{submissionId}
@@ -735,11 +738,69 @@ export function createAdminApi({
     return json(200, await detail(updated));
   }
 
+  /**
+   * Deletes a draft or paused automation. The engine goes first, so a refusal there deletes
+   * nothing. Its runs and review links stay until they expire, and keep its name. The form it
+   * was bound to is the app's to clear (it edits forms with the author's own DA access).
+   */
+  async function deleteAutomation(id, user) {
+    const record = await loadApp(id);
+    const all = await automations.list();
+    // only automations of this site (the AWS store lists one site's)
+    if (!all.some((a) => a.id === id)) throw new HttpError(404, 'automation_not_found', 'Automation not found');
+    if (record.status === 'active') {
+      throw new HttpError(409, 'automation_active', `“${record.name || id}” is active: pause it first, so its form doesn't submit to a deleted automation`);
+    }
+    const workflowId = record.engine?.workflowId || (engine.info.webhooks === false ? id : null);
+    let versions = 0;
+    if (workflowId) {
+      try {
+        versions = (await engine.deleteWorkflow(workflowId))?.versions ?? 1;
+      } catch (e) {
+        if (e.status !== 404) throw e;
+      }
+    }
+    const submissions = (await store.list('submission:')).filter((s) => s.automationId === id);
+    await Promise.all(submissions.filter((s) => !s.automationName).map((s) => store.update(`submission:${s.id}`, (r) => ({ ...r, automationName: record.name || id }))));
+    // the secrets it owns: webhook signing secret, engine key, engine webhook URL
+    const own = [record.secretRef, record.engineKeyRef, record.target?.url]
+      .filter((ref) => typeof ref === 'string' && ref.startsWith(automations.SECRET_PREFIX))
+      .map((ref) => ref.slice(automations.SECRET_PREFIX.length));
+    let removedSecrets = 0;
+    await Promise.all(own.map(async (secretId) => {
+      const meta = await secrets.get(secretId);
+      if (meta?.owner?.type === 'automation' && meta.owner.id === id) {
+        await secrets.delete(secretId);
+        removedSecrets += 1;
+      }
+    }));
+    // the draft it was generated from, unless another automation came from it too
+    const generationId = record.generation?.id;
+    let generation = false;
+    if (generationId && !all.some((a) => a.id !== id && a.generation?.id === generationId) && await store.get(`generation:${generationId}`)) {
+      await store.delete(`generation:${generationId}`);
+      generation = true;
+    }
+    await automations.remove(id);
+    log(`automation ${id} deleted by ${user.name}`, { versions, runs: submissions.length });
+    return json(200, {
+      id,
+      name: record.name || id,
+      form: record.form || null,
+      removed: {
+        automation: true, versions, secrets: removedSecrets, generation,
+      },
+      runs: submissions.filter((s) => s.type === 'created' && !s.test).length,
+    });
+  }
+
   function summarizeRun(s, names) {
     return {
       id: s.id,
       automationId: s.automationId,
-      automationName: names[s.automationId] || s.automationId,
+      // a deleted automation's runs keep the name it had
+      automationName: names[s.automationId] || s.automationName || s.automationId,
+      automationDeleted: !Object.hasOwn(names, s.automationId),
       type: s.type,
       test: Boolean(s.test),
       status: s.status,
@@ -827,6 +888,8 @@ export function createAdminApi({
         generator: generator.describe(),
         // ai_assess tasks with rule-based logic: used without an LLM, or when an LLM call fails
         assess: { ruleTasks: RULE_ASSESS_TASKS },
+        // how long runs are kept (the AWS stores expire them); null: kept on this gateway
+        retentionDays: Number(env.RECORD_TTL_DAYS) || null,
         connectionTypes: describeTypes(),
         // local demo only: mock MCP servers that can be added in one click (the token is still pasted)
         // REST presets (Slack, Email, Salesforce), the mock REST API, then the mock MCP servers
@@ -902,6 +965,7 @@ export function createAdminApi({
         return json(200, await detail(record));
       }
       if (is('PATCH', 2)) return patchAutomation(request, id, user);
+      if (is('DELETE', 2)) return deleteAutomation(id, user);
       if (is('POST', 3) && action === 'test') return testAutomation(request, id, user);
       if (is('POST', 3) && action === 'activate') return setActive(request, id, user, true);
       if (is('POST', 3) && action === 'deactivate') return setActive(request, id, user, false);

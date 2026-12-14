@@ -420,7 +420,9 @@ export function createRunView(app, { canvas = false, label } = {}) {
         }
       } else {
         diagram = null;
-        diagramSlot.replaceChildren(empty('The workflow definition for this run is not available.'));
+        diagramSlot.replaceChildren(empty(run.automationDeleted
+          ? 'Its automation was deleted, with its workflow: the step log is what remains of this run.'
+          : 'The workflow definition for this run is not available.'));
       }
       renderPanel();
       if (!canvas) setContent(rest, statusAndCalls(run));
@@ -443,6 +445,9 @@ export function createRunView(app, { canvas = false, label } = {}) {
 
 const FINAL = ['COMPLETED', 'REJECTED', 'FAILED', 'DELIVERY_FAILED'];
 
+// a deleted automation's runs stay until they expire, under the name it had
+const deletedBadge = () => badge('deleted', 'neutral', 'This automation was deleted. Its runs stay until they expire.');
+
 async function renderDetail(app, root, id) {
   const view = createRunView(app);
   const head = h('div', {});
@@ -458,7 +463,7 @@ async function renderDetail(app, root, id) {
         h('div', { class: 'fa-badges' }, statusBadge(run.status), run.test ? badge('test run', 'notice') : null),
       ),
       definitionList([
-        ['Automation', h('a', { href: `#automations/${run.automationId}` }, run.automationName)],
+        ['Automation', run.automationDeleted ? [run.automationName, ' ', deletedBadge()] : h('a', { href: `#automations/${run.automationId}` }, run.automationName)],
         ['Form', run.formPath],
         ['Resumes', run.resumeOf && h('a', { href: `#runs/${run.resumeOf}` }, run.resumeOf)],
         ['Received', formatDate(run.createdAt)],
@@ -499,7 +504,7 @@ export default async function renderRuns(app, root, id) {
         'tr',
         { dataset: { run: r.id }, onClick: () => app.navigate(`runs/${r.id}`) },
         h('td', {}, h('a', { href: `#runs/${r.id}` }, r.id), r.test ? [' ', badge('test', 'notice')] : null),
-        h('td', {}, r.automationName),
+        h('td', {}, r.automationName, r.automationDeleted ? [' ', deletedBadge()] : null),
         h('td', {}, r.type === 'resumed' ? 'review' : 'submission'),
         h('td', {}, statusBadge(r.status)),
         h('td', {}, formatDate(r.createdAt)),

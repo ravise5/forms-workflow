@@ -83,7 +83,7 @@ async function setup() {
   await runtime.definitions.put('auto_claims', { definition });
   await runtime.definitions.setActive('auto_claims', true);
   return {
-    runtime, mocks, stores, cleanup: () => rmSync(dir, { recursive: true, force: true }),
+    runtime, mocks, stores, gateway, cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
 }
 
@@ -142,6 +142,54 @@ test('the runtime runs the claims workflow from submission to approval, idempote
     await assert.rejects(runtime.submit({ submissionId: 'msg-review-2', data: review }), (e) => e instanceof SubmissionRejected && e.status === 410);
     await assert.rejects(runtime.getResume(token), (e) => e.status === 410);
     assert.equal(mocks.inbox.email.length, 1, 'Maya got one approval email');
+  } finally {
+    cleanup();
+  }
+});
+
+test('deleting a paused automation removes its workflow and every version; runs and review links stay, with its name', async () => {
+  const {
+    runtime, stores, gateway, cleanup,
+  } = await setup();
+  const remove = async () => {
+    const response = await gateway.handle(new Request('https://gw.test/adobe/forms/af/admin/automations/auto_claims', {
+      method: 'DELETE', headers: { authorization: 'Bearer dev' },
+    }));
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    const started = await runtime.submit({
+      submissionId: 'msg-claim-del', automationId: 'auto_claims', formPath: '/forms/claim', data: CLAIM,
+    });
+    assert.equal(started.status, 'waiting');
+    const { definition } = await stores.kv.get('workflow:auto_claims');
+    await runtime.definitions.put('auto_claims', { definition });
+    const links = (await stores.kv.list('resume:')).length;
+    assert.ok(links > 0, 'the run waits for a review link');
+    await stores.kv.put('automation:auto_claims', {
+      id: 'auto_claims', source: 'app', name: 'Claims', status: 'active', enabled: true, form: { path: '/forms/claim.json' }, definition, engine: { type: 'runtime', workflowId: 'auto_claims' },
+    });
+
+    const refused = await remove();
+    assert.deepEqual([refused.status, refused.body.error], [409, 'automation_active']);
+    assert.ok(await stores.kv.get('workflow:auto_claims'), 'nothing is deleted');
+
+    await stores.kv.update('automation:auto_claims', (r) => ({ ...r, status: 'paused', enabled: false }));
+    const deleted = await remove();
+    assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
+    assert.deepEqual(deleted.body.removed, {
+      automation: true, versions: 2, secrets: 0, generation: false,
+    });
+    assert.equal(deleted.body.runs, 1);
+    assert.equal(await stores.kv.get('automation:auto_claims'), null);
+    assert.equal(await stores.kv.get('workflow:auto_claims'), null);
+    assert.equal(await stores.kv.get('workflow-version:auto_claims/1'), null);
+    assert.equal(await stores.kv.get('workflow-version:auto_claims/2'), null);
+    // runs and review links stay until they expire
+    assert.equal((await stores.kv.get('submission:msg-claim-del')).automationName, 'Claims');
+    assert.ok(await runtime.getRun(started.runId));
+    assert.equal((await stores.kv.list('resume:')).length, links);
+    assert.equal((await remove()).status, 404);
   } finally {
     cleanup();
   }

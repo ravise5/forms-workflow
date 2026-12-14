@@ -17,6 +17,8 @@
  * @property {(workflowId: string, spec: WorkflowSpec) => Promise<{workflowId, webhookUrl, version}>} updateWorkflow
  * @property {(workflowId: string) => Promise<void>} activate
  * @property {(workflowId: string) => Promise<void>} deactivate
+ * @property {(workflowId: string) => Promise<Object>} deleteWorkflow - the workflow and its
+ *   versions; runs stay
  * @property {(workflowId: string, event: Object) => Promise<{runId}>} testRun
  *   Runs the workflow once with a (signed or unsigned) sample event, even when inactive.
  * @property {(query: {workflowId?, limit?}) => Promise<Array>} listRuns

@@ -70,6 +70,10 @@ function fakeEngine() {
     },
     activate: async (id) => calls.push(['activate', id]),
     deactivate: async (id) => calls.push(['deactivate', id]),
+    deleteWorkflow: async (id) => {
+      calls.push(['delete', id]);
+      return { deleted: true };
+    },
     testRun: async (id, event) => {
       calls.push(['test', id, event]);
       return { runId: 'run_1' };
@@ -207,6 +211,65 @@ test('generating again updates the saved draft, with the new generation\'s label
   const { body: updated } = await call('PATCH', `automations/${draft.id}`, { definition: second.definition, generationId: second.generationId });
   assert.deepEqual([updated.id, updated.prompt, updated.generation.id, updated.edited], [draft.id, `${DEMO_PROMPT} Auto-approve under $1,500.`, second.generationId, false]);
   assert.equal((await call('GET', 'automations')).body.automations.length, 1);
+});
+
+test('deletes drafts and paused automations, never active ones; runs stay with its name', async () => {
+  const { call, engine, store } = await setup();
+  await connect(call);
+  await connectAcme(call);
+  const { body: generated } = await call('POST', 'automations/generate', { prompt: DEMO_PROMPT, form: DEMO_FORM, reviewFormUrl: 'https://site.test/review' });
+  const create = async (name) => (await call('POST', 'automations', {
+    name, form: DEMO_FORM, definition: generated.definition, generationId: generated.generationId,
+  })).body;
+  const claims = await create('Claims');
+  const copy = await create('Claims (copy)');
+  const form = new FormData();
+  form.append('data', JSON.stringify({ policyNumber: 'P-88231', description: 'bumper', email: 'm@e.test' }));
+  assert.equal((await call('POST', `automations/${claims.id}/test`, null, { form })).status, 201);
+  await store.put('submission:sub-1', {
+    id: 'sub-1', type: 'created', automationId: claims.id, status: 'COMPLETED', createdAt: '2026-12-14T00:00:00Z', attachments: [],
+  });
+  await store.put('resume:abc', { submissionId: 'sub-1', automationId: claims.id });
+  const owned = async (id) => (await call('GET', 'secrets')).body.secrets.filter((x) => x.owner?.id === id).length;
+  assert.equal(await owned(claims.id), 3, 'webhook secret, engine key and webhook URL');
+
+  await call('POST', `automations/${claims.id}/activate`);
+  const refused = await call('DELETE', `automations/${claims.id}`);
+  assert.deepEqual([refused.status, refused.body.error], [409, 'automation_active']);
+  assert.match(refused.body.message, /pause it first/);
+  assert.equal((await call('GET', `automations/${claims.id}`)).status, 200);
+  assert.ok(!engine.calls.some(([kind]) => kind === 'delete'));
+
+  await call('POST', `automations/${claims.id}/deactivate`);
+  const { status, body: deleted } = await call('DELETE', `automations/${claims.id}`);
+  assert.equal(status, 200, JSON.stringify(deleted));
+  assert.deepEqual(deleted, {
+    id: claims.id,
+    name: 'Claims',
+    form: claims.form,
+    removed: {
+      automation: true, versions: 1, secrets: 3, generation: false,
+    },
+    runs: 1,
+  }, 'the generated draft stays: another automation came from it');
+  assert.deepEqual(engine.calls.at(-1), ['delete', `wf_${claims.id}`]);
+  assert.equal((await call('GET', `automations/${claims.id}`)).status, 404);
+  assert.equal(await owned(claims.id), 0);
+  assert.ok(await store.get('resume:abc'), 'review links stay until they expire');
+  const { body: { runs } } = await call('GET', `runs?automationId=${claims.id}`);
+  assert.deepEqual(runs.map((r) => [r.test, r.automationName, r.automationDeleted]), [[true, 'Claims', true], [false, 'Claims', true]], 'newest first');
+  const one = await call('GET', 'runs/sub-1');
+  assert.equal(one.body.automationDeleted, true, JSON.stringify(one));
+  assert.equal((await call('GET', `runs?automationId=${copy.id}`)).body.runs.length, 0);
+
+  // a draft that was never deployed; the last automation from the generation takes it along
+  const draft = await call('DELETE', `automations/${copy.id}`);
+  assert.deepEqual(draft.body.removed, {
+    automation: true, versions: 0, secrets: 0, generation: true,
+  });
+  assert.equal(await store.get(`generation:${generated.generationId}`), null);
+  assert.equal((await call('DELETE', `automations/${copy.id}`)).status, 404);
+  assert.equal((await call('DELETE', 'automations/auto_unknown')).status, 404);
 });
 
 test('counts finished runs by outcome: a rejection is an outcome, not a failure', async () => {

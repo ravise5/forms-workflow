@@ -56,6 +56,7 @@ export function createFusionAdapter(env) {
     updateWorkflow: notAvailable('updating means re-cloning the template scenario (not provisioned)'),
     activate: notAvailable('starting scenarios is not in the Fusion API v3'),
     deactivate: notAvailable('stopping scenarios is not in the Fusion API v3'),
+    deleteWorkflow: notAvailable('DELETE /api/v3/scenarios/{id} (not wired up yet)'),
     testRun: notAvailable('there is no run-once API; post a signed sample event to the hook instead'),
     listRuns: notAvailable('GET /api/v3/logs?scenarioId=… (not wired up yet)'),
     getRun: notAvailable('GET /api/v3/logs/{executionId}/details (not wired up yet)'),

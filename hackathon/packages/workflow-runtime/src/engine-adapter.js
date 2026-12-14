@@ -44,6 +44,7 @@ export function createRuntimeEngineAdapter(runtime, {
     updateWorkflow: (workflowId, spec) => save(workflowId, spec),
     activate: (workflowId) => runtime.definitions.setActive(workflowId, true),
     deactivate: (workflowId) => runtime.definitions.setActive(workflowId, false),
+    deleteWorkflow: (workflowId) => runtime.definitions.remove(workflowId),
     async testRun(workflowId, event) {
       const { data } = event;
       const input = {

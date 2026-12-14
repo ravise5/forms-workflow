@@ -592,11 +592,11 @@ Experience Workspace, it uses the SDK's IMS token and site, and lists and update
 
 | Screen | What you can do |
 |---|---|
-| **Automations** (`#automations`) | List: form, status, generator, and runs by outcome with the success rate, e.g. *2 finished · 1 approved · 1 rejected (100% succeeded)*. An outcome is the workflow's `decision.outcome` output (else its final status); a rejection is an outcome, not a failure, so the rate counts runs that failed (`FAILED`, `DELIVERY_FAILED`) against those that finished. Waiting, running and failed runs are listed only when there are some. In **Runs**, `rejected` is a neutral badge, not red. Detail: the workflow as a read-only diagram (click a step for its settings), field mapping, requirements, recent runs; **Edit workflow**, **Pause** / **Activate**, **Continue setup** for drafts. The pre-configured automation is read-only. |
+| **Automations** (`#automations`) | List: form, status, generator, and runs by outcome with the success rate, e.g. *2 finished · 1 approved · 1 rejected (100% succeeded)*. An outcome is the workflow's `decision.outcome` output (else its final status); a rejection is an outcome, not a failure, so the rate counts runs that failed (`FAILED`, `DELIVERY_FAILED`) against those that finished. Waiting, running and failed runs are listed only when there are some. In **Runs**, `rejected` is a neutral badge, not red. Detail: the workflow as a read-only diagram (click a step for its settings), field mapping, requirements, recent runs; **Edit workflow**, **Pause** / **Activate**, **Continue setup** for drafts, **Delete…** ([Deleting an automation](#deleting-an-automation)). The pre-configured automation is read-only. |
 | **New automation** (`#new`) | The wizard below. |
 | **Connections** (`#connections`) | A catalog of everything automations can use, connected once by an admin ([details](#connections-catalog)). Tiles grouped **Needs attention** (errors, missing credentials, and services automations are waiting for), **Connected** and **Available** (presets and mock services not added yet), with search (names, tools and actions) and filter chips; each tile opens a **drawer** with Test, tools or actions, credentials, *Used by* and activity. One **Add connection** picker: suggested services, then **MCP server**, **REST API**, **REST preset…** or **Import from cURL**. Two kinds of connection: MCP servers and REST APIs. The tab shows how many need attention. |
 | Header | **Platform chip**: `✦ AI: <model> · Local engine ▾` (or `No AI · rules`) on every tab; its popover shows the LLM provider and the engines, and opens **All secrets** (every secret the gateway holds, masked). |
-| **Runs** (`#runs`) | Every submission, filterable by automation. Detail: the run on the workflow diagram ([below](#workflow-diagram-editor-refine-and-validation)), status history, delivery, step log, gateway calls, the related review submission, submitted data and outputs. Updates live. |
+| **Runs** (`#runs`) | Every submission, filterable by automation; a deleted automation's runs keep its name, marked *deleted*. Detail: the run on the workflow diagram ([below](#workflow-diagram-editor-refine-and-validation)), status history, delivery, step log, gateway calls, the related review submission, submitted data and outputs. Updates live. |
 
 The **New automation** wizard has three steps: **Describe → Review → Test and activate**. Each
 step has the same frame: **← Automations** and the title (the automation's name, ✎ to rename, its
@@ -1252,6 +1252,36 @@ row per input (an agent's **Input**, under **More settings**, uses the same rows
 (inserting), `views/wizard.js` (connecting a placeholder). Tests:
 `../test/unit/form-automations-input-mapping.test.js`, `scripts/browser-smoke.js`.
 
+
+### Deleting an automation
+
+Drafts and paused automations can be deleted; an active one can't, so a live form never submits
+to a deleted automation.
+
+- **Where**: the ⋯ menu on each row of **Automations**, and **Delete…** on the automation's page.
+  For an active automation it's disabled: *Pause it first*. The pre-configured (config-file)
+  automation has no Delete.
+- **The confirmation names it**: the automation, its form (title and path), its runs and test
+  runs, and how long their history stays: *until it expires (30 days after each run)* in AWS (the
+  session's `retentionDays`, from `RECORD_TTL_DAYS`), *on this gateway* on the laptop.
+- **What goes**: `DELETE admin/automations/{id}` deletes its engine workflow and every version,
+  its own secrets and its generated draft (unless another automation came from it). **Runs and
+  review links stay** until they expire; they're stamped with the automation's name, so **Runs**
+  lists them as *Name* + **deleted** (no link), and a run's page says its workflow went with it.
+- **The form**: if it still submits to this automation, the app clears it with your own DA access,
+  as Activate set it: a sheet's `submit-action-workflow` tab gets an empty `AutomationId` (saved,
+  previewed and published), a document's `fd:submit.workflow.automationId` is removed (saved and
+  previewed). The form then refuses submissions instead of sending them elsewhere. A form that
+  points at another automation is left alone. The toast says which happened.
+
+**Code**: `gateway/admin.js` (`deleteAutomation`), `packages/workflow-runtime/src/runtime.js`
+(`definitions.remove`: ACTIVE and every version), the engine adapters' `deleteWorkflow`
+(`engine-adapter.js`, `gateway/engines/local.js`; the Fusion stub refuses), app:
+`views/automations.js` (⋯ menu, **Delete…**, the confirmation), `views/delete-automation.js`
+(pure), `api.js` (`unbindAutomation`, `clearAutomation`), `ew.js` (`clearSheetWorkflow`),
+`views/runs.js`. Tests: `test/admin.test.js`, `test/runtime.test.js`,
+`../test/unit/form-automations-delete.test.js`, `scripts/browser-smoke.js`.
+
 ### Placeholders for services that aren't connected
 
 When a description (or a refinement) names a service with no connection, generation never just
@@ -1758,6 +1788,23 @@ workflow**, the chip on *Damage assessment* in the diagram, the step details in 
 LLM](#enabling-a-real-llm).
 
 ## Changelog
+
+### Delete an automation (checkpoint, 2026-12-14)
+
+- **Delete…** in each row's ⋯ menu and on the automation's page, for drafts and paused automations;
+  disabled with *Pause it first* while active. The confirmation names the automation, its form,
+  its runs, and how long their history stays.
+- `DELETE admin/automations/{id}`: refuses active ones (409); deletes the engine workflow and every
+  version (AWS: `ACTIVE`, each `VERSION#`), its own secrets, an unshared generated draft, then
+  `META`. Runs and review links stay until they expire, stamped with its name. The local engine
+  adapter calls its existing `DELETE /api/workflows/{id}`; the runtime's `definitions.remove` now
+  removes every version, not only the activated record.
+- The app clears the form if it still submits to the deleted automation (sheet: empty
+  `AutomationId`, previewed and published; document: no `automationId`, previewed); a form bound
+  elsewhere is left alone. **Runs** shows a deleted automation's runs under its name, marked
+  *deleted*.
+- The session reports `retentionDays` (`RECORD_TTL_DAYS`; null on the laptop).
+- The cloud API was redeployed for this (version 7, same URL).
 
 ### Step inputs: form fields from a list (checkpoint, 2026-12-14)
 
@@ -2541,12 +2588,12 @@ longer validate.
 | `npm test` | `hackathon/aws/forms-workflow-demo-services/` | The demo services Lambdas: the Function URL adapter, the mock apps and Acme Fraud Check through Function URL events, settings from Secrets Manager (faked) | None (no dependencies) |
 | `npm test` | `hackathon/aws/forms-workflow-api/` | The AWS workflow API: IMS sign-in, connections into Secrets Manager, an automation tested (the workflow Lambda invocation) and activated (DynamoDB), runs, status and prefill, CORS and sites, both entry points (buffered and streaming); then the coverage gate | `npm install` there |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
-| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test; the New automation wizard: Describe, the HubSpot moment and the Acme Policy Admin REST connector with actions imported from cURL, both connected over the wizard, the bar's states, the Trigger's field mapping, agent node and editor, refine, validation and undo, Test and activate, and editing the live automation without publishing), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then Resend's own sample (`$'…'` quoting) read into the values list, and a new connector from a Mailtrap-style cURL command (values filled in per automation, switched both ways, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>` (also every open page when it fails), `-- --verbose` | Root `npm install` |
+| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test; the New automation wizard: Describe, the HubSpot moment and the Acme Policy Admin REST connector with actions imported from cURL, both connected over the wizard, the bar's states, the Trigger's field mapping, agent node and editor, refine, validation and undo, Test and activate, and editing the live automation without publishing), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then Resend's own sample (`$'…'` quoting) read into the values list, and a new connector from a Mailtrap-style cURL command (values filled in per automation, switched both ways, store the token, test), then deleting: Delete disabled while active, a throwaway draft deleted (its form, bound elsewhere, left alone), the paused automation deleted (its form cleared, its runs marked deleted). Options: `-- --headed`, `-- --screenshots=<dir>` (also every open page when it fails), `-- --verbose` | Root `npm install` |
 | `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s published sheets and link-only pages, IMS sign-in, the site in the header, sheet forms (and an older document with the JSON inline) in the wizard, Activate writing the sheet's `submit-action-workflow` tab and publishing it (and the inline JSON of the document), the form block rendering the linking page as aem.page delivers it (the dev server delivers sheet tabs like AEM) with `?workflow-env=gateway` and `prod`, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
 | `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; the browser switched with `?workflow-env=local`; Maya's claim on the real DA form on aem.page (the sheet linked from `/forms/claim`, or an older page with the JSON inline) through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link (the switch kept), prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
 | `npm run smoke:cloud` | `hackathon/` | Chromium against the cloud deployment, nothing else on the laptop. Checks: the event source mapping on, the queue and dead-letter queue empty, `auto_claims_fnol` active, its connections on the cloud mocks, the API's CORS for the app in Experience Workspace (`{ref}--{site}--{org}.preview.da.live`) and the collector's for aem.page. The app on aem.page calls the cloud API and asks for sign-in (admin calls need IMS: not tried). Maya's claim on `/forms/claim` with no switch → the collector's Function URL → SNS → the queue → the workflow Lambda → In review; Ana's review from the cloud mock Slack → Approved; the mock email and Salesforce case; the run read from the runs table; CloudWatch errors in the five functions (Node deprecation warnings listed apart). Deletes the submissions, runs, review links and photos. Options: `--local-code`, `--keep`, `--headed`, `--checks` (only the checks, no submission) | AWS credentials for the Forms dev account (the aws CLI and the SDK), root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
-| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) the cURL values list (`test/unit/form-automations-curl-params.test.js`), the list's runs by outcome (`test/unit/form-automations-run-stats.test.js`), step inputs from form fields (`test/unit/form-automations-input-mapping.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
+| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) the cURL values list (`test/unit/form-automations-curl-params.test.js`), the list's runs by outcome (`test/unit/form-automations-run-stats.test.js`), step inputs from form fields (`test/unit/form-automations-input-mapping.test.js`), deleting an automation (`test/unit/form-automations-delete.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
 
@@ -3811,6 +3858,7 @@ masked values only.
 | GET, PATCH | `automations/{id}` | Detail; update `{name, definition, refinementIds, generationId?}` (validated; a live automation is redeployed first). With `generationId` (the wizard's **Generate again** on a saved draft), the prompt and generator labels come from that generation |
 | POST | `automations/{id}/test` | Sample submission (multipart or JSON) → test run |
 | POST | `automations/{id}/activate`, `automations/{id}/deactivate` | Deploy and turn on; pause |
+| DELETE | `automations/{id}` | Drafts and paused automations only (409 `automation_active` otherwise; 409 `read_only` for config-file ones; 404 outside the site). Deletes its engine workflow and every version (in AWS: `ACTIVE` and each `VERSION#`), its own secrets (webhook signing secret, engine key, webhook URL), the generated draft when no other automation came from it, then `META`. Runs and review links stay until they expire, stamped with its name. → `{id, name, form, removed: {automation, versions, secrets, generation}, runs}` |
 | GET | `runs?automationId=&limit=`, `runs/{submissionId}` | Run list; detail with the engine run, trace and definition |
 
 `changes` lists, per step, whether it was added, removed, moved or changed, with the settings'

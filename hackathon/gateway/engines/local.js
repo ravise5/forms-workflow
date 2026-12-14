@@ -48,6 +48,8 @@ export function createLocalAdapter(env, { fetchImpl = (...args) => fetch(...args
     updateWorkflow: deploy,
     activate: (id) => call('POST', `/workflows/${encodeURIComponent(id)}/activate`, {}),
     deactivate: (id) => call('POST', `/workflows/${encodeURIComponent(id)}/deactivate`, {}),
+    // the engine keeps the workflow's runs; their definitions go with it
+    deleteWorkflow: (id) => call('DELETE', `/workflows/${encodeURIComponent(id)}`),
     testRun: async (id, event) => call('POST', `/workflows/${encodeURIComponent(id)}/test`, { event }),
     listRuns: async ({ workflowId, limit = 50 } = {}) => (await call('GET', `/runs?limit=${limit}${workflowId ? `&workflowId=${encodeURIComponent(workflowId)}` : ''}`)).runs,
     getRun: (runId) => call('GET', `/runs/${encodeURIComponent(runId)}`),

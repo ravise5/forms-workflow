@@ -239,6 +239,24 @@ export function writeSheetWorkflow(json, automationId, { action }) {
 }
 
 /**
+ * The DA sheet without its automation, when its `submit-action-workflow` tab points at
+ * `automationId` (after that automation is deleted): the AutomationId is emptied, so the form
+ * refuses to submit instead of submitting somewhere else. Null when the sheet points elsewhere.
+ * @param {Object} json - The sheet's DA source
+ * @param {string} automationId
+ * @returns {{workbook: Object|null, current: string|null}} current: what it points at
+ */
+export function clearSheetWorkflow(json, automationId) {
+  const tab = json?.[':type'] === 'multi-sheet' ? json[WORKFLOW_SHEET] : null;
+  const row = tab?.data?.[0];
+  const current = String(row?.AutomationId ?? '').trim() || null;
+  if (!current || current !== automationId) return { workbook: null, current };
+  const workbook = structuredClone(json);
+  workbook[WORKFLOW_SHEET].data = [{ ...row, AutomationId: '' }, ...tab.data.slice(1)];
+  return { workbook, current };
+}
+
+/**
  * Why a sheet form can't be pointed at an automation (writeSheetWorkflow would refuse it), or
  * null: shown in the wizard before anyone picks the form.
  */

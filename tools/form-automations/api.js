@@ -11,8 +11,8 @@
  *    instead.
  */
 import {
-  isFormDefinition, pagesRef, readFormDocument, readFormLink, readSheetForm, sheetWorkflowProblem,
-  writeFormDocument, writeSheetWorkflow,
+  clearSheetWorkflow, isFormDefinition, pagesRef, readFormDocument, readFormLink, readSheetForm,
+  sheetWorkflowProblem, writeFormDocument, writeSheetWorkflow,
 } from './ew.js';
 
 export class ApiError extends Error {
@@ -177,6 +177,19 @@ function setAutomation(definition, automationId) {
   return copy;
 }
 
+/**
+ * The form definition without its automation, when fd:submit.workflow.automationId is
+ * `automationId` (after that automation is deleted); null when it points elsewhere.
+ * @returns {{definition: Object|null, current: string|null}} current: what it points at
+ */
+export function clearAutomation(definition, automationId) {
+  const current = definition?.properties?.['fd:submit']?.workflow?.automationId || null;
+  if (!current || current !== automationId) return { definition: null, current };
+  const copy = structuredClone(definition);
+  delete copy.properties['fd:submit'].workflow.automationId;
+  return { definition: copy, current };
+}
+
 function upload(text, type, name) {
   const body = new FormData();
   body.append('data', new Blob([text], { type }), name);
@@ -331,6 +344,50 @@ export function createContent({
         };
       } catch (e) {
         return { note: `Saved in DA, but ${e.message}. ${sheet ? 'Preview and publish the sheet' : 'Preview the page'} from DA.` };
+      }
+    },
+    /**
+     * After an automation is deleted: clears the form's automation if it's still that one (a
+     * sheet's AutomationId, or fd:submit.workflow.automationId), then previews (and, for a sheet,
+     * publishes) it as bindAutomation does. A form that points elsewhere is left alone.
+     * @returns {Promise<{changed: boolean, current: string|null, note: string}>}
+     */
+    async unbindAutomation(path, automationId) {
+      const source = await read(path);
+      const document = isDocument(path);
+      const sheet = !document && !isFormDefinition(source) && readSheetForm(source);
+      let body;
+      let current;
+      if (sheet) {
+        const cleared = clearSheetWorkflow(source, automationId);
+        current = cleared.current;
+        if (cleared.workbook) body = upload(JSON.stringify(cleared.workbook), 'application/json', path.split('/').pop());
+      } else {
+        const cleared = clearAutomation(definitionOf(path, source), automationId);
+        current = cleared.current;
+        if (cleared.definition) {
+          body = document
+            ? upload(writeFormDocument(source, cleared.definition), 'text/html', path.split('/').pop())
+            : upload(JSON.stringify(cleared.definition, null, 2), 'application/json', 'form.json');
+        }
+      }
+      if (!body) {
+        return {
+          changed: false,
+          current,
+          note: current ? `${path} submits to another automation (${current}): left as it is.` : `${path} didn't point at it.`,
+        };
+      }
+      const response = await fetch(`${base}/source${site}${path}`, { method: 'PUT', headers: auth(), body });
+      if (!response.ok) throw new ApiError(response.status, { message: `Couldn't update ${path} (HTTP ${response.status})` });
+      const cleared = `${path} no longer points at it`;
+      if (local) return { changed: true, current, note: `${cleared} (local dev server).` };
+      try {
+        await aem('preview', path);
+        if (sheet) await aem('live', path);
+        return { changed: true, current, note: sheet ? `${cleared}: saved in DA, previewed and published.` : `${cleared}: saved in DA and previewed. Publish the page to update aem.live.` };
+      } catch (e) {
+        return { changed: true, current, note: `${cleared} in DA, but ${e.message}. ${sheet ? 'Preview and publish the sheet' : 'Preview the page'} from DA.` };
       }
     },
   };

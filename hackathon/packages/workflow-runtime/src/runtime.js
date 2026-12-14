@@ -184,8 +184,17 @@ export function createWorkflowRuntime({
       return updated;
     },
 
+    /**
+     * Deletes an automation's workflow: the activated record and every version (numbered 1…n).
+     * Its runs and review links stay until they expire.
+     * @returns {Promise<{versions: number}>} how many versions there were (0: no workflow)
+     */
     async remove(automationId) {
-      return kv.delete(`workflow:${automationId}`);
+      const current = await kv.get(`workflow:${automationId}`);
+      const versions = Number(current?.version) || 0;
+      await Promise.all(Array.from({ length: versions }, (_, i) => kv.delete(`workflow-version:${automationId}/${i + 1}`)));
+      if (current) await kv.delete(`workflow:${automationId}`);
+      return { versions };
     },
   };
 

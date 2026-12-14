@@ -1,8 +1,9 @@
 // Automations list and detail.
 import {
   badge, busy, button, definitionList, details, empty, formatDate, generatorBadge, h, jsonBlock,
-  setContent, statusBadge,
+  openOverlay, openPopover, setContent, statusBadge,
 } from '../dom.js';
+import { deleteBlocker, deleteConfirmation, deletedMessage } from './delete-automation.js';
 import {
   createDiagram, icon, summarize, TYPE_INFO,
 } from './diagram.js';
@@ -73,6 +74,86 @@ function runsCell(stats) {
   );
 }
 
+/**
+ * Deletes after a confirmation that names the automation, its form and its runs; then clears the
+ * form if it still submits here (with the author's own DA access, as Activate set it).
+ */
+function confirmDelete(app, automation, onDeleted) {
+  const text = deleteConfirmation(automation, { retentionDays: app.session.retentionDays });
+  const overlay = openOverlay(app.layer, { kind: 'modal', label: text.title, className: 'fa-modal-confirm' });
+  const go = button(text.action, null, { kind: 'danger' });
+  go.dataset.confirm = 'delete';
+  const status = h('p', { class: 'fa-help', role: 'status' });
+  setContent(
+    overlay.panel,
+    h('div', { class: 'fa-modal-head' }, h('div', { class: 'fa-grow' }, h('h2', {}, text.title), h('p', { class: 'fa-muted' }, automation.status === 'draft' ? 'Draft' : 'Paused')), h('button', {
+      type: 'button', class: 'fa-icon-button', 'aria-label': 'Close', onClick: overlay.close,
+    }, '×')),
+    h(
+      'div',
+      { class: 'fa-modal-body', dataset: { panel: 'delete' } },
+      h('ul', { class: 'fa-will' }, [['form', text.form], ['runs', text.runs], ['removes', text.removes]].map(([key, line]) => h('li', { class: 'fa-will-item', dataset: { line: key } }, h('div', {}, line)))),
+      status,
+    ),
+    h('div', { class: 'fa-modal-foot' }, h('span', { class: 'fa-grow' }), button('Cancel', overlay.close, { kind: 'link' }), go),
+  );
+  go.addEventListener('click', busy(go, async () => {
+    const deleted = await app.api.del(`automations/${encodeURIComponent(automation.id)}`);
+    let unbind = null;
+    if (automation.formPath && app.content?.unbindAutomation) {
+      status.textContent = `Checking ${automation.formPath}…`;
+      try {
+        unbind = await app.content.unbindAutomation(automation.formPath, automation.id);
+      } catch (e) {
+        unbind = { error: e.message };
+      }
+    }
+    overlay.close();
+    app.toast(deletedMessage(deleted, unbind), unbind?.error ? 'negative' : undefined);
+    onDeleted();
+  }, app));
+}
+
+/** The row's ⋯ menu: Delete…, disabled (with the reason) while the automation is active. */
+function rowMenu(app, automation, onDeleted) {
+  if (automation.source === 'config') return null;
+  const holder = h('span', { class: 'fa-row-menu' });
+  const anchor = h('button', {
+    type: 'button', class: 'fa-icon-button', title: 'More', 'aria-label': `More actions for ${automation.name}`, 'aria-haspopup': 'menu', dataset: { rowMenu: automation.id },
+  }, '⋯');
+  anchor.addEventListener('click', () => {
+    const blocker = deleteBlocker(automation);
+    const menu = openPopover(holder, anchor, h(
+      'div',
+      { class: 'fa-menu', role: 'menu' },
+      h('button', {
+        type: 'button',
+        role: 'menuitem',
+        class: 'fa-menu-danger',
+        disabled: Boolean(blocker),
+        title: blocker || undefined,
+        dataset: { menu: 'Delete' },
+        onClick: () => {
+          menu.close();
+          confirmDelete(app, automation, onDeleted);
+        },
+      }, 'Delete…'),
+      blocker ? h('p', { class: 'fa-menu-hint' }, blocker) : null,
+    ));
+  });
+  holder.append(anchor);
+  return holder;
+}
+
+/** Delete… on the automation's page: disabled with a tooltip while it's active. */
+function deleteButton(app, automation, onDeleted) {
+  if (automation.source === 'config') return null;
+  const blocker = deleteBlocker(automation);
+  const b = button('Delete…', () => confirmDelete(app, automation, onDeleted), { kind: 'secondary', disabled: Boolean(blocker), title: blocker || undefined });
+  b.dataset.action = 'delete';
+  return b;
+}
+
 function toggleButton(app, automation, rerender) {
   if (automation.source === 'config') return badge('config file', 'neutral', 'Configured in config/automations.json');
   if (automation.status === 'draft') return button('Continue setup', () => app.navigate(`new/${automation.id}`), { kind: 'primary' });
@@ -102,7 +183,7 @@ async function renderDetail(app, root, id) {
       'div',
       { class: 'fa-section-head' },
       h('h2', {}, automation.name),
-      h('div', { class: 'fa-actions' }, statusBadge(automation.status), toggleButton(app, automation, rerender)),
+      h('div', { class: 'fa-actions' }, statusBadge(automation.status), toggleButton(app, automation, rerender), deleteButton(app, automation, () => app.navigate('automations'))),
     ),
     definitionList([
       ['Form', automation.formPath],
@@ -172,7 +253,7 @@ export default async function renderAutomations(app, root, id) {
         h('td', {}, a.source === 'config' ? h('span', { class: 'fa-muted' }, 'config file') : generatorBadge(a.generatedBy, a.edited)),
         h('td', {}, runsCell(a.stats)),
         h('td', {}, formatDate(a.stats.lastRunAt)),
-        h('td', {}, toggleButton(app, a, rerender)),
+        h('td', { class: 'fa-row-actions' }, toggleButton(app, a, rerender), rowMenu(app, a, rerender)),
       ))),
     ) : empty('No automations yet.'),
   ));

@@ -4620,3 +4620,32 @@ button.fa-stepper-item:hover {
     color: var(--fa-text);
     font-weight: 600;
 }
+
+/* automations list: the row's actions and its ⋯ menu (Delete…) */
+.fa-row-actions {
+    white-space: nowrap;
+}
+
+.fa-row-menu {
+    position: relative;
+    display: inline-block;
+    margin-left: 4px;
+    vertical-align: middle;
+}
+
+.fa-row-menu .fa-popover {
+    width: 220px;
+    padding: 6px;
+    gap: 2px;
+}
+
+.fa-menu .fa-menu-danger:disabled {
+    color: var(--fa-muted);
+    cursor: not-allowed;
+}
+
+.fa-menu-hint {
+    margin: 0 10px 4px;
+    color: var(--fa-muted);
+    font-size: 0.85em;
+}

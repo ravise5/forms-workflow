@@ -43,7 +43,7 @@ const log = (message) => console.log(`  ✔ ${message}`); // eslint-disable-line
 async function capture(page, name) {
   if (!screenshotDir) return;
   mkdirSync(screenshotDir, { recursive: true });
-  await page.screenshot({ path: join(screenshotDir, `${name}.png`), fullPage: true });
+  await page.screenshot({ path: join(screenshotDir, `${name}.png`), fullPage: true, animations: 'disabled' });
 }
 
 function trackErrors(page, name, errors) {
@@ -452,6 +452,64 @@ async function importFromCurl(raj, env) {
   log('Connections: a Mailtrap-style cURL became a connector and its action; to/subject/text filled in per automation (switchable); token stored with consent; test sent');
 }
 
+async function deleteAutomations(raj, env, liveId) {
+  const admin = async (path, init = {}) => (await fetch(`${env.GATEWAY_PUBLIC_URL}/adobe/forms/af/admin/${path}`, {
+    ...init, headers: { authorization: `Bearer ${env.ADMIN_DEV_TOKEN}`, 'content-type': 'application/json' },
+  })).json();
+  const { form, definition } = await admin(`automations/${liveId}`);
+  const draft = await admin('automations', { method: 'POST', body: JSON.stringify({ name: 'Throwaway draft', form, definition }) });
+  const list = async () => {
+    await raj.click('a[href="#runs"]');
+    await raj.click('a[href="#automations"]');
+    await raj.waitForSelector('[data-table="automations"]');
+  };
+  const row = (id) => `[data-table="automations"] tr[data-automation="${id}"]`;
+  // the connector drawer from the cURL import is still open
+  await raj.keyboard.press('Escape');
+  await raj.waitForSelector('.fa-drawer', { state: 'detached' });
+  const toast = async (pattern) => {
+    await raj.waitForFunction((source) => [...document.querySelectorAll('.fa-toast')].some((t) => new RegExp(source).test(t.textContent)), pattern.source);
+  };
+  await list();
+
+  // an active automation can't be deleted: its form submits to it
+  await raj.click(`${row(liveId)} [data-row-menu]`);
+  assert.ok(await raj.isDisabled(`${row(liveId)} [data-menu="Delete"]`));
+  assert.equal(await raj.textContent(`${row(liveId)} .fa-menu-hint`), 'Pause it first');
+  await capture(raj, '6-delete-active');
+  await raj.keyboard.press('Escape');
+
+  // a throwaway draft: the claim form points at the live automation, so it's left alone
+  await raj.click(`${row(draft.id)} [data-row-menu]`);
+  await raj.click(`${row(draft.id)} [data-menu="Delete"]`);
+  await raj.waitForSelector('[data-panel="delete"]');
+  assert.equal(await raj.textContent('.fa-modal-confirm h2'), 'Delete “Throwaway draft”?');
+  const lines = await raj.$$eval('[data-panel="delete"] [data-line]', (l) => l.map((x) => x.textContent));
+  assert.match(lines[0], /\/hackathon\/demo\/forms\/claim\.json\): if it still submits to this automation, that's cleared/);
+  assert.equal(lines[1], 'It has no runs.');
+  await capture(raj, '6-delete-confirm');
+  await raj.click('[data-confirm="delete"]');
+  await raj.waitForSelector(row(draft.id), { state: 'detached' });
+  await toast(new RegExp(`Deleted “Throwaway draft”\\. /hackathon/demo/forms/claim\\.json submits to another automation \\(${liveId}\\): left as it is\\.`));
+  log('Automations: Delete is disabled while active ("Pause it first"); a draft was deleted after a confirmation naming its form and runs; the form, bound elsewhere, was left alone');
+
+  // the live one, paused: deleted, its form cleared; its runs stay under its name
+  await admin(`automations/${liveId}/deactivate`, { method: 'POST' });
+  await list();
+  await raj.click(`${row(liveId)} [data-row-menu]`);
+  await raj.click(`${row(liveId)} [data-menu="Delete"]`);
+  await raj.waitForSelector('[data-panel="delete"]');
+  assert.match(await raj.textContent('[data-panel="delete"] [data-line="runs"]'), /^Its 1 run and 1 test run stay in Runs on this gateway, under its name\.$/);
+  await raj.click('[data-confirm="delete"]');
+  await raj.waitForSelector(row(liveId), { state: 'detached' });
+  await toast(/no longer points at it \(local dev server\)/);
+  await raj.click('a[href="#runs"]');
+  await raj.waitForSelector('[data-table="runs"] tbody tr .fa-badge:text-is("deleted")');
+  assert.ok(await raj.$$eval('[data-table="runs"] tbody tr', (rows) => rows.filter((r) => /deleted/.test(r.textContent)).every((r) => !r.querySelector('a[href^="#automations/"]'))));
+  await capture(raj, '6-runs-deleted');
+  log('Automations: the paused automation was deleted and its form cleared; Runs still shows its runs under its name, marked deleted');
+}
+
 async function checkRuns(raj) {
   // the list counts finished runs by outcome; the rate is about runs, not outcomes
   await raj.click('a[href="#automations"]');
@@ -507,10 +565,11 @@ const browser = await chromium.launch({ headless: !process.argv.includes('--head
 const errors = [];
 try {
   await waitForServices(env);
-  const { raj } = await actOne(browser, env, errors);
+  const { raj, automationId } = await actOne(browser, env, errors);
   await actTwoAndThree(browser, env, errors);
   await checkRuns(raj);
   await importFromCurl(raj, env);
+  await deleteAutomations(raj, env, automationId);
   assert.deepEqual(errors, []);
   console.log('Browser smoke test passed.'); // eslint-disable-line no-console
 } catch (e) {
