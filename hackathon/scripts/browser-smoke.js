@@ -28,6 +28,16 @@ import { SCRIPTED_MODEL } from './scripted-llm.js';
 import { startTestLlm, testEnvironment } from './smoke.js';
 
 const screenshotDir = process.argv.find((a) => a.startsWith('--screenshots='))?.split('=')[1];
+// Resend's sample from its docs, exactly (bash $'…' quoting); only read, never sent
+const RESEND_DOCS = `curl -X POST 'https://api.resend.com/emails' \\
+     -H 'Authorization: Bearer re_xxxxxxxxx' \\
+     -H 'Content-Type: application/json' \\
+     -d $'{
+  "from": "Acme <onboarding@resend.dev>",
+  "to": ["delivered@resend.dev"],
+  "subject": "hello world",
+  "html": "<p>it works!</p>"
+}'`;
 const log = (message) => console.log(`  ✔ ${message}`); // eslint-disable-line no-console
 
 async function capture(page, name) {
@@ -384,6 +394,20 @@ async function importFromCurl(raj, env) {
   await raj.click('[data-action="add-connection"]');
   await raj.click('.fa-modal [data-choice="curl"]');
   const form = '[data-panel="curl-connector"]';
+  const mode = (key) => raj.getAttribute(`${form} [data-panel="request-values"] tr[data-key="${key}"]`, 'data-mode');
+  // Resend's own sample, exactly as its docs write it (bash $'…' quoting): read, not sent
+  await raj.fill(`${form} textarea`, RESEND_DOCS);
+  await raj.click(`${form} button:text-is("Read command")`);
+  await raj.waitForSelector(`${form} [data-panel="request-values"]`);
+  assert.equal(await raj.inputValue('[data-field="base-url"]'), 'https://api.resend.com');
+  assert.deepEqual(await raj.$$eval(`${form} [data-panel="request-values"] tbody tr`, (rows) => rows.map((r) => [r.dataset.key, r.dataset.mode, r.children[1].textContent])), [
+    ['from', 'fixed', 'Acme <onboarding@resend.dev>'], ['to[0]', 'param', 'delivered@resend.dev'], ['subject', 'param', 'hello world'], ['html', 'param', '<p>it works!</p>'],
+  ]);
+  assert.doesNotMatch(await raj.textContent(form), /neither JSON nor form fields/);
+  await capture(raj, '5-curl-resend');
+  await raj.click(`${form} button:text-is("Start again")`);
+  log('Connections: Resend\'s own sample ($\'…\' quoting) is read; to, subject and html are filled in per automation, from stays fixed');
+
   // Mailtrap's sandbox sample, pointed at the local Mailtrap-style mock
   await raj.fill(`${form} textarea`, `curl -X POST ${env.MOCKS_URL}/api/send/12345 -H 'Authorization: Bearer ${env.MOCK_EMAIL_API_KEY}' `
     + '-H \'Content-Type: application/json\' --data-raw \'{"from":{"email":"hello@example.com","name":"Mailtrap Test"},'
@@ -395,18 +419,14 @@ async function importFromCurl(raj, env) {
   assert.match(await raj.textContent('[data-panel="credential-found"]'), /Bearer token.*••••/s);
   assert.equal(await raj.isChecked('[data-field="store-credential"]'), false, 'storing the credential needs consent');
   await raj.fill('[data-field="connector-name"]', 'Mailtrap (mock)');
-  const chips = [['body:["to",0,"email"]', 'toEmail'], ['body:["subject"]', 'subject'], ['body:["text"]', 'text']];
-  for (let i = 0; i < chips.length; i += 1) {
-    const [literal, name] = chips[i];
-    /* eslint-disable no-await-in-loop */
-    raj.once('dialog', (dialog) => {
-      assert.equal(dialog.defaultValue(), name);
-      dialog.accept(name);
-    });
-    await raj.click(`${form} [data-literal='${literal}']`);
-    await raj.waitForSelector(`${form} [data-param="${name}"]`);
-    /* eslint-enable no-await-in-loop */
-  }
+  assert.deepEqual(await Promise.all(['from.email', 'from.name', 'to[0].email', 'subject', 'text', 'path /send/…'].map(mode)), ['fixed', 'fixed', 'param', 'param', 'param', 'fixed']);
+  // either way: keep the text fixed, then fill it in again
+  await raj.click(`${form} tr[data-key="text"] [data-choice="fixed"]`);
+  await raj.waitForSelector(`${form} tr[data-key="text"][data-mode="fixed"]`);
+  assert.equal(await raj.$$eval(`${form} [data-param="text"]`, (l) => l.length), 0, 'the parameter goes with it');
+  await raj.click(`${form} tr[data-key="text"] [data-choice="param"]`);
+  await raj.waitForSelector(`${form} tr[data-key="text"][data-mode="param"]`);
+  await raj.waitForSelector(`${form} [data-param="text"]`);
   const preview = await raj.textContent('[data-panel="request-preview"]');
   assert.match(preview, /POST http:\/\/localhost:\d+\/api\/send\/12345/);
   ['"email": "{{toEmail}}"', '"subject": "{{subject}}"', '"text": "{{text}}"'].forEach((part) => assert.ok(preview.includes(part), part));
@@ -426,7 +446,7 @@ async function importFromCurl(raj, env) {
   assert.equal(email[0].subject, 'Claim received');
   await assertNoSecrets(raj, env);
   await capture(raj, '5-curl-test');
-  log('Connections: a Mailtrap-style cURL became a connector and its action; to/subject/text made parameters; token stored with consent; test sent');
+  log('Connections: a Mailtrap-style cURL became a connector and its action; to/subject/text filled in per automation (switchable); token stored with consent; test sent');
 }
 
 async function checkRuns(raj) {

@@ -648,7 +648,61 @@ export async function executeAction({
 
 /* ---------- Import from cURL (parsing only) ---------- */
 
-/** Splits a shell command line into words (quotes, escapes and line continuations). */
+// bash ANSI-C quoting, $'…': what each backslash escape stands for
+const ANSI_C = {
+  a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?',
+};
+const ANSI_C_CODES = [
+  [/^x([0-9a-fA-F]{1,2})/, 16],
+  [/^u([0-9a-fA-F]{1,4})/, 16],
+  [/^U([0-9a-fA-F]{1,8})/, 16],
+  [/^([0-7]{1,3})/, 8],
+];
+
+/**
+ * The text of a $'…' word from `start` (after the opening quote) to the closing quote, with its
+ * escapes (\n \t \' \" \\ \xHH \uHHHH \UHHHHHHHH \nnn \cX …) applied: how bash, API docs and
+ * browsers' "Copy as cURL (bash)" quote a body with newlines or quotes in it.
+ * @returns {{value: string, end: number}|null} null when the quote isn't closed
+ */
+function ansiCQuoted(src, start) {
+  let value = '';
+  let i = start;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === "'") return { value, end: i };
+    if (c !== '\\' || i + 1 >= src.length) {
+      value += c;
+      i += 1;
+    } else {
+      const next = src[i + 1];
+      const rest = src.slice(i + 1);
+      const code = ANSI_C_CODES.map(([re, radix]) => [re.exec(rest), radix]).find(([m]) => m);
+      if (Object.hasOwn(ANSI_C, next)) {
+        value += ANSI_C[next];
+        i += 2;
+      } else if (code) {
+        const [[match, digits], radix] = code;
+        value += String.fromCodePoint(Math.min(parseInt(digits, radix), 0x10ffff));
+        i += 1 + match.length;
+      } else if (next === 'c' && i + 2 < src.length) {
+        // \cX: the control character
+        value += String.fromCharCode(src.charCodeAt(i + 2) % 32);
+        i += 3;
+      } else {
+        // an unknown escape stays as written
+        value += `\\${next}`;
+        i += 2;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Splits a shell command line into words: quotes ('…', "…", bash's $'…' and $"…"), escapes and
+ * line continuations.
+ */
 export function shellWords(input) {
   const words = [];
   let word = '';
@@ -666,6 +720,17 @@ export function shellWords(input) {
         word += src[i + 1];
         i += 1;
       } else word += c;
+    } else if (c === '$' && src[i + 1] === "'") {
+      const quoted = ansiCQuoted(src, i + 2);
+      if (!quoted) throw bad('The cURL command has an unclosed quote');
+      word += quoted.value;
+      i = quoted.end;
+      inWord = true;
+    } else if (c === '$' && src[i + 1] === '"') {
+      // $"…" (a translated string in bash): the same as "…"
+      quote = '"';
+      inWord = true;
+      i += 1;
     } else if (c === "'" || c === '"') {
       quote = c;
       inWord = true;
@@ -777,10 +842,80 @@ function formFields(data, contentType) {
   return fields;
 }
 
+// body and query fields a workflow usually fills in per run (recipients, subject, content) …
+const FILL_IN = new RegExp(`^(${[
+  'to', 'cc', 'bcc', 'recipients?', 'e[-_]?mail', 'phone', 'mobile', 'subject', 'title', 'text', 'html', 'body',
+  'message', 'content', 'description', 'summary', 'notes?', 'comments?', 'name', 'first[-_]?name', 'last[-_]?name',
+  'full[-_]?name', 'amount',
+].join('|')})$`, 'i');
+// … unless they're about the sender, which stays fixed
+const KEEP_FIXED = /^(from|sender|reply[-_]?to|from[-_]?(email|name|address))$/i;
+const HAS_PLACEHOLDER = /\{\{\s*[A-Za-z_]\w*\s*\}\}/;
+
+/**
+ * Whether an imported value is filled in per automation by default: a field named like a
+ * recipient, a subject or content (to, to[0].email, subject, html, Body), not one about the
+ * sender (from, from.email, reply_to). The user can switch any value either way.
+ * @param {Array<string|number>} path - the value's path in the body or query
+ */
+export function fillInByDefault(path) {
+  const keys = path.filter((k) => typeof k === 'string');
+  if (keys.some((k) => KEEP_FIXED.test(k))) return false;
+  return keys.some((k) => FILL_IN.test(k));
+}
+
+const camelWords = (words) => words.map((w, i) => {
+  const clean = String(w).replace(/[^A-Za-z0-9]+/g, '');
+  return (i ? clean.charAt(0).toUpperCase() : clean.charAt(0).toLowerCase()) + clean.slice(1);
+}).join('');
+
+/** A free parameter name for a value's path: to[0] → to, to[0].email → toEmail, Body → body. */
+export function parameterName(path, taken = []) {
+  const base = camelWords(path.filter((k) => typeof k === 'string').slice(-2)) || 'value';
+  const start = /^[A-Za-z_]/.test(base) ? base : `p${base}`;
+  let name = start;
+  for (let n = 2; taken.includes(name); n += 1) name = `${start}${n}`;
+  return name;
+}
+
+const paramType = (value) => {
+  if (typeof value === 'number') return Number.isInteger(value) ? 'integer' : 'number';
+  if (typeof value === 'boolean') return 'boolean';
+  return 'string';
+};
+
+/**
+ * Turns the values a workflow usually fills in (fillInByDefault) into {{parameters}}, the value
+ * kept as the parameter's example (so a test is prefilled). Changes `query` and `body` in place.
+ * @returns {Array} the new parameters
+ */
+function suggestParameters({ query, body }, taken) {
+  const made = [];
+  const make = (path, value) => {
+    const name = parameterName(path, [...taken, ...made.map((p) => p.name)]);
+    made.push({
+      name, type: paramType(value), required: true, description: '', example: value,
+    });
+    return `{{${name}}}`;
+  };
+  Object.entries(query).forEach(([key, value]) => {
+    if (!HAS_PLACEHOLDER.test(String(value)) && fillInByDefault([key])) query[key] = make([key], value);
+  });
+  const walk = (value, path) => {
+    if (Array.isArray(value)) return value.map((v, i) => walk(v, [...path, i]));
+    if (isPlainObject(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v, [...path, k])]));
+    if (value === null || value === undefined || HAS_PLACEHOLDER.test(String(value))) return value;
+    return fillInByDefault(path) ? make(path, value) : value;
+  };
+  return { body: body === undefined ? undefined : walk(body, []), params: made };
+}
+
 /**
  * Reads a cURL command into an action draft. Placeholders in the command ({name}, {{name}},
  * :name path segments) become parameters; credentials are left out (the connector adds them).
- * Form data (-d a=b, --data-urlencode) stays form-encoded; JSON stays JSON.
+ * Values a workflow usually fills in (recipients, subject, content: fillInByDefault) become
+ * parameters too, their value kept as the example; the rest stays fixed. Form data (-d a=b,
+ * --data-urlencode) stays form-encoded; JSON stays JSON.
  * @returns {{action: Object, notes: string[]}}
  */
 export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
@@ -885,6 +1020,8 @@ export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
     });
   }
   const used = placeholders([path, query, headers, body ?? null]);
+  const suggested = suggestParameters({ query, body }, [...used]);
+  body = suggested.body;
   const verb = {
     GET: 'get', POST: 'create', PUT: 'update', PATCH: 'update', DELETE: 'delete',
   };
@@ -904,9 +1041,9 @@ export function parseCurl(command, { baseUrl, auth = { type: 'none' } } = {}) {
       headers,
       ...(body !== undefined && { body }),
       bodyEncoding,
-      params: [...used].map((name) => ({
+      params: [...[...used].map((name) => ({
         name, type: 'string', required: true, description: '',
-      })),
+      })), ...suggested.params],
       response: { fields: {} },
       successStatus: [],
       idempotencyHeader: null,

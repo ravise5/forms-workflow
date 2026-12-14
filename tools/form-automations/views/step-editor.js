@@ -293,7 +293,10 @@ function callActionFields(ctx, step) {
       'li',
       { class: missing ? 'fa-input-missing' : '', dataset: { param: p.name } },
       h('code', { title: p.description || p.type }, p.name, p.required ? '*' : ''),
-      inputControl(ctx, step, `input.${p.name}`, p, { list: listId, placeholder: missing ? 'Required: pick a value' : p.type }),
+      inputControl(ctx, step, `input.${p.name}`, p, {
+        list: listId,
+        placeholder: `${missing ? 'Required: ' : ''}${p.example !== undefined ? `sample: ${typeof p.example === 'string' ? p.example : JSON.stringify(p.example)}` : p.type}`,
+      }),
     );
   });
   const target = escalationTarget(ctx.definition, step);
@@ -320,7 +323,7 @@ function callActionFields(ctx, step) {
       'fieldset',
       { class: 'fa-fieldset' },
       h('legend', {}, 'Inputs'),
-      h('p', { class: 'fa-help' }, 'A value or an expression, e.g. {{ input.policyNumber }}. * is required.'),
+      h('p', { class: 'fa-help' }, 'The action\'s parameters. For each, type a fixed value or pick a form field or an earlier step\'s output from the list, e.g. {{ input.email }}. * is required.'),
       h('ul', { class: 'fa-kv' }, inputRows, extra.map((k) => h('li', { class: 'fa-input-unknown' }, h('code', {}, k), h('span', { class: 'fa-help' }, ' not a parameter of this action (ignored)')))),
       h('datalist', { id: listId }, paths.map((p) => h('option', { value: `{{ ${p.path} }}` }, p.label))),
     ) : null,

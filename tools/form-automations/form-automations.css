@@ -2264,42 +2264,58 @@ button.fa-node-selected:hover {
     width: auto;
 }
 
-.fa-make-params {
+.fa-request-values {
     margin: 12px 0;
 }
 
-.fa-make-params .fa-chips {
+.fa-request-values-head {
     display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
+    align-items: baseline;
+    gap: 10px;
 }
 
-.fa-main .fa-value-chip {
-    display: inline-flex;
-    gap: 4px;
-    align-items: center;
-    max-width: 100%;
-    padding: 3px 10px;
+.fa-main .fa-values-title {
+    margin: 0;
+}
+
+.fa-values-table td {
+    padding: 6px 8px;
+    border-top: 1px solid var(--fa-border);
+    vertical-align: middle;
+}
+
+.fa-values-table th {
+    padding: 6px 8px;
+    color: var(--fa-muted);
+    font-size: 11.5px;
+    letter-spacing: 0.06em;
+    text-align: left;
+    text-transform: uppercase;
+}
+
+.fa-values-sample {
+    max-width: 260px;
+    overflow: hidden;
+    color: var(--fa-muted);
     font-family: "Source Code Pro", ui-monospace, monospace;
     font-size: 12px;
-    color: var(--fa-text);
-    background: var(--fa-surface);
-    border: 1px solid var(--fa-border);
-    border-radius: 999px;
-    cursor: pointer;
-    overflow-wrap: anywhere;
-    transition: border-color 0.15s, background-color 0.15s;
-}
-
-.fa-main .fa-value-chip:hover,
-.fa-main .fa-value-chip:focus-visible {
-    background: var(--fa-info-bg);
-    border-color: var(--fa-blue);
-}
-
-.fa-chip-action {
-    color: var(--fa-blue);
     white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.fa-values-mode {
+    white-space: nowrap;
+}
+
+.fa-values-choice:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.fa-param-name {
+    margin-left: 8px;
+    font-family: "Source Code Pro", ui-monospace, monospace;
+    font-size: 12px;
 }
 
 .fa-main .fa-request-live {
@@ -2308,12 +2324,6 @@ button.fa-node-selected:hover {
     white-space: pre-wrap;
     overflow: auto;
     overflow-wrap: anywhere;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .fa-main .fa-value-chip {
-        transition: none;
-    }
 }
 
 /* Progress panel: Generate, Refine, Test */

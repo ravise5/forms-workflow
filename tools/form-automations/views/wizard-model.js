@@ -132,9 +132,13 @@ export function reviewStatus({
   const open = (requirements || []).filter((r) => !r.ok && r.blocking !== false && !['placeholder', 'field'].includes(r.kind));
   if (open.length) {
     const [first] = open;
+    // an action's inputs to fill in: say which step, not which connector
+    const inputs = /^Map the inputs of [^:]+: (.+)$/.exec(first.message || '');
+    const step = first.stepId && locate(definition, first.stepId)?.step;
+    const what = inputs && step ? `“${step.name || step.id}” needs values for ${inputs[1]}` : `${first.name}: ${first.message}`;
     return {
       kind: 'requirement',
-      text: open.length === 1 ? `${first.name}: ${first.message}` : `${first.name}: ${first.message} (and ${open.length - 1} more)`,
+      text: open.length === 1 ? what : `${what} (and ${open.length - 1} more)`,
       blocking: true,
       requirement: first,
       stepId: first.stepId || null,

@@ -6,7 +6,7 @@ import {
   badge, busy, button, field, h, jsonBlock, setContent,
 } from '../dom.js';
 import {
-  literals, makeParameter, previewRequest, suggestName,
+  fixParameter, makeParameter, previewRequest, renameParameter, requestFields, suggestName,
 } from './curl-params.js';
 
 export const REST_AUTH = [
@@ -209,9 +209,16 @@ function readExample(text) {
   return raw;
 }
 
+/** A sample value in one line, for the values table. */
+function sampleText(value) {
+  if (value === undefined) return '';
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return text.length > 80 ? `${text.slice(0, 79)}…` : text;
+}
+
 /**
- * Editor for one action: by hand, or prefilled from a cURL command, with clickable values to turn
- * into parameters and a live preview of the request.
+ * Editor for one action: by hand, or prefilled from a cURL command, with every value of the
+ * request listed (filled in per automation, or fixed) and a live preview of the request.
  * @param {Object} options - {action (to edit), draft (to start from), importing (show the cURL
  *   box), onSaved, onCancel, onSubmit (instead of saving to the connector), submitLabel,
  *   baseUrl() (for a connector that isn't saved yet)}
@@ -223,7 +230,7 @@ export function actionEditor(app, connection, {
   const editing = Boolean(action);
   const base = () => (baseUrl ? baseUrl() : connection.baseUrl);
   const slot = h('div', { class: 'fa-action-editor-body' });
-  const chips = h('div', { class: 'fa-make-params', dataset: { panel: 'make-params' } });
+  const values = h('div', { class: 'fa-request-values', dataset: { panel: 'request-values' } });
   const preview = h('pre', { class: 'fa-json fa-request-live', dataset: { panel: 'request-preview' } });
   const curl = h('textarea', {
     rows: 4, class: 'fa-code', spellcheck: 'false', placeholder: `curl ${base()}/items/{id} -H 'x-api-key: …'`, 'aria-label': 'cURL command',
@@ -240,29 +247,63 @@ export function actionEditor(app, connection, {
       return;
     }
     preview.textContent = previewRequest(base(), current);
-    const items = literals(current);
+    const rows = requestFields(current);
+    const taken = (current.params || []).map((p) => p.name);
+    const choose = (row, mode) => {
+      if (mode === (row.param ? 'param' : 'fixed')) return;
+      // eslint-disable-next-line no-use-before-define
+      if (mode === 'param') fill(makeParameter(read(), row, suggestName(row, taken)));
+      // eslint-disable-next-line no-use-before-define
+      else fill(fixParameter(read(), row));
+    };
+    const rename = (row) => {
+      // eslint-disable-next-line no-alert
+      const name = window.prompt(`New name for {{${row.param}}}`, row.param);
+      if (!name || name.trim() === row.param) return;
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name.trim()) || taken.includes(name.trim())) {
+        app.toast('A parameter name is letters, digits and _, starting with a letter, and not used yet', 'negative');
+        return;
+      }
+      // eslint-disable-next-line no-use-before-define
+      fill(renameParameter(read(), row.param, name.trim()));
+    };
+    const filled = rows.filter((r) => r.param).length;
     setContent(
-      chips,
-      items.length ? [
-        h('p', { class: 'fa-help' }, 'Values from the example request. Click one to make it a parameter that a workflow step (or an agent) fills in:'),
-        h('div', { class: 'fa-chips' }, items.map((item) => h('button', {
-          type: 'button',
-          class: 'fa-value-chip',
-          title: 'Make this a parameter',
-          dataset: { literal: item.id },
-          onClick: () => {
-            const taken = (current.params || []).map((p) => p.name);
-            // eslint-disable-next-line no-alert
-            const name = window.prompt(`Name of the parameter for ${item.label}`, suggestName(item, taken));
-            if (!name) return;
-            if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(name.trim())) {
-              app.toast('A parameter name is letters, digits and _, starting with a letter', 'negative');
-              return;
-            }
-            // eslint-disable-next-line no-use-before-define
-            fill(makeParameter(read(), item, name.trim()));
-          },
-        }, item.label, h('span', { class: 'fa-chip-action' }, ' → {{…}}')))),
+      values,
+      rows.length ? [
+        h(
+          'div',
+          { class: 'fa-request-values-head' },
+          h('h4', { class: 'fa-values-title' }, 'Values in the request'),
+          h('span', { class: 'fa-muted' }, `${filled} filled in per automation, ${rows.length - filled} fixed`),
+        ),
+        h('p', { class: 'fa-help' }, 'Filled in per automation: each workflow step that uses this action gives a value, a form field such as {{ input.email }} or a fixed one; the sample is kept for tests. Fixed: the same in every request.'),
+        h('table', { class: 'fa-table fa-values-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'Value'), h('th', {}, 'Sample'), h('th', {}, 'In each request'))), h('tbody', {}, rows.map((row) => {
+          const mode = row.param ? 'param' : 'fixed';
+          const canFix = !row.param || row.value !== undefined;
+          return h(
+            'tr',
+            { dataset: { value: row.id, key: row.key, mode } },
+            h('td', {}, h('code', {}, row.key), row.where === 'body' ? null : h('span', { class: 'fa-muted' }, ` ${row.where}`)),
+            h('td', { class: 'fa-values-sample', title: row.value === undefined ? '' : String(typeof row.value === 'string' ? row.value : JSON.stringify(row.value)) }, row.value === undefined ? h('span', { class: 'fa-muted' }, 'no sample') : sampleText(row.value)),
+            h(
+              'td',
+              { class: 'fa-values-mode' },
+              h('div', { class: 'fa-seg', role: 'group', 'aria-label': `${row.key}: in each request` }, [['param', 'Filled in per automation'], ['fixed', 'Fixed']].map(([value, label]) => h('button', {
+                type: 'button',
+                class: 'fa-values-choice',
+                'aria-pressed': String(mode === value),
+                disabled: value === 'fixed' && !canFix,
+                title: value === 'fixed' && !canFix ? 'No sample value to fix it to: edit the body instead' : undefined,
+                dataset: { choice: value },
+                onClick: () => choose(row, value),
+              }, label))),
+              row.param ? h('button', {
+                type: 'button', class: 'fa-button fa-button-link fa-param-name', title: 'Rename this parameter', onClick: () => rename(row),
+              }, `{{${row.param}}} ✎`) : null,
+            ),
+          );
+        }))),
       ] : null,
     );
   };
@@ -422,7 +463,7 @@ export function actionEditor(app, connection, {
     setContent(importNotes, h(
       'div',
       { class: 'fa-notice', dataset: { imported: draft.name } },
-      `Imported ${draft.method} ${draft.path}. Turn the values you want to fill in into parameters, check the response, then save.`,
+      `Imported ${draft.method} ${draft.path}. Check which values each automation fills in (below), the response, then save.`,
       notes.length ? h('ul', { class: 'fa-notes' }, notes.map((n) => h('li', {}, n))) : null,
     ));
   }, app));
@@ -450,8 +491,8 @@ export function actionEditor(app, connection, {
     h('div', { class: 'fa-section-head' }, h('h4', {}, editing ? `Edit ${action.name}` : 'New action'), importing ? null : showImport),
     importBox,
     importNotes,
+    values,
     slot,
-    chips,
     h('div', { class: 'fa-field' }, h('label', {}, 'Request preview'), h('p', { class: 'fa-help' }, 'What this action sends, with {{parameters}} still in place. The connector adds the credential.'), preview),
     h('div', { class: 'fa-actions' }, save, onCancel ? button('Cancel', onCancel) : null),
   );

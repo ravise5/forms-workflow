@@ -8,7 +8,9 @@ import {
 
 const claims = () => JSON.parse(readFileSync(new URL('../../hackathon/workflows/claims-triage.json', import.meta.url), 'utf8'));
 const FIELDS = ['fullName', 'email', 'policyNumber', 'incidentDate', 'description', 'photos'].map((name) => ({ name, label: name }));
-const OK = { valid: true, pending: false, errors: {}, general: [] };
+const OK = {
+  valid: true, pending: false, errors: {}, general: [],
+};
 
 function withPlaceholder(definition) {
   const next = structuredClone(definition);
@@ -35,14 +37,20 @@ describe('Form Automations: the New automation wizard', () => {
 
   describe('Status line', () => {
     it('should say ready when the workflow is valid, connected and mapped', () => {
-      const status = reviewStatus({ definition: claims(), validation: OK, formFields: FIELDS, llm: { configured: true } });
+      const status = reviewStatus({
+        definition: claims(), validation: OK, formFields: FIELDS, llm: { configured: true },
+      });
       assert.deepEqual([status.kind, status.text, status.blocking, status.warning], ['ready', 'Ready to test', false, null]);
     });
 
     it('should put validation problems first, then placeholders by service, then unmapped inputs', () => {
       const definition = withPlaceholder(claims());
       const invalid = reviewStatus({
-        definition, validation: { valid: false, pending: false, errors: { route: ['uses step "damage" before it runs'] }, general: [] }, formFields: FIELDS,
+        definition,
+        validation: {
+          valid: false, pending: false, errors: { route: ['uses step "damage" before it runs'] }, general: [],
+        },
+        formFields: FIELDS,
       });
       assert.deepEqual([invalid.kind, invalid.text, invalid.stepId], ['invalid', '1 problem to fix', 'route']);
       const waiting = reviewStatus({ definition, validation: OK, formFields: FIELDS });
@@ -57,14 +65,30 @@ describe('Form Automations: the New automation wizard', () => {
 
     it('should use the gateway\'s requirements for connections and tools, and only warn without an LLM', () => {
       const requirements = [
-        { kind: 'llm', ok: false, blocking: false, name: 'LLM' },
-        { kind: 'tool', ok: false, name: 'Acme Fraud Check: check_claim_fraud', message: 'Not offered by the server: check_claim_fraud' },
+        {
+          kind: 'llm', ok: false, blocking: false, name: 'LLM',
+        },
+        {
+          kind: 'tool', ok: false, name: 'Acme Fraud Check: check_claim_fraud', message: 'Not offered by the server: check_claim_fraud',
+        },
       ];
       const blocked = reviewStatus({
         definition: claims(), validation: OK, formFields: FIELDS, requirements,
       });
       assert.deepEqual([blocked.kind, blocked.text], ['requirement', 'Acme Fraud Check: check_claim_fraud: Not offered by the server: check_claim_fraud']);
-      const ready = reviewStatus({ definition: claims(), validation: OK, formFields: FIELDS, llm: { configured: false } });
+      const inputs = reviewStatus({
+        definition: claims(),
+        validation: OK,
+        formFields: FIELDS,
+        requirements: [{
+          kind: 'tool', ok: false, stepId: 'case', name: 'Resend: create_email', message: 'Map the inputs of create_email: to, subject',
+        }],
+      });
+      assert.match(inputs.text, /^“.+” needs values for to, subject$/);
+      assert.equal(inputs.stepId, 'case');
+      const ready = reviewStatus({
+        definition: claims(), validation: OK, formFields: FIELDS, llm: { configured: false },
+      });
       assert.deepEqual([ready.kind, ready.warning], ['ready', 'No LLM: agent steps hand runs to a person']);
     });
 
@@ -94,7 +118,9 @@ describe('Form Automations: the New automation wizard', () => {
       const values = sampleValues(claims(), 'scratch');
       assert.equal(values.fullName, 'Maya Lopez');
       assert.match(values.description, /small scratch/);
-      assert.equal(sampleSummary({ fullName: 'Maya Lopez', email: 'maya@example.com', policyNumber: 'P-88231', incidentDate: '2026-12-11' }, 2), 'Maya Lopez · P-88231 · 2 photos');
+      assert.equal(sampleSummary({
+        fullName: 'Maya Lopez', email: 'maya@example.com', policyNumber: 'P-88231', incidentDate: '2026-12-11',
+      }, 2), 'Maya Lopez · P-88231 · 2 photos');
     });
 
     it('should call a run that waits at a review passed, and say where a failed run stopped', () => {

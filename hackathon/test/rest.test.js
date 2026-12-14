@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { checkResolvedHost, checkTargetUrl } from '../packages/workflow-runtime/src/url-check.js';
 import {
-  actionTool, buildRequest, createTokenCache, credentialFromCurl, executeAction, parseCurl,
-  parseCurlConnector, readAction, readRestConfig,
+  actionTool, buildRequest, createTokenCache, credentialFromCurl, executeAction, fillInByDefault,
+  parseCurl, parseCurlConnector, readAction, readRestConfig, shellWords,
 } from '../packages/workflow-runtime/src/rest.js';
 
 const checkUrl = (url) => checkTargetUrl(url, { allowLocal: false });
@@ -275,21 +275,24 @@ test('a new connector from real-world cURL commands: base URL, sign-in type, cre
   assert.deepEqual(mailtrap.connector, { name: 'Mailtrap', baseUrl: 'https://sandbox.api.mailtrap.io/api', auth: { type: 'bearer' } });
   assert.deepEqual(mailtrap.credential, { found: true, label: 'Bearer token (from the Authorization header)', masked: '••••••••' });
   assert.deepEqual([mailtrap.action.method, mailtrap.action.path, mailtrap.action.bodyEncoding], ['POST', '/send/12345', 'json']);
-  assert.deepEqual(mailtrap.action.body.to, [{ email: 'to@example.com' }]);
+  assert.deepEqual(mailtrap.action.body, {
+    from: { email: 'hello@example.com', name: 'Mailtrap Test' }, to: [{ email: '{{toEmail}}' }], subject: '{{subject}}', text: '{{text}}',
+  }, 'recipients and content are filled in per automation; the sender stays fixed');
+  assert.deepEqual(mailtrap.action.params.map((p) => [p.name, p.example]), [['toEmail', 'to@example.com'], ['subject', 'You are awesome!'], ['text', 'Congrats']]);
   assert.ok(!JSON.stringify(mailtrap).includes('Bearer abc'), 'the token is not in the draft');
 
   const resend = parseCurlConnector(RESEND);
   assert.deepEqual([resend.connector.name, resend.connector.baseUrl, resend.connector.auth.type], ['Resend', 'https://api.resend.com', 'bearer']);
-  assert.deepEqual([resend.action.name, resend.action.path, resend.action.body.to], ['create_email', '/emails', ['delivered@resend.dev']]);
+  assert.deepEqual([resend.action.name, resend.action.path, resend.action.body.to], ['create_email', '/emails', ['{{to}}']]);
   assert.ok(!JSON.stringify(resend).includes('re_xxx'));
   assert.equal(credentialFromCurl(RESEND, { type: 'bearer' }), 're_xxx');
 
   const twilio = parseCurlConnector(TWILIO);
   assert.deepEqual(twilio.connector, { name: 'Twilio', baseUrl: 'https://api.twilio.com/2010-04-01', auth: { type: 'basic' } });
   assert.deepEqual(twilio.credential, { found: true, label: 'User name and password (from -u)', masked: 'AC0123456789 / ••••' });
-  assert.equal(parseCurl(TWILIO).action.params.length, 0, 'no parameters until the user makes them');
+  assert.deepEqual(twilio.action.params.map((p) => [p.name, p.example]), [['body', 'Hi there + welcome'], ['to', '+15558675310']], 'the account id in the path and From stay fixed');
   assert.deepEqual([twilio.action.path, twilio.action.bodyEncoding], ['/Accounts/AC0123456789/Messages.json', 'form']);
-  assert.deepEqual(twilio.action.body, { Body: 'Hi there + welcome', From: '+15017122661', To: '+15558675310' }, 'form data stays form data');
+  assert.deepEqual(twilio.action.body, { Body: '{{body}}', From: '+15017122661', To: '{{to}}' }, 'form data stays form data');
   assert.ok(!JSON.stringify(twilio).includes('twilio_auth_token_1'));
   assert.deepEqual(credentialFromCurl(TWILIO, { type: 'basic' }), { username: 'AC0123456789', password: 'twilio_auth_token_1' });
 
@@ -309,10 +312,10 @@ test('credentials in -G data and in the body are left out of imported actions, a
   assert.equal(credentialFromCurl(NEWS, news.connector.auth), 'REALKEY1234567890');
   assert.ok(!JSON.stringify(news).includes('REALKEY1234567890'));
   const vonage = parseCurlConnector('curl -X POST https://rest.nexmo.com/sms/json -d from=Acme -d text=hi -d api_key=abcd1234 -d api_secret=s3cr3tvalue');
-  assert.deepEqual(vonage.action.body, { from: 'Acme', text: 'hi' });
+  assert.deepEqual(vonage.action.body, { from: 'Acme', text: '{{text}}' });
   assert.ok(vonage.notes.some((n) => /"api_secret" looks like a credential/.test(n)));
   const mandrill = parseCurlConnector('curl -X POST https://mandrillapp.com/api/1.0/messages/send -d \'{"key": "md-secret", "message": {"text": "hi", "to": [{"email": "a@b.c"}]}}\'');
-  assert.deepEqual(mandrill.action.body, { message: { text: 'hi', to: [{ email: 'a@b.c' }] } });
+  assert.deepEqual(mandrill.action.body, { message: { text: '{{messageText}}', to: [{ email: '{{toEmail}}' }] } });
   const freshdesk = parseCurlConnector('curl -u abcdEFGH1234ijklMNOP:X https://acme.freshdesk.com/api/v2/tickets');
   assert.equal(freshdesk.credential.masked, '••••••••MNOP / ••••', 'a key used as the user name is masked');
   assert.ok(!JSON.stringify(freshdesk).includes('abcdEFGH'));
@@ -326,10 +329,10 @@ test('credentials in -G data and in the body are left out of imported actions, a
 test('form-encoded actions send application/x-www-form-urlencoded', async () => {
   const { action } = parseCurl(TWILIO, { baseUrl: 'https://api.twilio.com/2010-04-01', auth: { type: 'basic' } });
   const twilio = readAction(action, { auth: { type: 'basic' } });
-  const request = buildRequest(readRestConfig({ baseUrl: 'https://api.twilio.com/2010-04-01', auth: { type: 'basic' } }), twilio, {});
+  const request = buildRequest(readRestConfig({ baseUrl: 'https://api.twilio.com/2010-04-01', auth: { type: 'basic' } }), twilio, { body: 'Hi there + welcome', to: '+15558675310' });
   assert.equal(request.headers['content-type'], 'application/x-www-form-urlencoded');
   assert.equal(request.body, 'Body=Hi+there+%2B+welcome&From=%2B15017122661&To=%2B15558675310');
-  assert.throws(() => readAction({ ...action, body: { nested: { a: 1 } } }), /form-encoded body/);
+  assert.throws(() => readAction({ ...action, body: { nested: { a: 1 } }, params: [] }), /form-encoded body/);
   const withExample = readAction({
     name: 'send', method: 'POST', path: '/send', body: '{"to": "{{to}}"}', params: [{ name: 'to', example: 'to@example.com' }],
   });
@@ -349,4 +352,64 @@ test('a parameter default is used when a step gives no value, and agents may lea
   assert.deepEqual(buildRequest(config, action, { text: 'Hi', channel: '#other' }).sentBody, { channel: '#other', text: 'Hi' });
   assert.deepEqual(actionTool(action).inputSchema.required, ['text']);
   assert.equal(action.params[2].default, undefined, 'no defaults for credential-like parameters');
+});
+
+// Resend's own sample (resend.com/docs), as its docs and "Copy as cURL (bash)" write it: $'…'
+const RESEND_DOCS = `curl -X POST 'https://api.resend.com/emails' \\
+     -H 'Authorization: Bearer re_xxxxxxxxx' \\
+     -H 'Content-Type: application/json' \\
+     -d $'{
+  "from": "Acme <onboarding@resend.dev>",
+  "to": ["delivered@resend.dev"],
+  "subject": "hello world",
+  "html": "<p>it works!</p>"
+}'`;
+
+test('cURL commands: bash ANSI-C quoting ($\'…\') with its escapes', () => {
+  assert.deepEqual(shellWords("curl -d $'{\\n  \"a\": \"it\\'s\",\\t\"b\": \"caf\\u00e9 \\x41\\101\"}' -H $\"X-A: b\""), [
+    'curl', '-d', '{\n  "a": "it\'s",\t"b": "café AA"}', '-H', 'X-A: b',
+  ]);
+  assert.deepEqual(shellWords("$'a\\\\b\\\"c' $'\\U0001F600' $'\\q'"), ['a\\b"c', '😀', '\\q'], 'backslash, double quote, a code point; unknown escapes stay');
+  assert.deepEqual(shellWords("x$'y'z 'plain $x'"), ['xyz', 'plain $x'], 'joined with what\'s around it; $ in single quotes is text');
+  assert.throws(() => shellWords("curl -d $'{\"a\": 1}"), /unclosed quote/);
+});
+
+test('Resend\'s sample: every value is read; recipients, subject and content are filled in per automation', () => {
+  const draft = parseCurlConnector(RESEND_DOCS);
+  assert.deepEqual(draft.connector, { name: 'Resend', baseUrl: 'https://api.resend.com', auth: { type: 'bearer' } });
+  assert.deepEqual(draft.credential, { found: true, label: 'Bearer token (from the Authorization header)', masked: '••••••••' });
+  assert.deepEqual([draft.action.name, draft.action.method, draft.action.path, draft.action.bodyEncoding], ['create_email', 'POST', '/emails', 'json']);
+  assert.deepEqual(draft.action.body, {
+    from: 'Acme <onboarding@resend.dev>', to: ['{{to}}'], subject: '{{subject}}', html: '{{html}}',
+  });
+  assert.deepEqual(draft.action.params, [
+    {
+      name: 'to', type: 'string', required: true, description: '', example: 'delivered@resend.dev',
+    },
+    {
+      name: 'subject', type: 'string', required: true, description: '', example: 'hello world',
+    },
+    {
+      name: 'html', type: 'string', required: true, description: '', example: '<p>it works!</p>',
+    },
+  ]);
+  assert.ok(!draft.notes.some((n) => /neither JSON nor form fields/.test(n)), 'the body was imported');
+  assert.ok(!JSON.stringify(draft).includes('re_xxxxxxxxx'));
+  assert.equal(credentialFromCurl(RESEND_DOCS, { type: 'bearer' }), 're_xxxxxxxxx');
+  // a saved action takes it as it is, and a step's values fill it in
+  const action = readAction(draft.action, { auth: { type: 'bearer' } });
+  const request = buildRequest(readRestConfig({ baseUrl: 'https://api.resend.com', auth: { type: 'bearer' } }), action, {
+    to: 'maya@example.com', subject: 'Claim received', html: '<p>Thanks</p>',
+  });
+  assert.deepEqual(JSON.parse(request.body), {
+    from: 'Acme <onboarding@resend.dev>', to: ['maya@example.com'], subject: 'Claim received', html: '<p>Thanks</p>',
+  });
+  assert.deepEqual(actionTool(action).inputSchema.required, ['to', 'subject', 'html']);
+});
+
+test('which values are filled in per automation by default', () => {
+  [['to', 0], ['to', 0, 'email'], ['subject'], ['html'], ['Body'], ['message', 'text'], ['personalizations', 0, 'to', 0, 'email']]
+    .forEach((path) => assert.equal(fillInByDefault(path), true, JSON.stringify(path)));
+  [['from'], ['from', 'email'], ['reply_to'], ['limit'], ['type'], ['currency'], ['from', 'name']]
+    .forEach((path) => assert.equal(fillInByDefault(path), false, JSON.stringify(path)));
 });

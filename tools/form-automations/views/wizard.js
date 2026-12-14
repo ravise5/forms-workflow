@@ -674,8 +674,14 @@ async function review(view) {
       statusNodes.push(h('span', { class: 'fa-warn-text' }, `⚠ ${status.text}`), map);
     } else if (status.kind === 'requirement') {
       const { requirement } = status;
-      statusNodes.push(h('span', { class: 'fa-warn-text' }, `⚠ ${status.text}`), ['connection', 'tool'].includes(requirement.kind)
-        ? h('a', { class: 'fa-button fa-button-secondary fa-button-sm', href: '#connections' }, 'Open Connections') : null);
+      let fix = null;
+      if (status.stepId && locate(state.definition, status.stepId)) {
+        fix = button('Fill in', () => select(status.stepId));
+        fix.classList.add('fa-button-sm');
+      } else if (['connection', 'tool'].includes(requirement.kind)) {
+        fix = h('a', { class: 'fa-button fa-button-secondary fa-button-sm', href: '#connections' }, 'Open Connections');
+      }
+      statusNodes.push(h('span', { class: 'fa-warn-text' }, `⚠ ${status.text}`), fix);
     } else if (status.kind === 'checking') {
       statusNodes.push(h('span', { class: 'fa-muted' }, status.text));
     } else {

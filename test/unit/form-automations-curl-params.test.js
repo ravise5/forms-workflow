@@ -1,7 +1,8 @@
 /* eslint-env mocha */
 import assert from 'assert';
 import {
-  literals, makeParameter, previewRequest, suggestName,
+  fixParameter, literals, makeParameter, previewRequest, renameParameter, requestFields,
+  suggestName,
 } from '../../tools/form-automations/views/curl-params.js';
 
 // what the gateway's cURL import returns for Mailtrap's sandbox sample
@@ -116,5 +117,59 @@ describe('Form Automations: make parameter (cURL import)', () => {
     });
     assert.match(form, /content-type: application\/x-www-form-urlencoded\n\nTo=\{\{to\}\}&Body=Hi$/);
     assert.strictEqual(previewRequest('https://h', { method: 'GET', path: '/p', query: { q: '{{q}}' } }), 'GET https://h/p?q={{q}}');
+  });
+
+  describe('Values in the request (filled in per automation, or fixed)', () => {
+    // what the gateway's cURL import returns for Resend's own sample
+    const resend = () => ({
+      name: 'create_email',
+      method: 'POST',
+      path: '/emails',
+      query: {},
+      headers: {},
+      body: {
+        from: 'Acme <onboarding@resend.dev>', to: ['{{to}}'], subject: '{{subject}}', html: '{{html}}',
+      },
+      bodyEncoding: 'json',
+      params: [
+        { name: 'to', example: 'delivered@resend.dev' },
+        { name: 'subject', example: 'hello world' },
+        { name: 'html', example: '<p>it works!</p>' },
+      ],
+    });
+
+    it('should list every value with its sample and whether a step fills it in', () => {
+      const rows = requestFields(resend());
+      assert.deepStrictEqual(rows.map((r) => [r.key, r.param, r.value]), [
+        ['from', null, 'Acme <onboarding@resend.dev>'],
+        ['to[0]', 'to', 'delivered@resend.dev'],
+        ['subject', 'subject', 'hello world'],
+        ['html', 'html', '<p>it works!</p>'],
+      ]);
+      const twilio = requestFields({
+        path: '/Accounts/AC1/Messages/{{sid}}', query: { limit: '5', api_key: 'x' }, body: { To: '{{to}}', Body: 'Hi' }, params: [{ name: 'to' }],
+      });
+      assert.deepStrictEqual(twilio.map((r) => [r.where, r.key, r.param]), [
+        ['path', 'path /Accounts/…', null], ['path', 'path /Messages/…', 'sid'], ['query', '?limit', null], ['body', 'To', 'to'], ['body', 'Body', null],
+      ], 'credentials aren\'t listed');
+    });
+
+    it('should switch a value either way, keeping the sample, and rename a parameter everywhere', () => {
+      const to = requestFields(resend()).find((r) => r.key === 'to[0]');
+      const fixed = fixParameter(resend(), to);
+      assert.deepStrictEqual(fixed.body.to, ['delivered@resend.dev']);
+      assert.deepStrictEqual(fixed.params.map((p) => p.name), ['subject', 'html'], 'unused parameters go');
+      const again = requestFields(fixed).find((r) => r.key === 'to[0]');
+      const filled = makeParameter(fixed, again, suggestName(again, ['subject', 'html']));
+      assert.deepStrictEqual(filled.body.to, ['{{to}}']);
+      assert.deepStrictEqual(filled.params.at(-1), {
+        name: 'to', type: 'string', required: true, description: '', example: 'delivered@resend.dev',
+      });
+      const renamed = renameParameter(filled, 'html', 'content');
+      assert.strictEqual(renamed.body.html, '{{content}}');
+      assert.deepStrictEqual(renamed.params.map((p) => p.name), ['subject', 'content', 'to']);
+      const noSample = { ...resend(), params: [{ name: 'to' }] };
+      assert.strictEqual(fixParameter(noSample, requestFields(noSample)[1]), noSample, 'nothing to fix it to without a sample');
+    });
   });
 });

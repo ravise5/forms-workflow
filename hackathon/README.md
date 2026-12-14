@@ -936,8 +936,9 @@ No AI generates or runs them.
 - **Import from cURL**: paste a request from the API's docs. Method, path, query, headers and body
   (JSON or form fields) are read; `{id}`, `{{id}}` and `:id` become parameters. The credential in
   it (an `Authorization`, API key or cookie header, `-u`) is left out of the action with a note. A
-  pasted command can also create the whole connector, and literal values can be turned into
-  parameters with one click ([Import from cURL](#import-from-curl)).
+  pasted command can also create the whole connector. Every value in the request is listed, each
+  **filled in per automation** (recipients, subject, content by default) or **fixed**
+  ([Import from cURL](#import-from-curl)).
 - **Test panel**: enter sample inputs and **Send test request**. The app shows the exact request
   the gateway sent (method, URL, headers, body; credentials as `••••`), the response status,
   duration, attempts and body, and the output later steps get. Test requests carry
@@ -993,8 +994,8 @@ No AI generates or runs them.
   drawer has **▷ Test action**, **+ Add action** and **Import from cURL**, its actions (method,
   name, path, **Test**, **Edit**, delete; "Same input, same request. No AI."), the credential
   (**Replace**), *Used by*, activity and details; **⋯** has **Replace credential** and **Remove
-  connection** (refused while an automation uses it). The action editor shows the values you can
-  make parameters and a live request preview; the import box offers the samples from the API's
+  connection** (refused while an automation uses it). The action editor lists the **values in the
+  request** (each filled in per automation or fixed) and a live request preview; the import box offers the samples from the API's
   docs when there are any (**Use this example**).
 - **Diagram**: a `call_action` node shows **REST action**, **no AI** and the request line (`GET
   /policies/{{policyNumber}}`). In a run it shows the response status (`HTTP 200`).
@@ -1111,8 +1112,9 @@ connection → REST preset…**.
 
 ### Import from cURL
 
-One pasted cURL command, from an API's docs or Postman's "Copy as cURL", gives a connector and its
-first action. Parsing only: nothing is sent while importing, and no AI is involved.
+One pasted cURL command, from an API's docs, Postman's "Copy as cURL" or a browser's "Copy as cURL
+(bash)", gives a connector and its first action. Parsing only: nothing is sent while importing, and
+no AI is involved.
 
 **What it does**
 
@@ -1158,28 +1160,50 @@ first action. Parsing only: nothing is sent while importing, and no AI is involv
     parameters (also in `-G` data), and body fields such as `api_key`, `api_secret`,
     `client_secret`, `password` or `access_token` (and a top-level `key` or `token`). Saving an
     action with such a body field set to a fixed value is refused; use a `{{parameter}}`.
-- **Make parameter**: the action editor lists the literal values in the path (id-like segments),
-  query and body as chips. Click one, confirm the suggested name (`to[0].email` → `toEmail`,
-  `/Accounts/AC123/…` → `accountId`), and the value becomes `{{name}}` with a required parameter
-  typed from the literal (string, integer, number or boolean; ids in the path stay text, so
-  `00123` and long ids are kept exactly). The original value is kept as the parameter's
-  **example**, which prefills the test panel and is shown to agents in the tool schema.
-  Credential-like fields are never offered, and credential-like parameters never keep an
-  example.
+- **Shell quoting as the docs write it**: `'…'`, `"…"`, backslash line continuations, and bash
+  ANSI-C quoting `$'…'` with its escapes (`\n`, `\t`, `\'`, `\"`, `\\`, `\xHH`, `\uHHHH`,
+  `\UHHHHHHHH`, octal). Resend's docs and browsers' "Copy as cURL (bash)" use `$'…'`.
+- **Values in the request**: right after the import, the action editor lists every value: id-like
+  path segments, query values and every body field, nested ones and array items included
+  (`to[0]`, `message.to[0].email`). Each row shows the key, the sample from the command and a
+  choice:
+  - **Filled in per automation**: the value becomes `{{name}}`, a required parameter typed from
+    the sample (string, integer, number or boolean; ids in the path stay text, so `00123` and long
+    ids are kept exactly). The sample is kept as the parameter's **example**: it prefills the
+    connector's test panel and is shown to agents in the tool schema. **✎** renames it
+    everywhere.
+  - **Fixed**: the same value in every request (the sample).
+  - **Defaults**: the values you're likely to change are filled in: recipients (`to`, `cc`,
+    `bcc`, `email`, `phone`), the subject or title, and content (`text`, `html`, `body`,
+    `message`, `content`, `description`, `notes`, names, `amount`). Anything about the sender
+    (`from`, `from.email`, `sender`, `reply_to`) stays fixed, as do ids and the rest. Resend's
+    sample gives `to[0]` → `{{to}}`, `subject` and `html` filled in, and `from` fixed. Switch any
+    row either way.
+  - The sample is an example, not a default: a step that uses the action must give each filled-in
+    value, so an email never goes to the docs' sample address by accident.
+  - Credential-like fields are never listed, and credential-like parameters never keep an
+    example.
+- **Steps list them as inputs**: a `call_action` step's panel (in the wizard and the step editor)
+  lists the action's parameters, each with its sample as a hint. Type a fixed value or pick a form
+  field or an earlier step's output (`{{ input.email }}`). While a required one is empty, the
+  wizard's bar says *“Email the claimant” needs values for html* with **Fill in**, which opens the
+  step.
 - **Live request preview**: the request line, headers and body with `{{parameters}}` in place,
   updated as you edit. The credential isn't in it; the connector adds it.
 - **Body encoding per action**: JSON, or form fields (`application/x-www-form-urlencoded`).
   Form data in a cURL command (`-d a=1 -d b=2`, `--data-urlencode`) imports as form fields
   instead of being converted to JSON. Form bodies are flat (field → value). Multipart `-F` isn't
   supported and is noted.
-- Checked against real-world shapes: Mailtrap's sandbox send, Resend's `POST /emails`, and a
-  form-encoded Twilio-style `POST /2010-04-01/Accounts/{sid}/Messages.json` with `-u SID:TOKEN`.
+- Checked against real-world shapes: Mailtrap's sandbox send, Resend's `POST /emails` exactly as
+  its docs write it (`$'…'`), and a form-encoded Twilio-style
+  `POST /2010-04-01/Accounts/{sid}/Messages.json` with `-u SID:TOKEN`.
 
-**Code**: `packages/workflow-runtime/src/rest.js` (`readCurl`, `parseCurl`, `inferConnector`, `credentialFromCurl`,
+**Code**: `packages/workflow-runtime/src/rest.js` (`shellWords` with `$'…'`, `readCurl`, `parseCurl`,
+`fillInByDefault`, `parameterName`, `inferConnector`, `credentialFromCurl`,
 `parseCurlConnector`, form bodies in `buildRequest`), `gateway/connections.js`
 (`importCurlConnector`, `curl` consent in `createRest`), `gateway/admin.js`, `mocks/apps.js`
 (Mailtrap-style endpoint); app: `views/rest-connector.js` (`curlConnectorForm`, `actionEditor`),
-`views/curl-params.js` (literals, suggested names, make parameter, preview),
+`views/curl-params.js` (`requestFields`, `makeParameter`, `fixParameter`, `renameParameter`, preview),
 `views/connections.js`, `views/wizard.js`, `views/step-editor.js`. Tests: `test/rest.test.js`,
 `test/admin.test.js`, `../test/unit/form-automations-curl-params.test.js`,
 `scripts/browser-smoke.js`.
@@ -1698,6 +1722,26 @@ workflow**, the chip on *Damage assessment* in the diagram, the step details in 
 LLM](#enabling-a-real-llm).
 
 ## Changelog
+
+### Import from cURL: Resend's own sample, and the values in the request (checkpoint, 2026-12-14)
+
+- **`$'…'` quoting**: the parser reads bash ANSI-C quoting with its escapes (`\n`, `\t`, `\'`,
+  `\"`, `\\`, `\xHH`, `\uHHHH`, `\UHHHHHHHH`, octal), as in Resend's docs and browsers' "Copy as
+  cURL (bash)". Before, Resend's sample gave "The data is neither JSON nor form fields" and no body.
+- **Values in the request**: the action editor lists every path, query and body value (nested and
+  array items too) with its sample and **Filled in per automation** or **Fixed**; it replaces the
+  "Make parameter" chips. The import fills in recipients, subject and content by default and keeps
+  the sender fixed (`fillInByDefault`), with the sample as the parameter's example (not a
+  default), so a step must give each value. **✎** renames a parameter.
+- A `call_action` step's inputs show each parameter's sample, and the wizard's bar names the step
+  that still needs values (*“Email the claimant” needs values for html*) with **Fill in**.
+- Code: `packages/workflow-runtime/src/rest.js`, `views/curl-params.js`, `views/rest-connector.js`,
+  `views/step-editor.js`, `views/wizard.js`, `views/wizard-model.js`. Tests: `test/rest.test.js`
+  (`$'…'` with `\n`, `\'` and `\u`; Resend's exact sample), `test/admin.test.js`,
+  `../test/unit/form-automations-curl-params.test.js`, `../test/unit/form-automations-wizard.test.js`,
+  `smoke:browser`.
+- The parser runs on the gateway, so the cloud needs the API Lambda redeployed for this; until
+  then the cloud reads `'…'` quoting only and imports every value as fixed (switch the rows by hand).
 
 ### New automation wizard, Option A v2 "Guided" (checkpoint, 2026-12-14)
 
@@ -2431,12 +2475,12 @@ longer validate.
 | `npm test` | `hackathon/aws/forms-workflow-demo-services/` | The demo services Lambdas: the Function URL adapter, the mock apps and Acme Fraud Check through Function URL events, settings from Secrets Manager (faked) | None (no dependencies) |
 | `npm test` | `hackathon/aws/forms-workflow-api/` | The AWS workflow API: IMS sign-in, connections into Secrets Manager, an automation tested (the workflow Lambda invocation) and activated (DynamoDB), runs, status and prefill, CORS and sites, both entry points (buffered and streaming); then the coverage gate | `npm install` there |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
-| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test; the New automation wizard: Describe, the HubSpot moment and the Acme Policy Admin REST connector with actions imported from cURL, both connected over the wizard, the bar's states, the Trigger's field mapping, agent node and editor, refine, validation and undo, Test and activate, and editing the live automation without publishing), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then a new connector from a Mailtrap-style cURL command (make parameters, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>` (also every open page when it fails), `-- --verbose` | Root `npm install` |
+| `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test; the New automation wizard: Describe, the HubSpot moment and the Acme Policy Admin REST connector with actions imported from cURL, both connected over the wizard, the bar's states, the Trigger's field mapping, agent node and editor, refine, validation and undo, Test and activate, and editing the live automation without publishing), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then Resend's own sample (`$'…'` quoting) read into the values list, and a new connector from a Mailtrap-style cURL command (values filled in per automation, switched both ways, store the token, test). Options: `-- --headed`, `-- --screenshots=<dir>` (also every open page when it fails), `-- --verbose` | Root `npm install` |
 | `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s published sheets and link-only pages, IMS sign-in, the site in the header, sheet forms (and an older document with the JSON inline) in the wizard, Activate writing the sheet's `submit-action-workflow` tab and publishing it (and the inline JSON of the document), the form block rendering the linking page as aem.page delivers it (the dev server delivers sheet tabs like AEM) with `?workflow-env=gateway` and `prod`, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
 | `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; the browser switched with `?workflow-env=local`; Maya's claim on the real DA form on aem.page (the sheet linked from `/forms/claim`, or an older page with the JSON inline) through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link (the switch kept), prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
 | `npm run smoke:cloud` | `hackathon/` | Chromium against the cloud deployment, nothing else on the laptop. Checks: the event source mapping on, the queue and dead-letter queue empty, `auto_claims_fnol` active, its connections on the cloud mocks, the API's CORS for the app in Experience Workspace (`{ref}--{site}--{org}.preview.da.live`) and the collector's for aem.page. The app on aem.page calls the cloud API and asks for sign-in (admin calls need IMS: not tried). Maya's claim on `/forms/claim` with no switch → the collector's Function URL → SNS → the queue → the workflow Lambda → In review; Ana's review from the cloud mock Slack → Approved; the mock email and Salesforce case; the run read from the runs table; CloudWatch errors in the five functions (Node deprecation warnings listed apart). Deletes the submissions, runs, review links and photos. Options: `--local-code`, `--keep`, `--headed`, `--checks` (only the checks, no submission) | AWS credentials for the Forms dev account (the aws CLI and the SDK), root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
-| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) cURL "make parameter" (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
+| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) the cURL values list (`test/unit/form-automations-curl-params.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
 
@@ -2547,10 +2591,10 @@ automation). "Your email provider has no MCP server? Paste the cURL from its doc
    get base URL `http://localhost:8792/api`, sign-in **Bearer token**, and the action
    `create_send` (`POST /send/12345`) with the JSON body. The orange box says the command
    contains a Bearer token, shown as `••••` plus its last 4 characters.
-3. **Make parameters**: under the editor, click the chips `to[0].email: "to@example.com"`,
-   `subject: "You are awesome!"` and `text: "Congrats"`, accepting the suggested names `toEmail`,
-   `subject` and `text`. The body now says `{{toEmail}}`, `{{subject}}` and `{{text}}`; the
-   parameters list them with their examples; the request preview updates.
+3. **Values in the request**: the list shows `to[0].email`, `subject` and `text` as **Filled in per
+   automation** (`{{toEmail}}`, `{{subject}}`, `{{text}}`, each with its sample), and
+   `from.email`, `from.name` and the path's `12345` as **Fixed**. Switch `text` to Fixed and back
+   to see the request preview change.
 4. **Store the token**: the name is read from the host (*Localhost* here, *Mailtrap* for the
    real API); rename it *Mailtrap (mock)*, tick **Store this credential**, then **Create
    connector and action**.
@@ -2690,25 +2734,39 @@ Resend sends real email. Without a verified domain it sends from `onboarding@res
 **delivers only to the address of the Resend account's owner**, so use that address as Maya's email.
 
 1. At resend.com, create an API key (**API Keys › Create API key**, sending access).
-2. In the app: **Connections › Add connection › Import from cURL**. Paste this, with your key and
-   address:
+2. In the app: **Connections › Add connection › Import from cURL**. Paste Resend's sample from its
+   docs (**Emails › Send email**, cURL tab) as it is, with your key in place of `re_xxxxxxxxx`:
 
    ```bash
-   curl -X POST https://api.resend.com/emails -H 'Authorization: Bearer re_xxx' -H 'Content-Type: application/json' -d '{"from":"Acme Claims <onboarding@resend.dev>","to":["you@example.com"],"subject":"Claim received","text":"Thanks, we have your claim."}'
+   curl -X POST 'https://api.resend.com/emails' \
+        -H 'Authorization: Bearer re_xxxxxxxxx' \
+        -H 'Content-Type: application/json' \
+        -d $'{
+     "from": "Acme <onboarding@resend.dev>",
+     "to": ["delivered@resend.dev"],
+     "subject": "hello world",
+     "html": "<p>it works!</p>"
+   }'
    ```
 
    It shows the base URL `https://api.resend.com`, the action `POST /emails`, a Bearer token and
    your key masked. Tick **Store this credential**: it goes to Secrets Manager and is never shown
    again.
-3. **Make parameter** on the body's `to[0]` (name it `to`), `subject` and `text`. The body becomes
-   `{"from": "Acme Claims <onboarding@resend.dev>", "to": ["{{to}}"], "subject": "{{subject}}", "text": "{{text}}"}`.
-   Keep `from` fixed. Save, then **Test** with your address: the email arrives.
+   - Until the cloud API is redeployed with the 2026-12-14 parser (see the changelog), it doesn't
+     read `$'…'`: delete the `$` before the body's quote, then switch `to[0]`, `subject` and
+     `html` to **Filled in per automation** yourself.
+3. **Values in the request** lists the body: `to[0]`, `subject` and `html` are **Filled in per
+   automation** (`{{to}}`, `{{subject}}`, `{{html}}`), and `from` is **Fixed**. Keep it so, or
+   switch any row. Name the connector *Resend*, **Create connector and action**, then **Test**:
+   the test panel is prefilled with the samples; put your address in `to` and the email arrives.
    - A Resend connection imported earlier whose action lacks `to` or `subject` (Resend answers
      422) needs these too: import again, or use **+ Add action › Import from cURL** in its
      drawer.
 4. Use it: **Automations › Report a car claim › Edit workflow**. Click each customer email step
    (auto-approved, approved, rejected, more information) and set **Connection** to Resend, action
-   `create_email`. Map `to` to `{{ input.email }}` and keep the subject and text. **Save**, then
+   `create_email`. Its **Inputs** list `to`, `subject` and `html`: map `to` to `{{ input.email }}`
+   and write the subject and content (form fields and earlier outputs work, e.g.
+   `Claim #{{ run.number }} received`). The bar says which step still needs values. **Save**, then
    **Activate**. Or, with the LLM, **Refine**: *Send the customer emails with Resend*.
 5. Submit a claim with your address: the email arrives from `onboarding@resend.dev`.
 

@@ -1,8 +1,10 @@
-// "Make parameter" for actions imported from cURL: the literal values in an action's path, query
-// and body, and turning one into a {{parameter}} (type from the literal, the literal kept as its
-// example). Pure functions on the action draft; the editor re-renders from the result.
+// The values of an action's request (imported from cURL, or written by hand): every value in its
+// path, query and body, each either filled in per automation (a {{parameter}}, the sample kept as
+// its example) or fixed, and switching a value either way. Pure functions on the action draft;
+// the editor re-renders from the result.
 
 const PLACEHOLDER = /\{\{\s*[A-Za-z_]\w*\s*\}\}/;
+const WHOLE = /^\{\{\s*([A-Za-z_]\w*)\s*\}\}$/;
 // credentials aren't offered as parameters (their value would become a visible example)
 const SECRETISH = /authorization|api[-_]?key|token|secret|password|cookie|^key$|^sig(nature)?$/i;
 
@@ -118,4 +120,92 @@ export function previewRequest(baseUrl, action) {
     body ? `content-type: ${contentType}` : null,
     body ? `\n${body}` : null,
   ].filter((line) => line !== null).join('\n');
+}
+
+const keyLabel = (path) => path.map((p) => (typeof p === 'number' ? `[${p}]` : `.${p}`)).join('').replace(/^\./, '');
+
+/**
+ * Every value of the request, in order (path ids, query, body): [{id, where, path, key, value,
+ * param}]. `param` is the parameter's name when a whole {{parameter}} fills it in per automation
+ * (`value` is then its example, if any); null when it's fixed. Credentials aren't listed.
+ */
+export function requestFields(action) {
+  const examples = Object.fromEntries((action.params || []).map((p) => [p.name, p.example]));
+  const row = (where, path, key, raw) => {
+    const name = WHOLE.exec(String(raw))?.[1] || null;
+    return {
+      id: `${where}:${JSON.stringify(path)}`, where, path, key, param: name, value: name ? examples[name] : raw,
+    };
+  };
+  const rows = [];
+  const segments = String(action.path || '').split('/');
+  segments.forEach((segment, i) => {
+    if (WHOLE.test(segment) || (segment && /\d/.test(segment) && !/^v\d+$/i.test(segment) && !PLACEHOLDER.test(segment))) {
+      rows.push({ ...row('path', [i], `path /${segments[i - 1] || ''}/…`, segment), before: segments[i - 1] });
+    }
+  });
+  Object.entries(action.query || {}).forEach(([key, value]) => {
+    if (!SECRETISH.test(key) && (WHOLE.test(String(value)) || !PLACEHOLDER.test(String(value)))) rows.push(row('query', [key], `?${key}`, value));
+  });
+  const walk = (value, path) => {
+    if (Array.isArray(value)) value.forEach((v, i) => walk(v, [...path, i]));
+    else if (value && typeof value === 'object') {
+      Object.entries(value).forEach(([k, v]) => !SECRETISH.test(k) && walk(v, [...path, k]));
+    } else if (value !== null && value !== undefined
+      && (WHOLE.test(String(value)) || !PLACEHOLDER.test(String(value)))) {
+      rows.push(row('body', path, keyLabel(path) || 'body', value));
+    }
+  };
+  if (action.body !== undefined) walk(action.body, []);
+  return rows;
+}
+
+const uses = (action, name) => {
+  const re = new RegExp(`\\{\\{\\s*${name}\\s*\\}\\}`);
+  return re.test(JSON.stringify([action.path, action.query, action.headers, action.body]));
+};
+
+/**
+ * The action with a filled-in value fixed again: its example put back where the {{parameter}}
+ * was, and the parameter removed once nothing uses it (pure). Needs the parameter's example.
+ */
+export function fixParameter(action, field) {
+  if (!field.param || field.value === undefined) return action;
+  const next = JSON.parse(JSON.stringify(action));
+  const { value } = field;
+  if (field.where === 'path') {
+    const segments = next.path.split('/');
+    segments[field.path[0]] = String(value);
+    next.path = segments.join('/');
+  } else if (field.where === 'query') {
+    next.query[field.path[0]] = String(value);
+  } else if (!field.path.length) {
+    next.body = value;
+  } else {
+    const parent = field.path.slice(0, -1).reduce((v, key) => v[key], next.body);
+    parent[field.path[field.path.length - 1]] = value;
+  }
+  if (!uses(next, field.param)) {
+    next.params = (next.params || []).filter((p) => p.name !== field.param);
+  }
+  return next;
+}
+
+/** The action with a parameter renamed everywhere it's used (pure). */
+export function renameParameter(action, from, to) {
+  const re = new RegExp(`\\{\\{\\s*${from}\\s*\\}\\}`, 'g');
+  const swap = (value) => {
+    if (typeof value === 'string') return value.replace(re, `{{${to}}}`);
+    if (Array.isArray(value)) return value.map(swap);
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, swap(v)]));
+    return value;
+  };
+  return {
+    ...action,
+    path: swap(action.path),
+    query: swap(action.query || {}),
+    headers: swap(action.headers || {}),
+    ...(action.body !== undefined && { body: swap(action.body) }),
+    params: (action.params || []).map((p) => (p.name === from ? { ...p, name: to } : p)),
+  };
 }

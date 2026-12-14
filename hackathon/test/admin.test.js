@@ -407,7 +407,8 @@ test('a connector from cURL: the credential is stored only with consent, and nev
   assert.deepEqual([without.connected, without.credential], [false, null], 'no consent: not stored');
   const { status: created, body: withKey } = await create(true, 'with-key');
   assert.deepEqual([created, withKey.connected, withKey.actions[0].path], [201, true, '/claims/C-1/notes']);
-  const { body: tested } = await call('POST', 'connections/with-key/test', { tool: draft.action.name, arguments: {} });
+  assert.deepEqual(draft.action.params.map((p) => [p.name, p.example]), [['text', 'hello']], 'the text is filled in per automation, the sample kept');
+  const { body: tested } = await call('POST', 'connections/with-key/test', { tool: draft.action.name, arguments: { text: 'hello' } });
   assert.deepEqual([tested.ok, tested.status, tested.request.headers['x-api-key']], [true, 201, '••••']);
   const everything = JSON.stringify([withKey, tested, (await call('GET', 'connections')).body, store.toJSON()]);
   assert.ok(!everything.includes(POLICY_ADMIN_KEY));
