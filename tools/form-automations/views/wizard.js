@@ -44,7 +44,7 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 /** Sheet, Document or Form JSON: how Activate will point the form at the automation. */
 function formKind(form) {
   if (form.kind === 'sheet') return ['Sheet', 'A DA sheet: Activate writes its submit-action-workflow tab'];
-  if (form.path.endsWith('.html')) return ['Document', 'A DA document with the form inline: Activate sets its fd:submit'];
+  if (form.kind === 'document' || form.path.endsWith('.html')) return ['Document', 'A DA document with the form inline: Activate sets its fd:submit'];
   return ['Form JSON', 'An adaptive form definition: Activate sets its fd:submit'];
 }
 
@@ -796,7 +796,7 @@ function bindDescription(app, form) {
   if (form.kind === 'sheet') {
     return [['writes the ', h('code', {}, 'submit-action-workflow'), ' tab of ', h('code', {}, form.path), '.'], local ? 'On the local dev server.' : 'Then previews and publishes the sheet: live on aem.page and aem.live right away.'];
   }
-  const where = form.path.endsWith('.html') ? 'the form block of ' : '';
+  const where = form.kind === 'document' || form.path.endsWith('.html') ? 'the form block of ' : '';
   return [['sets ', h('code', {}, 'fd:submit.workflow.automationId'), ` in ${where}`, h('code', {}, form.path), '.'],
     local ? 'On the local dev server.' : 'Then previews the page. Publish it when it\'s ready for everyone.'];
 }

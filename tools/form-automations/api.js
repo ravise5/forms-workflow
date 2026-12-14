@@ -222,10 +222,14 @@ export function createContent({
     if (local) return `${window.location.origin}${path.replace('/forms/', '/').replace(/\.json$/, '.html')}`;
     return `https://${ref}--${context.repo}--${context.org}.aem.page${path.replace(/\.html$/, '')}`;
   };
-  const isDocument = (path) => path.endsWith('.html');
+  // a DA document is known by its page path (/forms/claim, as FSS and automations name it) or
+  // its source path (/forms/claim.html); .json files are sheets or form definitions
+  const isDocument = (path) => !path.endsWith('.json');
+  const sourcePath = (path) => (isDocument(path) && !path.endsWith('.html') ? `${path}.html` : path);
+  const fileName = (path) => sourcePath(path).split('/').pop();
 
   async function read(path) {
-    const response = await fetch(`${base}/source${site}${path}`, { headers: auth() });
+    const response = await fetch(`${base}/source${site}${sourcePath(path)}`, { headers: auth() });
     if (!response.ok) throw new ApiError(response.status, { message: `Couldn't read ${path} (HTTP ${response.status})` });
     return isDocument(path) ? response.text() : response.json();
   }
@@ -252,7 +256,7 @@ export function createContent({
       const problem = sheetWorkflowProblem(source);
       return describeSheetForm(path, sheet, page ? pageUrl(page) : null, problem);
     }
-    return describeForm(path, definitionOf(path, source), pageUrl(path));
+    return { ...describeForm(path, definitionOf(path, source), pageUrl(path)), kind: isDocument(path) ? 'document' : 'form' };
   }
 
   /** Previews (`preview`) or publishes (`live`) a DA path; DA sites need both headers. */
@@ -274,7 +278,7 @@ export function createContent({
       if (!response.ok) throw new ApiError(response.status, { message: `Couldn't list forms in ${folder} (HTTP ${response.status})` });
       // DA lowercases paths; documents (.html) hold a form block, .json files are sheets or forms
       const items = (await response.json()).filter((item) => item.ext === 'json' || (!local && item.ext === 'html'));
-      const paths = items.map((item) => item.path.slice(site.length));
+      const paths = items.map((item) => item.path.slice(site.length).replace(/\.html$/, ''));
       const fromFolder = await Promise.all(paths.map((path) => read(path).catch(() => null)));
       const sources = new Map(paths.map((path, index) => [path, fromFolder[index]]));
       // pages whose form block links a sheet: the sheet is the form, the page shows it
@@ -302,7 +306,7 @@ export function createContent({
       let page = null;
       if (sheetOf(path, source)) {
         // the page next to the sheet, when it links it (npm run da:seed's layout)
-        const candidate = path.replace(/\.json$/, '.html');
+        const candidate = path.replace(/\.json$/, '');
         const html = await read(candidate).catch(() => null);
         page = html && readFormLink(html, context) === path ? candidate : null;
       }
@@ -325,14 +329,14 @@ export function createContent({
         } catch (e) {
           throw new ApiError(422, { message: e.message });
         }
-        body = upload(JSON.stringify(workbook), 'application/json', path.split('/').pop());
+        body = upload(JSON.stringify(workbook), 'application/json', fileName(path));
       } else {
         const updated = setAutomation(definitionOf(path, source), automationId);
         body = document
-          ? upload(writeFormDocument(source, updated), 'text/html', path.split('/').pop())
+          ? upload(writeFormDocument(source, updated), 'text/html', fileName(path))
           : upload(JSON.stringify(updated, null, 2), 'application/json', 'form.json');
       }
-      const response = await fetch(`${base}/source${site}${path}`, { method: 'PUT', headers: auth(), body });
+      const response = await fetch(`${base}/source${site}${sourcePath(path)}`, { method: 'PUT', headers: auth(), body });
       if (!response.ok) throw new ApiError(response.status, { message: `Couldn't update the form (HTTP ${response.status})` });
       if (local) return { note: 'The local form now uses this automation.' };
       try {
@@ -361,13 +365,13 @@ export function createContent({
       if (sheet) {
         const cleared = clearSheetWorkflow(source, automationId);
         current = cleared.current;
-        if (cleared.workbook) body = upload(JSON.stringify(cleared.workbook), 'application/json', path.split('/').pop());
+        if (cleared.workbook) body = upload(JSON.stringify(cleared.workbook), 'application/json', fileName(path));
       } else {
         const cleared = clearAutomation(definitionOf(path, source), automationId);
         current = cleared.current;
         if (cleared.definition) {
           body = document
-            ? upload(writeFormDocument(source, cleared.definition), 'text/html', path.split('/').pop())
+            ? upload(writeFormDocument(source, cleared.definition), 'text/html', fileName(path))
             : upload(JSON.stringify(cleared.definition, null, 2), 'application/json', 'form.json');
         }
       }
@@ -378,7 +382,7 @@ export function createContent({
           note: current ? `${path} submits to another automation (${current}): left as it is.` : `${path} didn't point at it.`,
         };
       }
-      const response = await fetch(`${base}/source${site}${path}`, { method: 'PUT', headers: auth(), body });
+      const response = await fetch(`${base}/source${site}${sourcePath(path)}`, { method: 'PUT', headers: auth(), body });
       if (!response.ok) throw new ApiError(response.status, { message: `Couldn't update ${path} (HTTP ${response.status})` });
       const cleared = `${path} no longer points at it`;
       if (local) return { changed: true, current, note: `${cleared} (local dev server).` };

@@ -1,7 +1,9 @@
 /* eslint-env mocha */
 import assert from 'assert';
 import { clearAutomation, createContent } from '../../tools/form-automations/api.js';
-import { clearSheetWorkflow, WORKFLOW_SHEET } from '../../tools/form-automations/ew.js';
+import {
+  clearSheetWorkflow, formDocument, readFormDocument, WORKFLOW_SHEET,
+} from '../../tools/form-automations/ew.js';
 import {
   deleteBlocker, deleteConfirmation, deletedMessage,
 } from '../../tools/form-automations/views/delete-automation.js';
@@ -117,6 +119,43 @@ describe('Form Automations: deleting an automation', () => {
           ['POST', 'https://admin.hlx.page/preview/acme/site/main/forms/claim.json'],
           ['POST', 'https://admin.hlx.page/live/acme/site/main/forms/claim.json'],
         ]);
+      });
+
+      it('should clear a document by its page path, keeping the JSON indented', async () => {
+        let written;
+        // jsdom's Blob can't be read back: capture what's uploaded
+        const { Blob: blob, FormData: formData } = global;
+        global.Blob = function TextBlob(parts) {
+          this.content = parts.join('');
+        };
+        global.FormData = function Fields() {
+          this.append = (key, value) => {
+            this[key] = value;
+          };
+        };
+        global.fetch = async (url, init = {}) => {
+          calls.push([init.method || 'GET', url]);
+          if (init.method === 'PUT') written = init.body.data.content;
+          return {
+            ok: true, status: 200, text: async () => formDocument(form('auto_a')), json: async () => ({}),
+          };
+        };
+        try {
+          const result = await content().unbindAutomation('/forms/claim', 'auto_a');
+          assert.deepStrictEqual(result, {
+            changed: true, current: 'auto_a', note: '/forms/claim no longer points at it: saved in DA and previewed. Publish the page to update aem.live.',
+          });
+        } finally {
+          global.Blob = blob;
+          global.FormData = formData;
+        }
+        assert.deepStrictEqual(calls, [
+          ['GET', 'https://admin.da.live/source/acme/site/forms/claim.html'],
+          ['PUT', 'https://admin.da.live/source/acme/site/forms/claim.html'],
+          ['POST', 'https://admin.hlx.page/preview/acme/site/main/forms/claim'],
+        ]);
+        assert.deepStrictEqual(readFormDocument(written).properties['fd:submit'], { actionName: 'workflow', workflow: { mode: 'fss' } });
+        assert.match(written, /<code>\{\n {2}"fieldType"/);
       });
 
       it('should leave a form that points at another automation alone', async () => {

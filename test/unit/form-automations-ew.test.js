@@ -59,7 +59,7 @@ describe('Form Automations in Experience Workspace', () => {
 
     it('should embed the form in a form block and keep the page metadata', () => {
       const html = formDocument(definition, { title: 'Claim', 'workflow-gateway': 'http://localhost:8787/adobe/forms/af/', empty: '' });
-      assert.match(html, /<div class="form"><div><div><pre><code>\{"id":"f","title":"Claim &lt;draft&gt; &amp; more"/);
+      assert.match(html, /<div class="form"><div><div><pre><code>\{\n {2}"id": "f",\n {2}"title": "Claim &lt;draft&gt; &amp; more"/);
       assert.match(html, /<div class="metadata"><div><div><p>title<\/p><\/div><div><p>Claim<\/p><\/div><\/div><div><div><p>workflow-gateway<\/p>/);
       assert.doesNotMatch(html, /empty/);
       assert.deepEqual(readFormDocument(html), definition);
@@ -71,6 +71,15 @@ describe('Form Automations in Experience Workspace', () => {
       const written = writeFormDocument(html, updated);
       assert.deepEqual(readFormDocument(written), updated);
       assert.match(written, /^<body>.*Intro text.*<p>title<\/p>.*<\/body>$/s);
+    });
+
+    it('should keep the JSON indented as DA authors write it, or on one line', () => {
+      const updated = { ...definition, title: 'Changed' };
+      const indented = writeFormDocument(formDocument(definition), updated);
+      assert.match(indented, /<code>\{\n {2}"/);
+      const oneLine = writeFormDocument(`<body><main><div><div class="form"><div><div><pre><code>${JSON.stringify(definition)}</code></pre></div></div></div></div></main></body>`, updated);
+      assert.doesNotMatch(oneLine, /<code>\{\n/);
+      assert.deepEqual(readFormDocument(oneLine), updated);
     });
 
     it('should not find a form in a page without a form block', () => {

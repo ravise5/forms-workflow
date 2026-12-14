@@ -36,6 +36,7 @@ import {
 } from '../lib/node.js';
 import { WORKFLOW_CLOUD } from '../../blocks/form/constant.js';
 import { CLOUD_MOCKS } from './aws-connections.js';
+import { readDefinition } from './da-seed.js';
 
 loadEnv();
 const log = createLogger('smoke:cloud');
@@ -69,6 +70,12 @@ function queueDepth(name) {
 
 async function preChecks(local, account) {
   assert.ok(collector && api, 'WORKFLOW_CLOUD in blocks/form/constant.js is empty');
+  // the claim form must run the demo workflow: another automation on it (e.g. one that sends real
+  // email) isn't what this test checks, and gets no test submissions
+  const page = await fetch(`https://${host}/forms/claim`);
+  assert.equal(page.status, 200, `https://${host}/forms/claim is served`);
+  const formAutomation = readDefinition(await page.text())?.properties?.['fd:submit']?.workflow?.automationId;
+  assert.equal(formAutomation, AUTOMATION, `/forms/claim submits to ${formAutomation || 'no automation'}, not ${AUTOMATION}: point it at ${AUTOMATION} (Activate in the app) before running this test`);
   const consumers = await local.queueConsumers(`arn:aws:sqs:${REGION}:${account}:${QUEUE}`, { region: REGION });
   assert.ok(consumers.some((c) => c.state === 'Enabled' && /:vega--forms-workflow-service:/.test(c.functionArn)), 'the workflow Lambda\'s event source mapping is on');
   assert.equal(queueDepth(QUEUE), 0, `${QUEUE} is empty`);
@@ -169,8 +176,10 @@ async function main() {
     maya.on('pageerror', (e) => pageError('claim page', e));
     await maya.goto(`https://${host}/forms/claim`);
     await maya.waitForSelector('form[data-submit-type="workflow"][data-workflow-submit="fss"]');
-    const sheet = await maya.getAttribute('form', 'data-source') === 'sheet';
-    assert.ok((await maya.getAttribute('form', 'data-action')).startsWith(`${collector}submit/`), 'the claim posts to the collector\'s Function URL');
+    // the DA document with the form JSON inline (npm run da:seed)
+    assert.equal(await maya.getAttribute('form', 'data-source'), 'aem', 'the form JSON inline, not a sheet');
+    assert.equal(await maya.textContent('form h1'), 'Report a car claim');
+    assert.equal(await maya.getAttribute('form', 'data-action'), `${collector}submit/${btoa('/forms/claim')}`, 'the claim posts to the collector\'s Function URL, as /forms/claim');
     assert.equal(await maya.$('.workflow-env'), null, 'no test-mode note');
     const field = (name) => `form [name="${name}"]`;
     await maya.fill(field('fullName'), 'Maya Lopez');
@@ -191,7 +200,7 @@ async function main() {
     assert.ok(claimId, 'x-message-id');
     ids.push(claimId);
     await maya.waitForSelector('.workflow-status');
-    log(`Maya: submitted ${sheet ? 'the DA sheet form (linked from /forms/claim)' : 'the DA form'} to the collector's Function URL; SNS message ${claimId}`);
+    log(`Maya: submitted the DA form (/forms/claim, the form JSON inline) to the collector's Function URL; SNS message ${claimId}`);
     await maya.waitForSelector('.workflow-status[data-status="IN_REVIEW"]', LONG);
     log(`Maya: "${await maya.textContent('.workflow-status-message')}" (${Math.round((Date.now() - submittedAt) / 1000)} s)`);
 
@@ -204,11 +213,15 @@ async function main() {
     await ana.goto(message.link);
     await ana.waitForSelector('form[data-submit-type="workflow"][data-workflow-submit="fss"]');
     assert.ok((await ana.getAttribute('form', 'data-action')).startsWith(`${collector}submit/`));
-    const reviewSheet = await ana.getAttribute('form', 'data-source') === 'sheet';
+    assert.equal(await ana.getAttribute('form', 'data-source'), 'aem', 'the review form JSON inline, not a sheet');
     await ana.waitForFunction(() => document.querySelector('form [name="claimantName"]')?.value === 'Maya Lopez');
     assert.match(await ana.inputValue(field('assessmentSource')), /^AI: /);
     assert.match(await ana.inputValue(field('photoLinks')), /^https:\/\/forms-workflow-attachments-.*\/uploads\//, 'the photo has a presigned S3 link');
+    // what the sheet couldn't show: headings, the photo as a link, the estimate as currency
+    assert.deepEqual(await ana.$$eval('form h2', (l) => l.map((h) => h.textContent)), ['The claim', 'Photos', 'Automated findings', 'Your decision']);
+    assert.equal(await ana.getAttribute('form a[href^="https://forms-workflow-attachments-"]', 'target'), '_blank', 'the photo is a link');
     const estimate = await ana.inputValue(field('assessmentEstimate'));
+    assert.match(estimate, /^\$[\d,]+\.\d{2}$/, 'the estimate shows as currency');
     await ana.check('form fieldset[name="decision"] input[value="approve"]');
     await ana.fill(field('adjusterNotes'), 'Body shop quote verified.');
     const reviewed = ana.waitForResponse((r) => r.url().startsWith(collector) && r.request().method() === 'POST');
@@ -217,7 +230,7 @@ async function main() {
     assert.equal(reviewAnswer.status(), 201);
     ids.push((await reviewAnswer.allHeaders())['x-message-id']);
     await ana.waitForSelector('.workflow-status[data-status="COMPLETED"]', LONG);
-    log(`Ana: the review form (${reviewSheet ? 'a DA sheet, linked from /forms/review' : 'JSON inline'}) was prefilled (estimate $${estimate}, photo link); her approval went through the collector: "${await ana.textContent('.workflow-status-message')}"`);
+    log(`Ana: the review form (JSON inline) was prefilled (estimate ${estimate}, the photo as a link); her approval went through the collector: "${await ana.textContent('.workflow-status-message')}"`);
     await maya.waitForSelector('.workflow-status[data-status="COMPLETED"]', LONG);
     log(`Maya: "${await maya.textContent('.workflow-status-message')}"`);
 

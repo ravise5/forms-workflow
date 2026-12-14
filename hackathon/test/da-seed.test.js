@@ -1,100 +1,140 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { formDocument, readSheetForm } from '../../tools/form-automations/ew.js';
+import { readSheetForm } from '../../tools/form-automations/ew.js';
+import { PHOTO_LINKS_RULE } from '../scripts/da-forms.js';
 import {
-  formSheet, DA_FORMS, linkPage, readFormLink, seed,
+  formSheet, DA_FORMS, linkPage, plan, readDefinition, readFormLink, seed,
 } from '../scripts/da-seed.js';
 
-/** A stand-in for the DA source API and admin.hlx.page: documents by path, admin calls. */
-function fakeDa(documents = {}) {
+/**
+ * A stand-in for the DA source API and admin.hlx.page: documents by path, admin calls, what's
+ * live, and (optionally) admin.hlx.page refusing to remove a preview while its source exists.
+ */
+function fakeDa(documents = {}, { live = [], refusePreviewWhileSource = false } = {}) {
   const puts = [];
-  const admin = [];
+  const calls = [];
   const fetchImpl = async (url, init = {}) => {
+    const method = init.method || 'GET';
     const { pathname } = new URL(url);
     const [, action] = pathname.split('/');
-    if (action === 'preview' || action === 'live') {
-      admin.push(`${action} ${pathname.replace(/^\/\w+\/org\/site\/main/, '')}`);
+    if (['preview', 'live', 'status'].includes(action)) {
+      const path = pathname.replace(/^\/\w+\/org\/site\/main/, '');
+      if (action === 'status') return Response.json({ live: { status: live.includes(path) ? 200 : 404 } });
+      calls.push(`${method} ${action} ${path}`);
+      const source = path.endsWith('.json') ? path : `${path}.html`;
+      if (method === 'DELETE' && action === 'preview' && refusePreviewWhileSource && documents[source]) return new Response(null, { status: 403 });
       return new Response(null, { status: 200 });
     }
     const path = pathname.replace(/^\/source\/org\/site/, '');
-    if (init.method === 'PUT') {
+    if (method === 'PUT') {
       const text = await init.body.get('data').text();
       puts.push({ path, text });
       // eslint-disable-next-line no-param-reassign
       documents[path] = text;
       return new Response(null, { status: 201 });
     }
+    if (method === 'DELETE') {
+      calls.push(`DELETE source ${path}`);
+      // eslint-disable-next-line no-param-reassign
+      delete documents[path];
+      return new Response(null, { status: 204 });
+    }
     return documents[path] ? new Response(documents[path], { status: 200 }) : new Response(null, { status: 404 });
   };
-  return { fetchImpl, puts, admin };
+  return {
+    fetchImpl, puts, calls, documents,
+  };
 }
 
 const options = (fetchImpl) => ({
   org: 'org', site: 'site', token: 't', ref: 'agentic-forms', fetchImpl, daAdmin: 'https://da.test', aemAdmin: 'https://aem.test',
 });
 
-const inlinePage = formDocument({
-  id: 'x', items: [], properties: { 'fd:submit': { actionName: 'workflow', workflow: { automationId: 'auto_bound_by_app' } } },
-}, { title: 'Report a car claim', 'workflow-submit': 'fss' });
-
-test('creates the forms as published sheets and pages that only link them', async () => {
-  const { fetchImpl, puts, admin } = fakeDa();
-  const results = await seed(options(fetchImpl));
-  assert.deepEqual(puts.map((p) => p.path), ['/forms/claim.json', '/forms/claim.html', '/forms/review.json', '/forms/review.html']);
-  assert.deepEqual(admin, [
-    'preview /forms/claim.json', 'live /forms/claim.json', 'preview /forms/claim',
-    'preview /forms/review.json', 'live /forms/review.json', 'preview /forms/review',
+test('creates the forms as documents with the form JSON inline, in the shape DA authors use', async () => {
+  const { fetchImpl, puts, calls } = fakeDa();
+  const { documents, removed } = await seed(options(fetchImpl));
+  assert.deepEqual(puts.map((p) => p.path), ['/forms/claim.html', '/forms/review.html']);
+  assert.deepEqual(calls, ['POST preview /forms/claim', 'POST preview /forms/review'], 'nothing was live: previewed only');
+  assert.deepEqual(documents.map((d) => [d.path, d.created, d.previewed, d.published, d.automationId]), [
+    ['/forms/claim', true, true, false, 'auto_claims_fnol'], ['/forms/review', true, true, false, null],
   ]);
-  assert.deepEqual(results.map((r) => [r.path, r.created, r.previewed, r.published]), [
-    ['/forms/claim.json', true, true, true], ['/forms/claim', true, true, undefined],
-    ['/forms/review.json', true, true, true], ['/forms/review', true, true, undefined],
-  ]);
+  assert.deepEqual(removed, []);
 
-  const claim = JSON.parse(puts[0].text);
-  assert.deepEqual(claim[':names'], ['default', 'submit-action-workflow', 'workflow-labels']);
-  assert.deepEqual(claim['submit-action-workflow'].data, [{ Id: '1', AutomationId: 'auto_claims_fnol' }]);
-  assert.deepEqual(claim['workflow-labels'].data, [{ Step: 'processing', Label: 'Automated review' }, { Step: 'completed', Label: 'Approved' }]);
-  assert.equal(claim.default.data.find((row) => row.Type === 'submit').Action, '/forms/claim.json');
-  assert.ok(claim.default.data.every((row) => Object.keys(row).length === Object.keys(claim.default.data[0]).length), 'every row has every column');
-  assert.deepEqual(readSheetForm(claim).fields.map((f) => f.name), ['fullName', 'email', 'policyNumber', 'incidentDate', 'description', 'photos']);
+  const claim = readDefinition(puts[0].text);
+  assert.deepEqual(Object.keys(claim), ['adaptiveform', 'metadata', 'title', 'action', 'thankYouMsg', 'items', 'properties']);
+  assert.deepEqual(claim.properties, { 'fd:submit': { actionName: 'workflow', workflow: { automationId: 'auto_claims_fnol' } } });
+  assert.deepEqual(claim.items.filter((i) => i.type).map((i) => i.name), ['fullName', 'email', 'policyNumber', 'incidentDate', 'description', 'photos']);
+  assert.deepEqual(claim.items.at(-1), {
+    visible: true, enabled: true, id: 'submit', name: 'submit', fieldType: 'button', buttonType: 'submit', label: { value: 'Submit claim' }, events: { click: 'submitForm()' }, properties: { colspan: '12' },
+  });
+  assert.match(puts[0].text, /<div class="form"><div><div><pre><code>\{\n {2}"adaptiveform"/, 'indented, as authors write it');
+  assert.doesNotMatch(puts[0].text, /metadata"?>|<a href/, 'no page metadata, no link to a sheet');
 
-  const review = JSON.parse(puts[2].text);
-  assert.deepEqual(review['submit-action-workflow'].data, [{ Id: '1', ResumeOnly: 'x' }]);
-  const form = readSheetForm(review);
-  assert.equal(form.resumeOnly, true);
-  assert.ok(form.fields.some((f) => f.name === 'decision' && f.fieldType === 'radio-group'));
-
-  const page = puts[1].text;
-  assert.equal(readFormLink(page), '/forms/claim.json');
-  assert.doesNotMatch(page, /metadata|<pre>|<code>/, 'no inline JSON, no page metadata');
+  // the review form: what the sheet couldn't express
+  const review = readDefinition(puts[1].text);
+  assert.deepEqual(review.properties, { 'fd:submit': { actionName: 'workflow', workflow: { resumeOnly: true } } });
+  const by = (name) => review.items.find((i) => i.name === name);
+  assert.deepEqual(review.items.filter((i) => i.richText).map((i) => i.value), ['<h1>Claim review</h1>', '<h2>The claim</h2>', '<h2>Photos</h2>', '<p>No photos were added.</p>', '<h2>Automated findings</h2>', '<h2>Your decision</h2>']);
+  assert.deepEqual([by('photoLinks').visible, by('photoGallery').rules.value], [false, PHOTO_LINKS_RULE]);
+  assert.deepEqual([by('assessmentEstimate').displayFormat, by('approvedAmount').displayFormat], ['currency/USD', 'currency/USD']);
+  assert.deepEqual(by('decision').enum, ['approve', 'reject', 'request_more_info']);
 });
 
-test('keeps an old page with the form inline unless --force, and the new sheet keeps its automation', async () => {
-  const kept = fakeDa({ '/forms/claim.html': inlinePage });
-  const logs = [];
-  const results = await seed({ ...options(kept.fetchImpl), log: (line) => logs.push(line) });
-  assert.deepEqual(kept.puts.map((p) => p.path), ['/forms/claim.json', '/forms/review.json', '/forms/review.html']);
-  assert.deepEqual(JSON.parse(kept.puts[0].text)['submit-action-workflow'].data, [{ Id: '1', AutomationId: 'auto_bound_by_app' }]);
-  assert.equal(results.find((r) => r.path === '/forms/claim').kept, true);
-  assert.ok(logs.some((l) => /\/forms\/claim: already in DA with the form JSON inline, kept \(use --force/.test(l)), logs.join('\n'));
-
-  const migrated = fakeDa({ '/forms/claim.html': inlinePage });
-  const forced = await seed({ ...options(migrated.fetchImpl), force: true });
-  assert.equal(readFormLink(migrated.puts.find((p) => p.path === '/forms/claim.html').text), '/forms/claim.json');
-  assert.equal(forced.find((r) => r.path === '/forms/claim').migrated, true);
-});
-
-test('keeps existing sheets and pages that link them; finds links on aem.page hosts', async () => {
-  const bound = formSheet(DA_FORMS[0], { automationId: 'auto_other' });
-  const { fetchImpl, puts, admin } = fakeDa({
-    '/forms/claim.json': JSON.stringify(bound),
+test('migrates the sheet layout with --force: keeps the sheet\'s automation, publishes, then removes the sheets', async () => {
+  const da = fakeDa({
+    '/forms/claim.json': JSON.stringify(formSheet(DA_FORMS[0], { automationId: 'auto_bound_by_app' })),
     '/forms/claim.html': linkPage('/forms/claim.json'),
     '/forms/review.json': JSON.stringify(formSheet(DA_FORMS[1])),
-    '/forms/review.html': linkPage('https://main--site--org.aem.page/forms/review.json'),
+    '/forms/review.html': linkPage('/forms/review.json'),
+    '/forms/claim-sheet.json': JSON.stringify(formSheet(DA_FORMS[0])),
+    '/forms/claim-sheet-page.html': linkPage('/forms/claim-sheet.json'),
+  }, { live: ['/forms/claim.json', '/forms/review.json'], refusePreviewWhileSource: true });
+  const logs = [];
+  const { documents, removed } = await seed({
+    ...options(da.fetchImpl), force: true, removeSheets: true, log: (line) => logs.push(line),
   });
-  await seed(options(fetchImpl));
-  assert.deepEqual(puts, []);
-  assert.equal(admin.filter((a) => a.startsWith('live')).length, 2, 'the sheets are published again');
-  assert.equal(readFormLink(linkPage('https://elsewhere.example/forms/x.json')), null);
-  assert.equal(formSheet(DA_FORMS[1], { automationId: 'a' })['submit-action-workflow'].data[0].ResumeOnly, 'x', 'a review form names no automation');
+  assert.deepEqual(documents.map((d) => [d.path, d.migrated, d.published, d.automationId]), [
+    ['/forms/claim', true, true, 'auto_bound_by_app'], ['/forms/review', true, true, null],
+  ]);
+  assert.deepEqual(readDefinition(da.documents['/forms/claim.html']).properties['fd:submit'].workflow, { automationId: 'auto_bound_by_app' });
+  assert.equal(readFormLink(da.documents['/forms/claim.html']), null);
+  assert.deepEqual(removed.map((r) => [r.path, r.inDa, r.unpublished, r.unpreviewed, r.deleted, r.error]), [
+    ['/forms/claim.json', true, true, true, true, undefined],
+    ['/forms/review.json', true, true, true, true, undefined],
+    ['/forms/claim-sheet.json', true, true, true, true, undefined],
+    ['/forms/claim-sheet-page', true, true, true, true, undefined],
+  ]);
+  assert.deepEqual(Object.keys(da.documents).sort(), ['/forms/claim.html', '/forms/review.html'], 'only the documents are left');
+  // unpublished first; the preview goes once its source is deleted
+  assert.deepEqual(da.calls.filter((c) => c.includes('claim-sheet-page')), [
+    'DELETE live /forms/claim-sheet-page', 'DELETE preview /forms/claim-sheet-page', 'DELETE source /forms/claim-sheet-page.html', 'DELETE preview /forms/claim-sheet-page',
+  ]);
+  assert.ok(logs.some((l) => l === '/forms/claim: replaced: a form block with the form JSON inline (fd:submit: auto_bound_by_app, automation auto_bound_by_app from /forms/claim.json)'), logs.join('\n'));
+});
+
+test('keeps existing pages without --force, and then keeps the sheets too', async () => {
+  const da = fakeDa({
+    '/forms/claim.json': JSON.stringify(formSheet(DA_FORMS[0])),
+    '/forms/claim.html': linkPage('/forms/claim.json'),
+  });
+  const logs = [];
+  const { documents, removed } = await seed({
+    ...options(da.fetchImpl), removeSheets: true, log: (line) => logs.push(line),
+  });
+  assert.deepEqual(da.puts.map((p) => p.path), ['/forms/review.html']);
+  assert.deepEqual(documents.map((d) => [d.path, d.kept, d.inline]), [['/forms/claim', true, false], ['/forms/review', false, true]]);
+  assert.deepEqual(removed, []);
+  assert.ok(da.documents['/forms/claim.json'], 'the sheet stays');
+  assert.ok(logs.some((l) => /^\/forms\/claim: already in DA linking \/forms\/claim\.json, kept \(use --force/.test(l)));
+  assert.ok(logs.some((l) => /^The sheets stay: \/forms\/claim doesn't hold the form inline yet/.test(l)));
+  // the sheet layout stays supported: the app still reads such sheets
+  assert.equal(readSheetForm(formSheet(DA_FORMS[1])).resumeOnly, true);
+  assert.equal(readDefinition(linkPage('/forms/x.json')), null);
+});
+
+test('the dry run lists what it would write and remove', () => {
+  const text = plan({ org: 'org', site: 'site', removeSheets: true });
+  assert.match(text, /write \/forms\/claim\.html: a form block with the form JSON inline/);
+  assert.match(text, /\/forms\/claim-sheet-page: DELETE live, DELETE preview, delete \/forms\/claim-sheet-page\.html in DA/);
+  assert.match(plan({ org: 'org', site: 'site' }), /the sheet layout stays \(add --remove-sheets to remove it\)/);
 });

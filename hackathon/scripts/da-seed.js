@@ -1,22 +1,29 @@
 /*
- * One-time setup for Experience Workspace: creates the demo claim and review forms in DA as
- * sheets, and their pages, then previews them through admin.hlx.page and publishes the sheets.
+ * One-time setup for Experience Workspace: the demo claim and review forms as DA documents with
+ * the adaptive form JSON inline in a form block (as AEM Forms authors write them in DA; see
+ * scripts/da-forms.js), previewed through admin.hlx.page, and published when the earlier sheets
+ * were.
  *
- *   npm run da:seed -- --site ravise5/forms-workflow [--ref agentic-forms] [--force] [--dry-run]
+ *   npm run da:seed -- --site ravise5/forms-workflow [--ref agentic-forms] [--force]
+ *                      [--remove-sheets] [--dry-run]
  *
- *   /forms/claim.json, /forms/review.json  DA sheets: a `default` tab with the fields (as the form
- *        block's document-based forms read them), a `submit-action-workflow` tab naming the
- *        automation (FSS reads it; the review form is `ResumeOnly`) and a `workflow-labels` tab
- *        renaming the status tracker's steps. Previewed and published.
- *   /forms/claim, /forms/review            pages holding only a form block that links the sheet.
+ *   /forms/claim, /forms/review   one form block whose cell is <pre><code>{form JSON}</code></pre>.
+ *        properties["fd:submit"] names only the automation:
+ *        claim  {"actionName": "workflow", "workflow": {"automationId": "auto_claims_fnol"}}
+ *        review {"actionName": "workflow", "workflow": {"resumeOnly": true}}
+ *
+ * An existing document is kept (the app may have bound another automation); --force replaces it.
+ * Replacing a page of the earlier sheet layout (a form block linking /forms/claim.json) keeps the
+ * automation that sheet's submit-action-workflow tab names.
+ *
+ * --remove-sheets: then removes the earlier sheet layout, once both documents hold the form
+ *   inline: /forms/claim.json, /forms/review.json, /forms/claim-sheet.json and
+ *   /forms/claim-sheet-page are unpublished, removed from preview and deleted in DA.
+ * --dry-run: prints what it would write and remove; nothing is sent.
  *
  * No page metadata: the form block submits to the production endpoints unless the browser was
  * switched with `?workflow-env=local` (npm run local:aws) or `?workflow-env=gateway` (npm start).
- *
- * Existing sheets are kept (the app may have bound another automation). An existing page that
- * doesn't link its sheet (e.g. one with the form JSON inline) is kept too; --force replaces it
- * with the link page, and recreates the sheets. A sheet created next to such a page takes over
- * the automation the page's form names.
+ * The sheet layout (formSheet, linkPage) stays supported by the app and the form block.
  *
  * Asks for your IMS access token (from da.live) and uses it for these calls only: it's never
  * written anywhere.
@@ -25,13 +32,19 @@ import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 // the app's own sheet format, so the app can read and update these forms
 // eslint-disable-next-line import/no-relative-packages
-import { FORM_SHEET, LABELS_SHEET, WORKFLOW_SHEET } from '../../tools/form-automations/ew.js';
+import {
+  FORM_SHEET, formDocument, LABELS_SHEET, readSheetForm, WORKFLOW_SHEET,
+} from '../../tools/form-automations/ew.js';
 import { loadEnv } from '../lib/node.js';
+import { DA_DOCUMENTS } from './da-forms.js';
 
 const COLUMNS = ['Name', 'Type', 'Label', 'Placeholder', 'Mandatory', 'ReadOnly', 'Accept', 'Options', 'OptionNames', 'Value', 'Action'];
 const RO = { ReadOnly: 'x' };
 
-/** The demo forms: the same fields as demo/forms/{claim,review}.json (the laptop demo's). */
+/**
+ * The earlier layout: the demo forms as DA sheets (still supported by the app and the form
+ * block; da:seed migrates away from it).
+ */
 export const DA_FORMS = [
   {
     name: 'claim',
@@ -129,7 +142,6 @@ export const DA_FORMS = [
 ];
 
 const sheetPathOf = (name) => `/forms/${name}.json`;
-const pagePathOf = (name) => `/forms/${name}`;
 
 const tab = (rows) => ({
   total: rows.length, limit: rows.length, offset: 0, data: rows,
@@ -217,18 +229,33 @@ function askSecret(question) {
   });
 }
 
+/** The earlier sheet layout, removed with --remove-sheets: paths as AEM serves them, and in DA. */
+export const SHEET_LAYOUT = [
+  { path: '/forms/claim.json', source: '/forms/claim.json' },
+  { path: '/forms/review.json', source: '/forms/review.json' },
+  { path: '/forms/claim-sheet.json', source: '/forms/claim-sheet.json' },
+  { path: '/forms/claim-sheet-page', source: '/forms/claim-sheet-page.html' },
+];
+
+/** A DA document holding only a form block with the definition inline. */
+export const formPage = (definition) => formDocument(definition);
+
 /**
- * @param {Object} options - {org, site, token, ref, force, daAdmin, aemAdmin, fetchImpl, log}
- * @returns {Promise<Array<{path, kind, created, kept?, migrated?, previewed, published?, url,
- *   error?}>>}
+ * @param {Object} options - {org, site, token, ref, force, removeSheets, daAdmin, aemAdmin,
+ *   fetchImpl, log}
+ * @returns {Promise<{documents: Array<{path, automationId, created, migrated, kept, previewed,
+ *   published, url, error?}>, removed: Array<{path, inDa, unpublished, unpreviewed, deleted,
+ *   error?}>}>}
  */
 export async function seed({
-  org, site, token, ref = 'main', force = false,
+  org, site, token, ref = 'main', force = false, removeSheets = false,
   daAdmin = 'https://admin.da.live', aemAdmin = 'https://admin.hlx.page', fetchImpl = fetch, log = () => {},
 }) {
   const auth = { authorization: `Bearer ${token}` };
+  const adminHeaders = { ...auth, 'x-content-source-authorization': `Bearer ${token}` };
   const pages = `https://${ref}--${site}--${org}.aem.page`;
   const source = (path) => `${daAdmin}/source/${org}/${site}${path}`;
+  const adminUrl = (action, path) => `${aemAdmin}/${action}/${org}/${site}/main${path}`;
   const read = async (path) => {
     const response = await fetchImpl(source(path), { headers: auth });
     if (response.status === 401 || response.status === 403) {
@@ -242,69 +269,114 @@ export async function seed({
     const saved = await fetchImpl(source(path), { method: 'PUT', headers: auth, body });
     if (!saved.ok) throw new Error(`${path}: DA answered HTTP ${saved.status}`);
   };
-  // admin.hlx.page: preview, then (sheets) publish; DA sites need both headers
+  const failure = (response) => `HTTP ${response.status}${response.headers.get('x-error') ? `: ${response.headers.get('x-error')}` : ''}`;
+  // admin.hlx.page: preview, then publish; DA sites need both headers
   const admin = async (result, action, path) => {
-    const response = await fetchImpl(`${aemAdmin}/${action}/${org}/${site}/main${path}`, {
-      method: 'POST', headers: { ...auth, 'x-content-source-authorization': `Bearer ${token}` },
-    });
+    const response = await fetchImpl(adminUrl(action, path), { method: 'POST', headers: adminHeaders });
     const done = action === 'live' ? 'published' : 'previewed';
     result[done] = response.ok;
-    if (!response.ok) {
-      result.error = `${action === 'live' ? 'publish' : 'preview'} failed (HTTP ${response.status}${response.headers.get('x-error') ? `: ${response.headers.get('x-error')}` : ''})`;
-    }
+    if (!response.ok) result.error = `${action === 'live' ? 'publish' : 'preview'} failed (${failure(response)})`;
     log(`${path}: ${response.ok ? done : result.error}`);
     return response.ok;
   };
+  const isLive = async (path) => {
+    const response = await fetchImpl(adminUrl('status', path), { headers: adminHeaders });
+    if (!response.ok) return false;
+    const status = await response.json().catch(() => ({}));
+    return status?.live?.status === 200;
+  };
 
-  const results = [];
-  for (let i = 0; i < DA_FORMS.length; i += 1) {
-    const form = DA_FORMS[i];
-    const sheetPath = sheetPathOf(form.name);
-    const pagePath = pagePathOf(form.name);
+  const documents = [];
+  for (let i = 0; i < DA_DOCUMENTS.length; i += 1) {
+    const { name, path, form } = DA_DOCUMENTS[i];
+    const sheetPath = `${path}.json`;
     // eslint-disable-next-line no-await-in-loop
-    const page = await read(`${pagePath}.html`);
-    const linked = page !== null && readFormLink(page) === sheetPath;
-
-    const sheet = {
-      path: sheetPath, kind: 'sheet', created: false, previewed: false, published: false, url: `${pages}${sheetPath}`,
-    };
-    results.push(sheet);
-    // eslint-disable-next-line no-await-in-loop
-    if (!force && await read(sheetPath) !== null) {
-      sheet.kept = true;
-      log(`${sheetPath}: already in DA, kept (use --force to replace)`);
-    } else {
-      // an old page with the form JSON inline keeps its automation in the new sheet
-      const automationId = readDefinition(page)?.properties?.['fd:submit']?.workflow?.automationId;
-      // eslint-disable-next-line no-await-in-loop
-      await save(sheetPath, JSON.stringify(formSheet(form, { automationId })), 'application/json');
-      sheet.created = true;
-      log(`${sheetPath}: saved in DA (tabs ${FORM_SHEET}, ${WORKFLOW_SHEET}, ${LABELS_SHEET})${automationId ? `, automation ${automationId} from the old page` : ''}`);
+    const [page, sheetText, sheetLive, pageLive] = await Promise.all([read(`${path}.html`), read(sheetPath), isLive(sheetPath), isLive(path)]);
+    let sheet = null;
+    try {
+      sheet = sheetText && readSheetForm(JSON.parse(sheetText));
+    } catch (e) {
+      sheet = null;
     }
-    // eslint-disable-next-line no-await-in-loop
-    if (await admin(sheet, 'preview', sheetPath)) await admin(sheet, 'live', sheetPath);
-
+    const inline = page !== null ? readDefinition(page) : null;
+    const automationId = name === 'claim'
+      ? sheet?.automationId || inline?.properties?.['fd:submit']?.workflow?.automationId || 'auto_claims_fnol'
+      : null;
     const entry = {
-      path: pagePath, kind: 'page', created: false, previewed: false, url: `${pages}${pagePath}`,
+      path, automationId, created: false, migrated: false, kept: false, previewed: false, published: false, url: `${pages}${path}`,
     };
-    results.push(entry);
-    if (linked) {
+    documents.push(entry);
+    if (page !== null && !force) {
       entry.kept = true;
-      log(`${pagePath}: links ${sheetPath}, kept`);
-    } else if (page !== null && !force) {
-      entry.kept = true;
-      log(`${pagePath}: already in DA ${readDefinition(page) ? 'with the form JSON inline' : 'without a link to the sheet'}, kept (use --force to replace it with a form block linking ${sheetPath})`);
+      entry.inline = Boolean(inline);
+      log(`${path}: already in DA ${inline ? 'with the form JSON inline' : `linking ${readFormLink(page) || 'no form'}`}, kept (use --force to replace it with the form JSON inline)`);
     } else {
       // eslint-disable-next-line no-await-in-loop
-      await save(`${pagePath}.html`, linkPage(sheetPath), 'text/html');
+      await save(`${path}.html`, formPage(form(automationId ? { automationId } : {})), 'text/html');
       entry.created = page === null;
       entry.migrated = page !== null;
-      log(`${pagePath}: ${page === null ? 'saved in DA' : 'replaced'}: a form block linking ${sheetPath}`);
+      entry.inline = true;
+      const from = sheet ? `, automation ${automationId} from ${sheetPath}` : '';
+      log(`${path}: ${page === null ? 'saved in DA' : 'replaced'}: a form block with the form JSON inline${automationId ? ` (fd:submit: ${automationId}${from})` : ' (fd:submit: review links only)'}`);
     }
     // eslint-disable-next-line no-await-in-loop
-    await admin(entry, 'preview', pagePath);
+    if (await admin(entry, 'preview', path) && (sheetLive || pageLive)) await admin(entry, 'live', path);
   }
-  return results;
+
+  const removed = [];
+  if (removeSheets) {
+    const notInline = documents.filter((d) => !d.inline);
+    if (notInline.length) {
+      log(`The sheets stay: ${notInline.map((d) => d.path).join(' and ')} ${notInline.length === 1 ? "doesn't" : "don't"} hold the form inline yet (use --force)`);
+    } else {
+      // unpublish, remove from preview, delete in DA (a preview that refuses while the source
+      // exists is removed again once it's gone)
+      for (let i = 0; i < SHEET_LAYOUT.length; i += 1) {
+        const { path, source: sourceFile } = SHEET_LAYOUT[i];
+        const result = {
+          path, inDa: false, unpublished: false, unpreviewed: false, deleted: false,
+        };
+        removed.push(result);
+        /* eslint-disable no-await-in-loop */
+        result.inDa = await read(sourceFile) !== null;
+        const live = await fetchImpl(adminUrl('live', path), { method: 'DELETE', headers: adminHeaders });
+        result.unpublished = live.ok || live.status === 404;
+        let preview = await fetchImpl(adminUrl('preview', path), { method: 'DELETE', headers: adminHeaders });
+        if (result.inDa) {
+          const deleted = await fetchImpl(source(sourceFile), { method: 'DELETE', headers: auth });
+          result.deleted = deleted.ok || deleted.status === 404;
+          if (!result.deleted) result.error = `deleting in DA failed (${failure(deleted)})`;
+          if (!preview.ok && preview.status !== 404 && result.deleted) {
+            preview = await fetchImpl(adminUrl('preview', path), { method: 'DELETE', headers: adminHeaders });
+          }
+        }
+        result.unpreviewed = preview.ok || preview.status === 404;
+        if (!result.unpublished) result.error = `unpublishing failed (${failure(live)})`;
+        else if (!result.unpreviewed) result.error = `removing the preview failed (${failure(preview)})`;
+        /* eslint-enable no-await-in-loop */
+        log(`${path}: ${result.error || `unpublished, removed from preview${result.inDa ? ', deleted in DA' : ' (not in DA)'}`}`);
+      }
+    }
+  }
+  return { documents, removed };
+}
+
+/** What a run would do, without sending anything (--dry-run). */
+export function plan({ org, site, removeSheets = false }) {
+  const lines = [`In DA ${org}/${site}:`];
+  DA_DOCUMENTS.forEach(({ name, path }) => {
+    lines.push(`  write ${path}.html: a form block with the form JSON inline${name === 'claim'
+      ? ' (fd:submit automationId: the one in /forms/claim.json\'s submit-action-workflow tab, else the current page\'s, else auto_claims_fnol)'
+      : ' (fd:submit: resumeOnly)'}`);
+    lines.push(`    only if it doesn't exist, or with --force; then preview ${path}, and publish it if ${path}.json or ${path} is published`);
+  });
+  if (removeSheets) {
+    lines.push('  then, once both hold the form inline, remove the sheet layout:');
+    SHEET_LAYOUT.forEach(({ path, source }) => lines.push(`    ${path}: DELETE live, DELETE preview, delete ${source} in DA`));
+  } else {
+    lines.push('  the sheet layout stays (add --remove-sheets to remove it)');
+  }
+  return lines.join('\n');
 }
 
 function args(argv) {
@@ -320,6 +392,7 @@ function args(argv) {
     ref: value('ref') || process.env.EW_PAGES_REF || 'main',
     mode: value('mode'),
     force: flags.has('--force'),
+    removeSheets: flags.has('--remove-sheets'),
     dryRun: flags.has('--dry-run'),
   };
 }
@@ -329,40 +402,40 @@ async function main() {
   const options = args(process.argv.slice(2));
   const [org, site] = String(options.site || '').split('/');
   if (!org || !site) {
-    process.stderr.write('Usage: npm run da:seed -- --site {org}/{site} [--ref {branch}] [--force] [--dry-run]\n');
+    process.stderr.write('Usage: npm run da:seed -- --site {org}/{site} [--ref {branch}] [--force] [--remove-sheets] [--dry-run]\n');
     process.exit(1);
   }
   if (options.mode) {
     throw new Error('--mode is gone: the forms carry no submit metadata now. Switch your browser instead: open a form page once with ?workflow-env=local (npm run local:aws) or ?workflow-env=gateway (npm start); ?workflow-env=prod switches back.');
   }
   if (options.dryRun) {
-    DA_FORMS.forEach((form) => {
-      process.stdout.write(`--- ${org}/${site}${sheetPathOf(form.name)}\n${JSON.stringify(formSheet(form), null, 2)}\n`);
-      process.stdout.write(`--- ${org}/${site}${pagePathOf(form.name)}.html\n${linkPage(sheetPathOf(form.name))}\n`);
+    process.stdout.write(`${plan({ org, site, removeSheets: options.removeSheets })}\n\n`);
+    DA_DOCUMENTS.forEach(({ name, path, form }) => {
+      process.stdout.write(`--- ${org}/${site}${path}.html\n${formPage(form(name === 'claim' ? { automationId: 'auto_claims_fnol' } : {}))}\n`);
     });
     return;
   }
-  const paths = DA_FORMS.flatMap((form) => [sheetPathOf(form.name), pagePathOf(form.name)]);
-  process.stdout.write(`Creates ${paths.join(', ')} in DA ${org}/${site}, previews them and publishes the sheets.\n`
+  process.stdout.write(`${plan({ org, site, removeSheets: options.removeSheets })}\n`
     + 'In a da.live tab, open the browser console and run: copy(adobeIMS.getAccessToken().token)\n');
   const token = await askSecret('Paste the token (not shown, not stored): ');
   if (!token) throw new Error('No token');
-  const results = await seed({
+  const { documents, removed } = await seed({
     org,
     site,
     token,
     ref: options.ref,
     force: options.force,
+    removeSheets: options.removeSheets,
     daAdmin: process.env.DA_ADMIN_URL || undefined,
     aemAdmin: process.env.AEM_ADMIN_URL || undefined,
     log: (line) => process.stdout.write(`  ${line}\n`),
   });
-  const claim = results.find((r) => r.path === '/forms/claim');
-  const review = results.find((r) => r.path === '/forms/review');
+  const claim = documents.find((r) => r.path === '/forms/claim');
+  const review = documents.find((r) => r.path === '/forms/review');
   process.stdout.write(`\nThe forms submit to the production endpoints. To test them locally, open ${claim.url} once with`
     + ' ?workflow-env=local (npm run local:aws) or ?workflow-env=gateway (npm start); ?workflow-env=prod switches back.\n'
     + `For adjuster review links of the laptop demo, set REVIEW_FORM_URL=${review.url} in hackathon/.env and restart.\n`);
-  if (results.some((r) => r.error)) process.exitCode = 1;
+  if ([...documents, ...removed].some((r) => r.error)) process.exitCode = 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

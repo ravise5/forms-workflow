@@ -78,7 +78,7 @@ export function formDocument(definition, metadata = {}) {
     '  <header></header>',
     '  <main>',
     '    <div>',
-    `      <div class="form"><div><div><pre><code>${escapeHtml(JSON.stringify(definition))}</code></pre></div></div></div>`,
+    `      <div class="form"><div><div><pre><code>${escapeHtml(JSON.stringify(definition, null, 2))}</code></pre></div></div></div>`,
     rows.length ? `      <div class="metadata">${rows.join('')}</div>` : null,
     '    </div>',
     '  </main>',
@@ -102,12 +102,15 @@ export function readFormDocument(html) {
   }
 }
 
-/** The DA document with its embedded form definition replaced; everything else is kept. */
+/**
+ * The DA document with its embedded form definition replaced; everything else is kept, including
+ * whether the JSON was indented (as authors write it in DA) or on one line.
+ */
 export function writeFormDocument(html, definition) {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const code = formCode(doc);
   if (!code) throw new Error('The document has no form block with an embedded form definition');
-  code.textContent = JSON.stringify(definition);
+  code.textContent = JSON.stringify(definition, null, code.textContent.trim().includes('\n') ? 2 : undefined);
   return doc.body.outerHTML;
 }
 

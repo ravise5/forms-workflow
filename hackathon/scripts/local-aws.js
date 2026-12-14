@@ -71,7 +71,7 @@ export function demoAutomation({ reviewFormUrl, now = new Date() }) {
     name: 'Report a car claim: triage, fraud check, adjuster review (pre-configured)',
     prompt: null,
     form: { path: '/forms/claim', title: 'Report a car claim', fields },
-    // the DA claim form (/forms/claim.json, the sheet /forms/claim links, is the same form)
+    // the DA claim form: the document /forms/claim with the form JSON inline (FSS names it so)
     forms: ['/forms/claim'],
     status: 'draft',
     enabled: false,

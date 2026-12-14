@@ -15,8 +15,8 @@
  *
  * The test browser is switched to the local stack the way a tester's is: Maya's first page is
  * opened with ?workflow-env=local, and later pages (Ana's review link) keep it. The DA forms
- * are what npm run da:seed made: sheets linked from /forms/claim and /forms/review (or older
- * documents with the form JSON inline; both work).
+ * are what npm run da:seed makes: documents with the form JSON inline at /forms/claim and
+ * /forms/review.
  * --local-code serves blocks/form/*.js from this checkout (before they're pushed).
  * Chrome's local network access prompt is turned off for the test browser.
  */
@@ -153,7 +153,9 @@ async function main() {
     maya.on('pageerror', (e) => pageError('claim page', e));
     await maya.goto(`https://${host}/forms/claim?workflow-env=local`);
     await maya.waitForSelector('form[data-submit-type="workflow"][data-workflow-submit="fss"][data-workflow-env="local"]');
-    const sheet = await maya.getAttribute('form', 'data-source') === 'sheet';
+    // the DA document with the form JSON inline (npm run da:seed)
+    assert.equal(await maya.getAttribute('form', 'data-source'), 'aem', 'the form JSON inline, not a sheet');
+    assert.equal(await maya.textContent('form h1'), 'Report a car claim');
     assert.match(await maya.getAttribute('form', 'data-action'), new RegExp(`^http://localhost:${PORTS.edge}/adobe/forms/af/submit/`));
     const field = (name) => `form [name="${name}"]`;
     await maya.fill(field('fullName'), 'Maya Lopez');
@@ -174,7 +176,7 @@ async function main() {
     ids.push(claimId);
     await maya.waitForSelector('.workflow-status');
     assert.equal(await maya.textContent('.workflow-status-reference'), `Reference: ${claimId}`);
-    log(`Maya: submitted ${sheet ? 'the DA sheet form (linked from /forms/claim)' : 'the DA form (JSON inline)'} through the local edge and the collector; SNS message ${claimId}; her tracker polls the workflow API`);
+    log(`Maya: submitted the DA form (/forms/claim, the form JSON inline) through the local edge and the collector; SNS message ${claimId}; her tracker polls the workflow API`);
     await maya.waitForSelector('.workflow-status[data-status="IN_REVIEW"]', LONG);
     log(`Maya: "${await maya.textContent('.workflow-status-message')}"`);
 
@@ -187,11 +189,15 @@ async function main() {
     // no query: this browser is still switched to the local stack
     await ana.goto(message.link);
     await ana.waitForSelector('form[data-submit-type="workflow"][data-workflow-submit="fss"][data-workflow-env="local"]');
-    const reviewSheet = await ana.getAttribute('form', 'data-source') === 'sheet';
+    assert.equal(await ana.getAttribute('form', 'data-source'), 'aem', 'the review form JSON inline, not a sheet');
     await ana.waitForFunction(() => document.querySelector('form [name="claimantName"]')?.value === 'Maya Lopez');
     assert.match(await ana.inputValue(field('assessmentSource')), /^AI: /);
     assert.match(await ana.inputValue(field('photoLinks')), /^https:\/\/forms-workflow-attachments-.*\/uploads\//, 'the photo has a presigned S3 link');
+    // what the sheet couldn't show: headings, the photo as a link, the estimate as currency
+    assert.deepEqual(await ana.$$eval('form h2', (l) => l.map((h) => h.textContent)), ['The claim', 'Photos', 'Automated findings', 'Your decision']);
+    assert.equal(await ana.getAttribute('form a[href^="https://forms-workflow-attachments-"]', 'target'), '_blank', 'the photo is a link');
     const estimate = await ana.inputValue(field('assessmentEstimate'));
+    assert.match(estimate, /^\$[\d,]+\.\d{2}$/, 'the estimate shows as currency');
     await ana.check('form fieldset[name="decision"] input[value="approve"]');
     await ana.fill(field('adjusterNotes'), 'Body shop quote verified.');
     const reviewed = ana.waitForResponse((r) => r.url().startsWith(`http://localhost:${PORTS.edge}/`) && r.request().method() === 'POST');
@@ -200,7 +206,7 @@ async function main() {
     assert.equal(reviewAnswer.status(), 201);
     ids.push((await reviewAnswer.allHeaders())['x-message-id']);
     await ana.waitForSelector('.workflow-status[data-status="COMPLETED"]', LONG);
-    log(`Ana: the review form (${reviewSheet ? 'a DA sheet, linked from /forms/review' : 'JSON inline'}) was prefilled (estimate $${estimate}, photo link) and her approval went through FSS: "${await ana.textContent('.workflow-status-message')}"`);
+    log(`Ana: the review form (JSON inline) was prefilled (estimate ${estimate}, the photo as a link) and her approval went through FSS: "${await ana.textContent('.workflow-status-message')}"`);
 
     await maya.waitForSelector('.workflow-status[data-status="COMPLETED"]', LONG);
     log(`Maya: "${await maya.textContent('.workflow-status-message')}"`);

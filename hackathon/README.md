@@ -756,11 +756,11 @@ The app runs inside Experience Workspace at `https://da.live/app/{org}/{site}/to
     document and previews it.
   - Preview and publish send both `Authorization` and `x-content-source-authorization`.
   - **Open the form** links to the page: the one that links the sheet, or the document.
-- **Demo forms**: `npm run da:seed -- --site {org}/{site}` creates the sheets `/forms/claim.json`
-  and `/forms/review.json` (previewed and published) and the pages `/forms/claim` and
-  `/forms/review`, whose form block only links them; no page metadata
-  ([layout](#authoring-workflow-forms-in-da)). `--force` replaces older pages that hold the form
-  JSON inline. It asks for your IMS token and never stores it.
+- **Demo forms**: `npm run da:seed -- --site {org}/{site}` creates the documents `/forms/claim`
+  and `/forms/review` with the form JSON inline in a form block (previewed; published when the
+  sheets they replace were); no page metadata ([layout](#authoring-workflow-forms-in-da)).
+  `--force --remove-sheets` migrates the earlier sheet layout and removes it. It asks for your
+  IMS token and never stores it.
 - **Caveat**: Adaptive Forms authoring in DA isn't supported by AEM Forms; the supported path is
   Universal Editor plus the embed. Editing documents with the JSON inline in the DA editor can
   break the JSON; sheets are edited as sheets.
@@ -1789,6 +1789,34 @@ LLM](#enabling-a-real-llm).
 
 ## Changelog
 
+### DA forms back to inline JSON; the sheets removed (checkpoint, 2026-12-14)
+
+- **`da:seed`** creates `/forms/claim` and `/forms/review` as DA documents with the adaptive form
+  JSON inline in a form block (`<pre><code>`), in the shape AEM Forms authors use in DA
+  (`adaptiveform`, `metadata`, `title`, `action`, `thankYouMsg`, `items`, `properties`; indented).
+  `fd:submit` names only the automation: claim `{"actionName": "workflow", "workflow":
+  {"automationId": …}}`, review `{"workflow": {"resumeOnly": true}}`. Definitions in
+  `scripts/da-forms.js`.
+- The review form gets back what the sheet couldn't show: rich-text headings, the photos as links
+  (a `rules.value` on a rich-text field builds them from the prefilled `photoLinks`), and currency
+  (`displayFormat: "currency/USD"`).
+- **Migration**: `--force` replaces the pages that linked the sheets, keeping the automation the
+  claim sheet names, and publishes the documents when the sheets were published.
+  `--remove-sheets` then unpublishes, removes from preview and deletes in DA `/forms/claim.json`,
+  `/forms/review.json`, `/forms/claim-sheet.json` and `/forms/claim-sheet-page` (only once both
+  documents hold the form inline). `--dry-run` prints the plan offline.
+- **`npm run aws:forms`** (new): points the site's automations whose form is a removed sheet at
+  its document (`form.path` `/forms/claim.json` → `/forms/claim`) and drops the sheets' FSS cache
+  entries; a dry run unless `--yes`.
+- **App**: DA documents are known by their page path (`/forms/claim`, as FSS and automations name
+  them), listed as **Document**; Activate and Delete read and write `/forms/claim.html`, and keep
+  the JSON indented. Sheet forms stay supported in the app and the form block.
+- **Smokes**: `smoke:ew` migrates a stand-in of the sheet layout and checks the removal, Activate
+  and Delete on the inline document, a sheet form, and the inline page rendering; `smoke:cloud`
+  and `smoke:local-aws` expect the inline forms (headings, the photo as a link, the estimate as
+  currency). `smoke:cloud` first checks that `/forms/claim` names `auto_claims_fnol`, so it never
+  submits to another automation on that form.
+
 ### Delete an automation (checkpoint, 2026-12-14)
 
 - **Delete…** in each row's ⋯ menu and on the automation's page, for drafts and paused automations;
@@ -2582,14 +2610,14 @@ longer validate.
 
 | Command | Where | What it covers | Needs |
 |---|---|---|---|
-| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): `da:seed`'s sheets and pages, the dev server's AEM-like sheet delivery, the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, `local:aws`'s edge and `da:seed`'s modes, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
+| `npm test` | `hackathon/` | Unit tests (`node:test`, `test/*.test.js`): `da:seed`'s inline documents, its migration from sheets and their removal, the dev server's AEM-like sheet delivery, the workflow runtime end to end on file stores (claims workflow, resume by token, redeliveries), gateway, CORS and Private Network Access preflights, IMS sign-in and its rejection reasons, webhooks, secrets, `local:aws`'s edge and `da:seed`'s modes, admin API (including NDJSON progress and cancelling), generator, refiner, validation, interpreter, engine, LLM client (fake endpoints), streaming in `serveHandler`, fraud agent | Node only |
 | `npm test` | `hackathon/packages/workflow-runtime/` | The runtime package: DynamoDB, S3 and Secrets Manager stores against in-memory fakes of the AWS clients, the runtime on them (concurrent duplicate deliveries, resume and single-use links, expiry, interrupted runs), tool scope, the engine adapter | `npm install` there (AWS SDK from registry.npmjs.org) |
 | `npm test` | `hackathon/aws/forms-workflow-service/` | The AWS workflow Lambda: processor, Handler (SQS records, FIFO stop, rejections, test runs), routing, and SNS-wrapped records end to end through `main()` and the runtime on AWS fakes; then the coverage gate | `npm install` there, with the local Verdaccio registry ([how](#local-end-to-end-with-verdaccio-per-create-submission-processor)) |
 | `npm test` | `hackathon/aws/forms-workflow-demo-services/` | The demo services Lambdas: the Function URL adapter, the mock apps and Acme Fraud Check through Function URL events, settings from Secrets Manager (faked) | None (no dependencies) |
 | `npm test` | `hackathon/aws/forms-workflow-api/` | The AWS workflow API: IMS sign-in, connections into Secrets Manager, an automation tested (the workflow Lambda invocation) and activated (DynamoDB), runs, status and prefill, CORS and sites, both entry points (buffered and streaming); then the coverage gate | `npm install` there |
 | `npm run smoke` | `hackathon/` | HTTP end to end: the pre-configured path (agent tool calls through the broker, auto-approve, a watchlist claim handed to the adjuster), and the app flow over the admin API (MCP tool test, "HubSpot isn't connected", adding HubSpot, adding Acme Policy Admin as a REST connector with actions from cURL, generating again, test run, activation, a claim through the HubSpot agent and the REST note) | Node only |
 | `npm run smoke:browser` | `hackathon/` | Chromium end to end: Act 1 in the app (the Connections catalog, its drawers and the platform chip, the progress panel on a slowed-down Generate, a cancelled Refine and the test run's panel, MCP tool test; the New automation wizard: Describe, the HubSpot moment and the Acme Policy Admin REST connector with actions imported from cURL, both connected over the wizard, the bar's states, the Trigger's field mapping, agent node and editor, refine, validation and undo, Test and activate, and editing the live automation without publishing), Acts 2 and 3 through the form block, the run diagram and the agent's tool-call trace, then Resend's own sample (`$'…'` quoting) read into the values list, and a new connector from a Mailtrap-style cURL command (values filled in per automation, switched both ways, store the token, test), then deleting: Delete disabled while active, a throwaway draft deleted (its form, bound elsewhere, left alone), the paused automation deleted (its form cleared, its runs marked deleted). Options: `-- --headed`, `-- --screenshots=<dir>` (also every open page when it fails), `-- --verbose` | Root `npm install` |
-| `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed`'s published sheets and link-only pages, IMS sign-in, the site in the header, sheet forms (and an older document with the JSON inline) in the wizard, Activate writing the sheet's `submit-action-workflow` tab and publishing it (and the inline JSON of the document), the form block rendering the linking page as aem.page delivers it (the dev server delivers sheet tabs like AEM) with `?workflow-env=gateway` and `prod`, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
+| `npm run smoke:ew` | `hackathon/` | Chromium, the app in Experience Workspace against local stand-ins for da.live (frames the app from port 13000 and sends the SDK message), DA, admin.hlx.page and IMS: `da:seed` migrating the sheet layout to documents with the form JSON inline and removing the sheets, IMS sign-in, the site in the header, `/forms/claim` as a Document in the wizard (and a sheet form, still supported), Activate writing the inline `fd:submit` (and a sheet's `submit-action-workflow` tab), Delete clearing it, the form block rendering the inline page as aem.page delivers it with `?workflow-env=gateway` and `prod`, a submission from an aem.page origin, the unreachable and rejected screens. Option: `-- --headed` | Root `npm install` |
 | `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; the browser switched with `?workflow-env=local`; Maya's claim on the real DA form on aem.page (the sheet linked from `/forms/claim`, or an older page with the JSON inline) through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link (the switch kept), prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
 | `npm run smoke:cloud` | `hackathon/` | Chromium against the cloud deployment, nothing else on the laptop. Checks: the event source mapping on, the queue and dead-letter queue empty, `auto_claims_fnol` active, its connections on the cloud mocks, the API's CORS for the app in Experience Workspace (`{ref}--{site}--{org}.preview.da.live`) and the collector's for aem.page. The app on aem.page calls the cloud API and asks for sign-in (admin calls need IMS: not tried). Maya's claim on `/forms/claim` with no switch → the collector's Function URL → SNS → the queue → the workflow Lambda → In review; Ana's review from the cloud mock Slack → Approved; the mock email and Salesforce case; the run read from the runs table; CloudWatch errors in the five functions (Node deprecation warnings listed apart). Deletes the submissions, runs, review links and photos. Options: `--local-code`, `--keep`, `--headed`, `--checks` (only the checks, no submission) | AWS credentials for the Forms dev account (the aws CLI and the SDK), root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
@@ -3003,12 +3031,14 @@ npm run da:seed -- --site ravise5/forms-workflow --ref agentic-forms
 
 It asks for your IMS token: in a da.live tab, open the browser console and run
 `copy(adobeIMS.getAccessToken().token)`, then paste. The token is used for these calls only and
-never stored. It creates the sheets `/forms/claim.json` and `/forms/review.json` (previewed and
-published) and the pages `/forms/claim` and `/forms/review`, whose form block only links the sheet
-([layout](#authoring-workflow-forms-in-da)). Existing sheets and pages are kept; `--force`
-replaces them, e.g. older pages that hold the form JSON inline (a new sheet keeps the automation
-such a page named). The pages carry no endpoints. `--dry-run` prints the sheets and pages without
-calling anything.
+never stored. It creates the documents `/forms/claim` and `/forms/review` with the form JSON
+inline in a form block, and previews them ([layout](#authoring-workflow-forms-in-da)). Existing
+pages are kept; `--force` replaces them. A site that still has the sheet layout (sheets
+`/forms/claim.json`, `/forms/review.json`, pages linking them) migrates with
+`--force --remove-sheets`: the claim keeps the sheet's automation, the documents are published
+like the sheets were, and the sheets are unpublished, removed from preview and deleted; then run
+`npm run aws:forms -- --yes` (see [Migrating from sheets](#authoring-workflow-forms-in-da)). The
+pages carry no endpoints. `--dry-run` prints the plan and the documents without calling anything.
 
 ### 5. Open the app
 
@@ -3105,82 +3135,92 @@ documents live on the site and in DA.
 A workflow form names an automation. Everything else (steps, connections, credentials) lives in
 the workflow service. The page carries no configuration: no endpoints, no metadata.
 
-**Recommended (A): a published sheet, linked from a page.** The form is a DA sheet. The page that
-shows it holds only a form block whose content is a link to the sheet's JSON, e.g.
-`/forms/claim.json`. `npm run da:seed` creates the demo this way. The older way (B), a document
-with the adaptive form JSON inline in the form block, still works for existing content.
+**Recommended (A): a DA document with the form JSON inline.** The page holds one form block whose
+cell is the adaptive form definition as code (`<pre><code>{…}</code></pre>`), the way AEM Forms
+authors write forms in DA (Universal Editor, or by hand). `npm run da:seed` creates the demo this
+way. **(B) A DA sheet linked from a page** is supported too (the app and the form block read it,
+and Activate writes it), but this project's forms don't use it any more.
 
-| | A. Sheet linked from a page | B. Document with the form JSON inline |
-|---|---|---|
-| **Authored in** | The DA sheet editor: one row per field | Universal Editor, then pasted into a DA document's form block as code |
-| **The page** | A form block with one cell: a link to `/forms/{name}.json` | The form block holds the JSON |
-| **The automation** | Tab `submit-action-workflow`: `Id \| AutomationId` | `fd:submit: {actionName: "workflow", workflow: {automationId}}` |
-| **Review form** | `Id \| ResumeOnly` (`x`) | `workflow: {resumeOnly: true}` |
-| **Status labels** | Tab `workflow-labels`: `Step \| Label` | `statusLabels` |
-| **What FSS reads** | The sheet's `.json`: the submit row's `Action` points at the workbook, so the collector reads `?sheet=submit-action-workflow` (shared library 0002) | The form block's JSON in the page's HTML (shared library 0001) |
-| **Form features** | The boilerplate's document-based forms: fields, read-only fields, options, fieldsets, simple rules (Value and Visible expressions) | Full adaptive forms: rules, repeatable panels, custom components, rich text |
-| **Activate in the app** | Writes the `submit-action-workflow` tab, previews and publishes the sheet | Writes `fd:submit` into the inline JSON, previews the page |
-| **Demo** | `/forms/claim.json` + `/forms/claim`, `/forms/review.json` + `/forms/review` | Older seeds (before 2026-12-11) |
+**The page** `/forms/claim` (DA document `/forms/claim.html`):
 
-**The claim sheet**, `/forms/claim.json`. Tab `default`, the fields:
+```html
+<body>
+  <header></header>
+  <main>
+    <div>
+      <div class="form"><div><div><pre><code>{
+  "adaptiveform": "0.10.0",
+  "metadata": { "grammar": "json-formula-1.0.0", "version": "1.0.0" },
+  "title": "Report a car claim",
+  "action": "/forms/claim",
+  "thankYouMsg": "Thanks, we've received your claim. You can follow its progress here.",
+  "items": [
+    { "visible": true, "enabled": true, "id": "pageTitle", "name": "pageTitle", "fieldType": "plain-text",
+      "richText": true, "value": "&lt;h1&gt;Report a car claim&lt;/h1&gt;", "properties": { "colspan": "12" } },
+    { "visible": true, "enabled": true, "id": "fullName", "name": "fullName", "fieldType": "text-input",
+      "type": "string", "label": { "value": "Full name" }, "required": true, "properties": { "colspan": "12" } },
+    …
+    { "visible": true, "enabled": true, "id": "submit", "name": "submit", "fieldType": "button",
+      "buttonType": "submit", "label": { "value": "Submit claim" }, "events": { "click": "submitForm()" },
+      "properties": { "colspan": "12" } }
+  ],
+  "properties": {
+    "fd:submit": { "actionName": "workflow", "workflow": { "automationId": "auto_claims_fnol" } }
+  }
+}</code></pre></div></div></div>
+    </div>
+  </main>
+  <footer></footer>
+</body>
+```
 
-| Name | Type | Label | Placeholder | Mandatory | Accept | Value | Action |
-|---|---|---|---|---|---|---|---|
-| title | plain-text | | | | | Report a car claim | |
-| intro | plain-text | | | | | Tell us what happened … | |
-| fullName | text | Full name | | x | | | |
-| email | email | Email | | x | | | |
-| policyNumber | text | Policy number | P-88231 | x | | | |
-| incidentDate | date | Date of the incident | | x | | | |
-| description | textarea | What happened? | | x | | | |
-| photos | file | Photos of the damage | | | image/* | | |
-| submit | submit | Submit claim | | | | Thanks, we've received your claim. … | `/forms/claim.json` |
+- **`properties["fd:submit"]` names only the automation**: `{"actionName": "workflow",
+  "workflow": {"automationId": "auto_…"}}`. The review form is `{"actionName": "workflow",
+  "workflow": {"resumeOnly": true}}`: it only opens from review links. No endpoints, names or
+  secrets. (`workflow.statusLabels` would rename the tracker's steps; the demo forms don't set it,
+  so the tracker says Received, Processing, In review, Completed.)
+- **What FSS reads**: the page; the form path is the page's (`/forms/claim`), and the collector
+  reads the inline JSON from the page's HTML (shared library 0001). Automations name their form
+  by the page path too.
+- **The claim form** (`scripts/da-forms.js`): a heading, an intro, `fullName`, `email`,
+  `policyNumber`, `incidentDate`, `description` (required), `photos` (`file[]`, `image/*`), submit.
+- **The review form**: rich-text headings (*The claim*, *Photos*, *Automated findings*, *Your
+  decision*); read-only fields the workflow prefills by name (claim, customer, policy, description,
+  damage assessment, who made it, Acme Fraud Check, why it needs a review); the photos as
+  clickable links (a hidden `photoLinks` field the workflow prefills, one URL per line, and a
+  rich-text `photoGallery` whose `rules.value` turns them into links named after each file); the
+  estimate and the approved amount shown as currency (`displayFormat: "currency/USD"`); then
+  `decision` (`radio-group`), `approvedAmount`, `adjusterNotes`. The review link's token travels
+  in a hidden field the form block adds.
+- **Activate in the app** writes `fd:submit.workflow.automationId` into the inline JSON (keeping
+  it indented) and previews the page; **Delete** clears it again if it still names the deleted
+  automation. The app lists the document as **Document**, by its page path (`/forms/claim`).
 
-Tab `submit-action-workflow`:
+**Migrating from sheets** (the layout of 2026-12-11 to 12-14):
+`npm run da:seed -- --site {org}/{site} --force --remove-sheets` replaces the pages that linked
+`/forms/claim.json` and `/forms/review.json` with the inline documents (the claim keeps the
+automation the sheet's `submit-action-workflow` tab names), previews them and publishes them when
+the sheets were published. Then it removes the sheet layout: `/forms/claim.json`,
+`/forms/review.json`, `/forms/claim-sheet.json` and `/forms/claim-sheet-page` are unpublished
+(`DELETE /live`), removed from preview (`DELETE /preview`) and deleted in DA, so aem.page and
+aem.live answer 404. `--dry-run` prints the plan first, without a token. Then
+`npm run aws:forms` lists the automations whose form is a removed sheet and points them at the
+document (`/forms/claim.json` → `/forms/claim`; `--yes` applies) and drops the sheets' FSS cache
+entries.
 
-| Id | AutomationId |
-|---|---|
-| 1 | auto_claims_fnol |
-
-Tab `workflow-labels` (optional):
-
-| Step | Label |
-|---|---|
-| processing | Automated review |
-| completed | Approved |
-
-**The review sheet**, `/forms/review.json`: read-only fields the workflow prefills (`ReadOnly` =
-`x`: claim, customer, policy, description, damage assessment, estimate, who made it, Acme Fraud
-Check, why it needs a review, photo links), then `decision` (`radio-group`, `Options`
-`approve,reject,request_more_info`, `OptionNames` with the labels, mandatory), `approvedAmount`
-(number) and `adjusterNotes` (textarea). Tab `submit-action-workflow` is `Id | ResumeOnly` = `1 | x`;
-`workflow-labels` renames `completed` to "Decision recorded". Compared with the inline review form:
-
-- The headings are plain paragraphs: sheet plain-text isn't rich text.
-- The photo links are text in a read-only textarea, not links.
-- The estimate is a read-only number field, without the currency display.
-- Nothing else is lost: prefill fills rows by name, and the token travels in a hidden
-  `resumeToken` row.
-
-**The pages** `/forms/claim` and `/forms/review`: a form block whose only cell links to
-`/forms/claim.json` (or `/forms/review.json`). The block reads the sheet, then its
-`submit-action-workflow` and `workflow-labels` tabs. The form path FSS sees is the sheet's
-(`/forms/claim.json`).
-
-How these names were chosen, checked against AEM's delivery (our sheets on aem.page and the FSS
-team's DA test forms):
-- **Form tab `default`**: AEM delivers it as the form at `/forms/claim.json` (single sheet), so the
-  form block and the collector read it without `?sheet=`. With another name and more than one tab,
-  the `.json` is multi-sheet, which the form block doesn't read.
-- **Config tabs**: AEM serves `submit-action-workflow` and `workflow-labels` only on request
-  (`?sheet=`); asked for together, it returns the ones that exist. The collector asks for every
-  `submit-action-*` type.
-- **The submit row's `Action`**: any URL that isn't a SharePoint or Google spreadsheet sends the
-  collector to the workbook's own tabs. The seeds use the sheet's path.
-- **Published**: the pages work on aem.live once the sheet is published; `da:seed` and Activate
-  publish it.
-- The shared library accepts only `Id`, `AutomationId` and `ResumeOnly`, exactly one row, and an
-  automation unless `ResumeOnly`.
+**(B) A sheet linked from a page** (supported, not used here): the form is a DA sheet whose
+`default` tab lists the fields (`Name`, `Type`, `Label`, `Placeholder`, `Mandatory`, `ReadOnly`,
+`Accept`, `Options`, `OptionNames`, `Value`, `Action`), a `submit-action-workflow` tab names the
+automation (`Id | AutomationId`, or `Id | ResumeOnly` = `1 | x` for a review form) and an optional
+`workflow-labels` tab renames the tracker's steps (`Step | Label`). The page holds a form block
+whose only cell links to the sheet's `.json`; the form path FSS sees is the sheet's. Activate
+writes the `submit-action-workflow` tab, previews and publishes the sheet.
+- AEM delivers the `default` tab as the form at `/forms/x.json`; the config tabs only on request
+  (`?sheet=`). The submit row's `Action` (any URL that isn't a SharePoint or Google spreadsheet)
+  sends the collector to the workbook's own tabs. The shared library accepts only `Id`,
+  `AutomationId` and `ResumeOnly`, exactly one row, and an automation unless `ResumeOnly`.
+- Compared with the inline form, a sheet can't show rich-text headings, links or currency:
+  sheet plain-text isn't rich text, and the document-based form engine has no display formats.
 
 **Which endpoints a form uses** ([details](#form-block-workflow-submit-status-tracker-resume)): the
 defaults (the project's cloud deployment while `WORKFLOW_CLOUD` is set in
@@ -3204,10 +3244,9 @@ SNS, SQS, DynamoDB, S3, Secrets Manager and Bedrock in the Forms dev account. No
 3. **The shared library in Verdaccio**: `1.7.0-workflow.2` published once to the local registry
    ([steps 1 and 2](#local-end-to-end-with-verdaccio-per-create-submission-processor)). `local:aws`
    installs it into the collector and the workflow service when they don't have it.
-4. **The DA forms**: the sheets `/forms/claim.json` and `/forms/review.json` and the pages that
-   link them (`npm run da:seed -- --site ravise5/forms-workflow`; with `--force` once to replace
-   older pages that hold the form JSON inline). The branch aem.page serves (`agentic-forms`) has
-   the form block's sheet support and the `?workflow-env` switch.
+4. **The DA forms**: the documents `/forms/claim` and `/forms/review` with the form JSON inline
+   (`npm run da:seed -- --site ravise5/forms-workflow`). The branch aem.page serves
+   (`agentic-forms`) has the form block's workflow submit and the `?workflow-env` switch.
 
 ### Steps
 
@@ -3321,7 +3360,7 @@ Options:
 - IMS sign-in from the real da.live against the local API. The API checks your token with IMS;
   tests use stand-ins.
 - Chrome's local network access prompt on aem.page. The test browser turns it off.
-- `da:seed` in your DA (it needs your token), and the review sheet on aem.page.
+- `da:seed` in your DA (it needs your token), and the review form on aem.page.
 - The Platform › Gateway switch inside the real da.live frame.
 - Generate in the app's UI on the local API. It was checked over the API with Bedrock and in the
   UI against the laptop gateway.

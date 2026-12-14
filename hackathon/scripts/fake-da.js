@@ -75,12 +75,14 @@ async function readUpload(req) {
  * @param {number} options.port
  * @param {number} options.appPort - Where the dev server serves the app (EW_APP_PORT)
  * @param {Object<string, {email, name}>} options.users - by token
- * @returns {Promise<{server, documents: Map, previews: Array, published: Array, url: string}>}
+ * @returns {Promise<{server, documents: Map, previews: Array, published: Array, removed: Array,
+ *   url: string}>} removed: DELETE calls on sources, previews and live
  */
 export async function startFakeDa({ port, appPort, users }) {
   const documents = new Map();
   const previews = [];
   const published = [];
+  const removed = [];
   const userOf = (req) => users[(req.headers.authorization || '').replace(/^Bearer /, '')];
   const cors = {
     'access-control-allow-origin': '*',
@@ -131,6 +133,17 @@ export async function startFakeDa({ port, appPort, users }) {
         documents.set(path, { text, type, lastModified: Date.now() });
         return send(res, existed ? 200 : 201, { source: { contentUrl: `https://content.da.live${path}` } });
       }
+      if (req.method === 'DELETE') {
+        removed.push({ kind: 'source', path });
+        return send(res, documents.delete(path) ? 204 : 404, '');
+      }
+    }
+    // admin.hlx.page: /{action}/{org}/{site}/{ref}/{path}
+    const live = (adminPath) => published.some((p) => p.path === adminPath) && !removed.some((r) => r.kind === 'live' && r.path === adminPath);
+    if (kind === 'status' && req.method === 'GET') return send(res, 200, { live: { status: live(path) ? 200 : 404 } });
+    if ((kind === 'preview' || kind === 'live') && req.method === 'DELETE') {
+      removed.push({ kind, path });
+      return send(res, 204, '');
     }
     if ((kind === 'preview' || kind === 'live') && req.method === 'POST') {
       const contentSource = req.headers['x-content-source-authorization'] === req.headers.authorization;
@@ -141,6 +154,6 @@ export async function startFakeDa({ port, appPort, users }) {
   });
   await new Promise((resolve) => { server.listen(port, '127.0.0.1', resolve); });
   return {
-    server, documents, previews, published, url: `http://localhost:${port}`,
+    server, documents, previews, published, removed, url: `http://localhost:${port}`,
   };
 }
