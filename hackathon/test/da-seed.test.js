@@ -62,7 +62,7 @@ test('creates the forms as documents with the form JSON inline, in the shape DA 
 
   const claim = readDefinition(puts[0].text);
   assert.deepEqual(Object.keys(claim), ['adaptiveform', 'metadata', 'title', 'action', 'thankYouMsg', 'items', 'properties']);
-  assert.deepEqual(claim.properties, { 'fd:submit': { actionName: 'workflow', workflow: { automationId: 'auto_claims_fnol' } } });
+  assert.deepEqual(claim.properties, { 'fd:submit': { actionName: 'workflow', workflow: { automationId: 'auto_claims_fnol', statusLabels: { processing: 'Automated review', completed: 'Approved' } } } });
   assert.deepEqual(claim.items.filter((i) => i.type).map((i) => i.name), ['fullName', 'email', 'policyNumber', 'incidentDate', 'description', 'photos']);
   assert.deepEqual(claim.items.at(-1), {
     visible: true, enabled: true, id: 'submit', name: 'submit', fieldType: 'button', buttonType: 'submit', label: { value: 'Submit claim' }, events: { click: 'submitForm()' }, properties: { colspan: '12' },
@@ -72,7 +72,7 @@ test('creates the forms as documents with the form JSON inline, in the shape DA 
 
   // the review form: what the sheet couldn't express
   const review = readDefinition(puts[1].text);
-  assert.deepEqual(review.properties, { 'fd:submit': { actionName: 'workflow', workflow: { resumeOnly: true } } });
+  assert.deepEqual(review.properties, { 'fd:submit': { actionName: 'workflow', workflow: { resumeOnly: true, statusLabels: { completed: 'Decision recorded' } } } });
   const by = (name) => review.items.find((i) => i.name === name);
   assert.deepEqual(review.items.filter((i) => i.richText).map((i) => i.value), ['<h1>Claim review</h1>', '<h2>The claim</h2>', '<h2>Photos</h2>', '<p>No photos were added.</p>', '<h2>Automated findings</h2>', '<h2>Your decision</h2>']);
   assert.deepEqual([by('photoLinks').visible, by('photoGallery').rules.value], [false, PHOTO_LINKS_RULE]);
@@ -96,7 +96,7 @@ test('migrates the sheet layout with --force: keeps the sheet\'s automation, pub
   assert.deepEqual(documents.map((d) => [d.path, d.migrated, d.published, d.automationId]), [
     ['/forms/claim', true, true, 'auto_bound_by_app'], ['/forms/review', true, true, null],
   ]);
-  assert.deepEqual(readDefinition(da.documents['/forms/claim.html']).properties['fd:submit'].workflow, { automationId: 'auto_bound_by_app' });
+  assert.equal(readDefinition(da.documents['/forms/claim.html']).properties['fd:submit'].workflow.automationId, 'auto_bound_by_app');
   assert.equal(readFormLink(da.documents['/forms/claim.html']), null);
   assert.deepEqual(removed.map((r) => [r.path, r.inDa, r.unpublished, r.unpreviewed, r.deleted, r.error]), [
     ['/forms/claim.json', true, true, true, true, undefined],

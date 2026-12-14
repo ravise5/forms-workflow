@@ -1794,9 +1794,10 @@ LLM](#enabling-a-real-llm).
 - **`da:seed`** creates `/forms/claim` and `/forms/review` as DA documents with the adaptive form
   JSON inline in a form block (`<pre><code>`), in the shape AEM Forms authors use in DA
   (`adaptiveform`, `metadata`, `title`, `action`, `thankYouMsg`, `items`, `properties`; indented).
-  `fd:submit` names only the automation: claim `{"actionName": "workflow", "workflow":
-  {"automationId": …}}`, review `{"workflow": {"resumeOnly": true}}`. Definitions in
-  `scripts/da-forms.js`.
+  `fd:submit` names the automation and the tracker's wording: claim `{"actionName": "workflow",
+  "workflow": {"automationId": …, "statusLabels": {"processing": "Automated review", "completed":
+  "Approved"}}}`, review `{"workflow": {"resumeOnly": true, "statusLabels": {"completed":
+  "Decision recorded"}}}`. Definitions in `scripts/da-forms.js`.
 - The review form gets back what the sheet couldn't show: rich-text headings, the photos as links
   (a `rules.value` on a rich-text field builds them from the prefilled `photoLinks`), and currency
   (`displayFormat: "currency/USD"`).
@@ -1814,8 +1815,8 @@ LLM](#enabling-a-real-llm).
 - **Smokes**: `smoke:ew` migrates a stand-in of the sheet layout and checks the removal, Activate
   and Delete on the inline document, a sheet form, and the inline page rendering; `smoke:cloud`
   and `smoke:local-aws` expect the inline forms (headings, the photo as a link, the estimate as
-  currency). `smoke:cloud` first checks that `/forms/claim` names `auto_claims_fnol`, so it never
-  submits to another automation on that form.
+  currency) and the tracker's wording. `smoke:cloud` first checks that `/forms/claim` names
+  `auto_claims_fnol`, so it never submits to another automation on that form.
 
 ### Delete an automation (checkpoint, 2026-12-14)
 
@@ -3165,7 +3166,13 @@ and Activate writes it), but this project's forms don't use it any more.
       "properties": { "colspan": "12" } }
   ],
   "properties": {
-    "fd:submit": { "actionName": "workflow", "workflow": { "automationId": "auto_claims_fnol" } }
+    "fd:submit": {
+      "actionName": "workflow",
+      "workflow": {
+        "automationId": "auto_claims_fnol",
+        "statusLabels": { "processing": "Automated review", "completed": "Approved" }
+      }
+    }
   }
 }</code></pre></div></div></div>
     </div>
@@ -3174,11 +3181,13 @@ and Activate writes it), but this project's forms don't use it any more.
 </body>
 ```
 
-- **`properties["fd:submit"]` names only the automation**: `{"actionName": "workflow",
-  "workflow": {"automationId": "auto_…"}}`. The review form is `{"actionName": "workflow",
-  "workflow": {"resumeOnly": true}}`: it only opens from review links. No endpoints, names or
-  secrets. (`workflow.statusLabels` would rename the tracker's steps; the demo forms don't set it,
-  so the tracker says Received, Processing, In review, Completed.)
+- **`properties["fd:submit"]`** names the automation and, optionally, the tracker's wording:
+  `{"actionName": "workflow", "workflow": {"automationId": "auto_…", "statusLabels":
+  {"processing": "Automated review", "completed": "Approved"}}}`. The review form is
+  `{"actionName": "workflow", "workflow": {"resumeOnly": true, "statusLabels": {"completed":
+  "Decision recorded"}}}`: it only opens from review links. No endpoints, automation names or
+  secrets. Without `statusLabels` the tracker says Received, Processing, In review, Completed.
+  Activate changes only `automationId`; Delete removes only `automationId`.
 - **What FSS reads**: the page; the form path is the page's (`/forms/claim`), and the collector
   reads the inline JSON from the page's HTML (shared library 0001). Automations name their form
   by the page path too.

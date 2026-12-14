@@ -366,8 +366,8 @@ export function plan({ org, site, removeSheets = false }) {
   const lines = [`In DA ${org}/${site}:`];
   DA_DOCUMENTS.forEach(({ name, path }) => {
     lines.push(`  write ${path}.html: a form block with the form JSON inline${name === 'claim'
-      ? ' (fd:submit automationId: the one in /forms/claim.json\'s submit-action-workflow tab, else the current page\'s, else auto_claims_fnol)'
-      : ' (fd:submit: resumeOnly)'}`);
+      ? ' (fd:submit automationId: the one in /forms/claim.json\'s submit-action-workflow tab, else the current page\'s, else auto_claims_fnol; statusLabels "Automated review", "Approved")'
+      : ' (fd:submit: resumeOnly; statusLabels "Decision recorded")'}`);
     lines.push(`    only if it doesn't exist, or with --force; then preview ${path}, and publish it if ${path}.json or ${path} is published`);
   });
   if (removeSheets) {

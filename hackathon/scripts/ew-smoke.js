@@ -85,7 +85,7 @@ async function seedForms(da) {
   ]);
   assert.equal(documents[0].url, `https://agentic-forms--${SITE}--${ORG}.aem.page/forms/claim`);
   const claim = readDefinition(doc('/forms/claim.html'));
-  assert.deepEqual(claim.properties['fd:submit'], { actionName: 'workflow', workflow: { automationId: 'auto_claims_fnol' } });
+  assert.deepEqual(claim.properties['fd:submit'], { actionName: 'workflow', workflow: { automationId: 'auto_claims_fnol', statusLabels: { processing: 'Automated review', completed: 'Approved' } } });
   assert.equal(readFormLink(doc('/forms/claim.html')), null, 'no link to a sheet');
   assert.deepEqual(removed.map((r) => [r.path, r.unpublished, r.unpreviewed, r.deleted]), [
     ['/forms/claim.json', true, true, true], ['/forms/review.json', true, true, true],
@@ -154,7 +154,7 @@ async function activate(frame, da) {
   assert.match(await frame.locator('[data-state="activated"]').textContent(), /Saved in DA and previewed/);
   assert.equal(await frame.locator('[data-state="activated"] a:has-text("Open the form")').getAttribute('href'), `https://agentic-forms--${SITE}--${ORG}.aem.page/forms/claim`);
   const { text } = da.documents.get(`/${ORG}/${SITE}/forms/claim.html`);
-  assert.deepEqual(readDefinition(text).properties['fd:submit'], { actionName: 'workflow', workflow: { automationId } });
+  assert.deepEqual(readDefinition(text).properties['fd:submit'], { actionName: 'workflow', workflow: { automationId, statusLabels: { processing: 'Automated review', completed: 'Approved' } } }, 'Activate keeps the status labels');
   assert.match(text, /<pre><code>\{\n {2}"adaptiveform"/, 'the JSON stays indented');
   assert.deepEqual(da.previews.at(-1), { path: `/${ORG}/${SITE}/main/forms/claim`, contentSource: true });
   log(`activated: /forms/claim's inline fd:submit names ${automationId}; the page was previewed`);
@@ -191,7 +191,7 @@ async function deleteClears(frame, da, automationId) {
   await frame.locator('[data-confirm="delete"]').click();
   await frame.locator(row).waitFor({ state: 'detached' });
   await frame.locator('.fa-toast:has-text("/forms/claim no longer points at it: saved in DA and previewed")').waitFor();
-  assert.deepEqual(readDefinition(da.documents.get(`/${ORG}/${SITE}/forms/claim.html`).text).properties['fd:submit'], { actionName: 'workflow', workflow: {} });
+  assert.deepEqual(readDefinition(da.documents.get(`/${ORG}/${SITE}/forms/claim.html`).text).properties['fd:submit'], { actionName: 'workflow', workflow: { statusLabels: { processing: 'Automated review', completed: 'Approved' } } }, 'only the automation goes');
   log('deleting the paused automation cleared /forms/claim\'s inline automationId (saved in DA, previewed)');
 }
 

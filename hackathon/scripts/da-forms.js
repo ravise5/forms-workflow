@@ -2,9 +2,16 @@
  * The demo forms as DA authors write them: an adaptive form definition inline in a document's
  * form block (`<pre><code>{JSON}</code></pre>`), in the shape of the AEM Forms examples in DA
  * (adaptiveform, metadata, title, action, thankYouMsg, items, properties). The submit
- * configuration is `properties["fd:submit"]` and names only the automation (or, for the review
- * form, that it's opened from review links). Same field names as demo/forms/{claim,review}.json.
+ * configuration is `properties["fd:submit"]`: the automation (or, for the review form, that it's
+ * opened from review links) and the status tracker's step names. Same field names as
+ * demo/forms/{claim,review}.json.
  */
+
+/** The status tracker's wording: the demo story's ("Automated review", "Approved"). */
+export const STATUS_LABELS = {
+  claim: { processing: 'Automated review', completed: 'Approved' },
+  review: { completed: 'Decision recorded' },
+};
 
 const base = (name, fieldType, extra = {}) => ({
   visible: true,
@@ -46,7 +53,7 @@ export function claimForm({ automationId = 'auto_claims_fnol' } = {}) {
     title: 'Report a car claim',
     action: '/forms/claim',
     thankYouMsg: 'Thanks, we\'ve received your claim. You can follow its progress here.',
-    workflow: { automationId },
+    workflow: { automationId, statusLabels: STATUS_LABELS.claim },
     items: [
       heading('pageTitle', '<h1>Report a car claim</h1>'),
       text('intro', 'Tell us what happened and add photos of the damage. We\'ll assess it and keep you updated on this page.'),
@@ -67,7 +74,7 @@ export function reviewForm() {
     title: 'Claim review',
     action: '/forms/review',
     thankYouMsg: 'Thanks, your decision was sent to the workflow.',
-    workflow: { resumeOnly: true },
+    workflow: { resumeOnly: true, statusLabels: STATUS_LABELS.review },
     items: [
       heading('pageTitle', '<h1>Claim review</h1>'),
       text('intro', 'The workflow prefilled this form with the claim and the automated findings. "Assessment made by" says whether an AI model or a rule-based estimator produced the estimate. Check them, adjust the amount if needed and record your decision.'),

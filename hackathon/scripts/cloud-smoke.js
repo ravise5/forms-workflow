@@ -202,6 +202,8 @@ async function main() {
     await maya.waitForSelector('.workflow-status');
     log(`Maya: submitted the DA form (/forms/claim, the form JSON inline) to the collector's Function URL; SNS message ${claimId}`);
     await maya.waitForSelector('.workflow-status[data-status="IN_REVIEW"]', LONG);
+    // the claim form's fd:submit.workflow.statusLabels
+    assert.deepEqual(await maya.$$eval('.workflow-status-label', (l) => l.map((x) => x.textContent)), ['Received', 'Automated review', 'In review', 'Approved']);
     log(`Maya: "${await maya.textContent('.workflow-status-message')}" (${Math.round((Date.now() - submittedAt) / 1000)} s)`);
 
     const { slack } = await (await fetch(`${CLOUD_MOCKS.mocks}/api/messages`)).json();
@@ -230,6 +232,7 @@ async function main() {
     assert.equal(reviewAnswer.status(), 201);
     ids.push((await reviewAnswer.allHeaders())['x-message-id']);
     await ana.waitForSelector('.workflow-status[data-status="COMPLETED"]', LONG);
+    assert.equal(await ana.$eval('.workflow-status-step:last-child .workflow-status-label', (x) => x.textContent), 'Decision recorded');
     log(`Ana: the review form (JSON inline) was prefilled (estimate ${estimate}, the photo as a link); her approval went through the collector: "${await ana.textContent('.workflow-status-message')}"`);
     await maya.waitForSelector('.workflow-status[data-status="COMPLETED"]', LONG);
     log(`Maya: "${await maya.textContent('.workflow-status-message')}"`);
