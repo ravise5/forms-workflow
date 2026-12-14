@@ -122,7 +122,7 @@ or copy them in and change the import of `../../../gateway/handler.js`.
 
 ## Deployed (Forms dev account, 2026-12-11)
 
-`vega--forms-workflow-api`, alias `0_1_0` (version 6), role `vega-service-role-forms-workflow-api`,
+`vega--forms-workflow-api`, alias `0_1_0` (version 7), role `vega-service-role-forms-workflow-api`,
 Node 22, 1024 MB, 120 s, log group retention 14 days. Function URL on the alias (auth `NONE`,
 buffered, no URL-level CORS):
 
