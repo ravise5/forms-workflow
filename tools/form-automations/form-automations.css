@@ -4582,3 +4582,41 @@ button.fa-stepper-item:hover {
 .fa-connect-with-label {
     font-weight: 600;
 }
+
+/* step inputs: a form field or output from a list, a typed value, or a template (Advanced) */
+.fa-kv li.fa-map-row {
+    align-items: flex-start;
+}
+
+.fa-map-name {
+    padding-top: 7px;
+}
+
+.fa-map-value,
+.fa-map-template {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.fa-map-select,
+.fa-map-input {
+    width: 100%;
+    padding: 5px 8px;
+    border: 1px solid #b3b3b3;
+    border-radius: 4px;
+    font: inherit;
+    background: #fff;
+}
+
+.fa-main .fa-kv li.fa-input-missing select {
+    border-color: var(--fa-negative);
+}
+
+.fa-values-where {
+    margin: 2px 0 8px;
+    color: var(--fa-text);
+    font-weight: 600;
+}

@@ -6,6 +6,7 @@ import {
 } from '../dom.js';
 import { connectInPlace } from './connections.js';
 import { icon, runOverlay } from './diagram.js';
+import { actionParams, autoMapStep } from './input-mapping.js';
 import {
   createProgress, nextFrame, runFraction, runWithProgress,
 } from './progress.js';
@@ -582,8 +583,16 @@ async function review(view) {
       connectionId: connection.id,
       form: { path: form.path, title: form.title, fields: form.fields },
     });
-    editor.apply(() => result.definition, { structural: true, select: result.stepId });
-    app.toast(`${result.summary}.`);
+    // the gateway maps inputs of the same name; the obvious rest come from the form (to → Email)
+    const bound = locate(result.definition, result.stepId)?.step;
+    const { definition, mapped } = result.type === 'call_action'
+      ? autoMapStep(result.definition, result.stepId, {
+        params: actionParams(connections, bound), formFields: form.fields, connections,
+      })
+      : { definition: result.definition, mapped: {} };
+    editor.apply(() => definition, { structural: true, select: result.stepId });
+    const matched = Object.entries(mapped).map(([name, label]) => `${name} → ${label}`);
+    app.toast(`${result.summary}.${matched.length ? ` From the form: ${matched.join(', ')}.` : ''}`);
   };
   /** Connect a waiting step: with a matching connection at once, else the Add connection form. */
   const connect = async (step) => {

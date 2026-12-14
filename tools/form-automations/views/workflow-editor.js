@@ -8,6 +8,7 @@ import {
   badge, button, h, jsonBlock, openOverlay, openPopover, setContent,
 } from '../dom.js';
 import { createDiagram, humanize, readable } from './diagram.js';
+import { actionParams, autoMapStep } from './input-mapping.js';
 import { runWithProgress } from './progress.js';
 import { renderInsertMenu, renderStepEditor } from './step-editor.js';
 import {
@@ -150,6 +151,7 @@ export function createWorkflowEditor({
   const ctx = {
     get definition() { return state.definition; },
     connections,
+    formFields: form?.fields || null,
     renderConnect,
     llm,
     ruleTasks: app.session.assess?.ruleTasks,
@@ -169,7 +171,14 @@ export function createWorkflowEditor({
           connections, reviewFormUrl: state.reviewFormUrl, before: target[index]?.id,
         });
         inserting = null;
-        apply((def) => insertStep(def, list, index, step), {
+        // a REST action's obvious inputs come from the form (to → Email)
+        apply((def) => {
+          const next = insertStep(def, list, index, step);
+          if (step.type !== 'call_action') return next;
+          return autoMapStep(next, step.id, {
+            params: actionParams(connections, step), formFields: form?.fields, connections,
+          }).definition;
+        }, {
           structural: true, select: step.id,
         });
       });

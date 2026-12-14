@@ -1183,9 +1183,12 @@ no AI is involved.
     value, so an email never goes to the docs' sample address by accident.
   - Credential-like fields are never listed, and credential-like parameters never keep an
     example.
-- **Steps list them as inputs**: a `call_action` step's panel (in the wizard and the step editor)
-  lists the action's parameters, each with its sample as a hint. Type a fixed value or pick a form
-  field or an earlier step's output (`{{ input.email }}`). While a required one is empty, the
+- **Where the mapping happens**: under the values, *"You'll map these to form fields in each
+  automation that uses this action."* The import itself never maps anything to a form.
+- **Steps map them to form fields** ([Step inputs](#step-inputs-form-fields-from-a-list)): a
+  `call_action` step's panel starts with its **Inputs**, one dropdown each: the form's fields by
+  label (*Email*, *Full name*), earlier steps' outputs, the submission (*Submission ID*, *Run
+  number*), **Type a value…** or **Advanced: template…**. While a required one is empty, the
   wizard's bar says *“Email the claimant” needs values for html* with **Fill in**, which opens the
   step.
 - **Live request preview**: the request line, headers and body with `{{parameters}}` in place,
@@ -1215,6 +1218,39 @@ same way with their sandbox cURL and your token, and then **Test** sends a real 
 Mailtrap sandbox.
 
 **Try it**: [Act 1, any REST API from one cURL command](#demo-walkthrough).
+
+
+### Step inputs: form fields from a list
+
+A REST action step's parameters are set at the top of its panel, above its name and connector, one
+row per input (an agent's **Input**, under **More settings**, uses the same rows):
+
+- **A dropdown**, grouped:
+  - **Form fields**, by the form's labels (*Email*, *Full name*, *Policy number*). A field the
+    workflow doesn't take yet is added to its inputs (and to the Trigger's mapping) when picked.
+  - **Earlier steps**: outputs of the steps before this one (*Damage assessment: estimate*).
+  - **This submission**: *Submission ID*, *Run number*.
+  - **Type a value…**: a fixed value, typed as the parameter's type (`42` stays a number).
+  - **Advanced: template…**: the template text, e.g. `Claim #{{ run.number }} received` or
+    `{{ input.fullName | default: 'there' }}`, or JSON for lists and objects.
+- **Round trip, no loss**: `{{ input.email }}` (with any spacing) shows as *Email*; a value the
+  list can't express (text around a value, filters, unknown paths, JSON) opens under Advanced,
+  unchanged. Switching a row never changes the others.
+- **Auto-map when an action is bound** (picking the connector or action, inserting a REST action,
+  connecting a placeholder): an empty input gets a form field only when exactly one field
+  obviously matches by name. `to`, `cc`, `recipient` or anything with *email* → the email field (a
+  `to` whose sample is a phone number → the phone field); `name` → *Full name*; `firstName`,
+  `lastName`; otherwise a field of the same name (`policy_number` → *Policy number*). Checkboxes
+  and file fields aren't candidates, values already set are never changed, and two matches leave
+  the input empty. Connecting a placeholder says what was matched (*From the form: to → Email*);
+  the bar's *needs values for…* with **Fill in** covers the rest.
+- A step name the app made (*create email in Resend*) follows the connector and action; a name you
+  wrote stays.
+
+**Code**: `views/input-mapping.js` (`inputChoices`, `readInput`, `fixedValue`, `withFieldInput`,
+`autoMatches`, `autoMapStep`), `views/step-editor.js` (`mappingRow`), `views/workflow-editor.js`
+(inserting), `views/wizard.js` (connecting a placeholder). Tests:
+`../test/unit/form-automations-input-mapping.test.js`, `scripts/browser-smoke.js`.
 
 ### Placeholders for services that aren't connected
 
@@ -1722,6 +1758,22 @@ workflow**, the chip on *Damage assessment* in the diagram, the step details in 
 LLM](#enabling-a-real-llm).
 
 ## Changelog
+
+### Step inputs: form fields from a list (checkpoint, 2026-12-14)
+
+- A step's **Inputs** come first in its panel, one dropdown per input: the form's fields by label,
+  earlier steps' outputs, the submission, **Type a value…**, or **Advanced: template…** (the only
+  place template syntax shows). `{{ input.email }}` round-trips to *Email*; anything else stays a
+  template, unchanged. Used by REST action steps and agent inputs.
+- **Auto-map** when an action is bound: an empty input gets the one form field that obviously
+  matches by name (`to` → *Email*, `name` → *Full name*); values are never overwritten; two
+  matches leave it empty.
+- After a cURL import or a manual REST connector: *"You'll map these to form fields in each
+  automation that uses this action."* under **Values in the request**.
+- An app-made step name follows a new connector or action (*create email in Resend*).
+- Frontend only. `views/input-mapping.js` (new), `views/step-editor.js`, `views/workflow-editor.js`,
+  `views/wizard.js`, `views/rest-connector.js`, CSS. Tests:
+  `../test/unit/form-automations-input-mapping.test.js`, `smoke:browser`.
 
 ### Runs by outcome (checkpoint, 2026-12-14)
 
@@ -2493,7 +2545,7 @@ longer validate.
 | `npm run smoke:local-aws` | `hackathon/` | Chromium on the Forms dev account, against a running `npm run local:aws -- --seed`: the app on the local workflow API; Generate, Test and Activate over the API; the browser switched with `?workflow-env=local`; Maya's claim on the real DA form on aem.page (the sheet linked from `/forms/claim`, or an older page with the JSON inline) through the local edge, collector, SNS, the queue and the workflow service; Ana's review from the mock Slack link (the switch kept), prefilled from the API; Approved; the run in Runs. Deletes what it created. Options: `--local-code`, `--keep`, `--headed` | AWS credentials for the Forms dev account, `local:aws` running, root `npm install` |
 | `npm run smoke:cloud` | `hackathon/` | Chromium against the cloud deployment, nothing else on the laptop. Checks: the event source mapping on, the queue and dead-letter queue empty, `auto_claims_fnol` active, its connections on the cloud mocks, the API's CORS for the app in Experience Workspace (`{ref}--{site}--{org}.preview.da.live`) and the collector's for aem.page. The app on aem.page calls the cloud API and asks for sign-in (admin calls need IMS: not tried). Maya's claim on `/forms/claim` with no switch → the collector's Function URL → SNS → the queue → the workflow Lambda → In review; Ana's review from the cloud mock Slack → Approved; the mock email and Salesforce case; the run read from the runs table; CloudWatch errors in the five functions (Node deprecation warnings listed apart). Deletes the submissions, runs, review links and photos. Options: `--local-code`, `--keep`, `--headed`, `--checks` (only the checks, no submission) | AWS credentials for the Forms dev account (the aws CLI and the SDK), root `npm install` |
 | `npm run lint` | `hackathon/` | ESLint (repository rules, Node environment) on `hackathon/`, packages and Lambdas included (not their `node_modules/` or `vendor/`, see `.eslintignore`) | Root `npm install` |
-| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) the cURL values list (`test/unit/form-automations-curl-params.test.js`), the list's runs by outcome (`test/unit/form-automations-run-stats.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
+| `npm run test:unit` | repository root | Mocha: the form block (`test/unit/workflow.test.js`, adaptive and DA sheet forms), the app's edit operations, layout and run overlay (`test/unit/form-automations-editor.test.js`) the cURL values list (`test/unit/form-automations-curl-params.test.js`), the list's runs by outcome (`test/unit/form-automations-run-stats.test.js`), step inputs from form fields (`test/unit/form-automations-input-mapping.test.js`), the progress panel's easing and NDJSON reading (`test/unit/form-automations-progress.test.js`) and the Experience Workspace helpers (`test/unit/form-automations-ew.test.js`: gateway URL rules, forms as DA documents and sheets), plus the rest of the boilerplate | Root `npm install` |
 | `npm run lint` | repository root | ESLint for the site code, including the app's JavaScript; Stylelint for `blocks/` and `styles/` | Root `npm install` |
 | `npx stylelint "tools/form-automations/*.css"` | repository root | Stylelint for the app's CSS | Root `npm install` |
 
@@ -2774,9 +2826,10 @@ Resend sends real email. Without a verified domain it sends from `onboarding@res
      drawer.
 4. Use it: **Automations › Report a car claim › Edit workflow**. Click each customer email step
    (auto-approved, approved, rejected, more information) and set **Connection** to Resend, action
-   `create_email`. Its **Inputs** list `to`, `subject` and `html`: map `to` to `{{ input.email }}`
-   and write the subject and content (form fields and earlier outputs work, e.g.
-   `Claim #{{ run.number }} received`). The bar says which step still needs values. **Save**, then
+   `create_email`. Its **Inputs**, at the top of the panel, list `to`, `subject` and `html`: `to` is
+   already *Email* (matched by name; otherwise pick **Email** from its dropdown). For the subject
+   and content pick **Type a value…** and type them, or **Advanced: template…** for
+   `Claim #{{ run.number }} received`. The bar says which step still needs values. **Save**, then
    **Activate**. Or, with the LLM, **Refine**: *Send the customer emails with Resend*.
 5. Submit a claim with your address: the email arrives from `onboarding@resend.dev`.
 

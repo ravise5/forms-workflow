@@ -277,7 +277,8 @@ export function actionEditor(app, connection, {
           h('h4', { class: 'fa-values-title' }, 'Values in the request'),
           h('span', { class: 'fa-muted' }, `${filled} filled in per automation, ${rows.length - filled} fixed`),
         ),
-        h('p', { class: 'fa-help' }, 'Filled in per automation: each workflow step that uses this action gives a value, a form field such as {{ input.email }} or a fixed one; the sample is kept for tests. Fixed: the same in every request.'),
+        h('p', { class: 'fa-help' }, 'Filled in per automation: each workflow step that uses this action gives a value; the sample is kept for tests. Fixed: the same in every request.'),
+        filled ? h('p', { class: 'fa-values-where', dataset: { hint: 'map-in-automation' } }, 'You\'ll map these to form fields in each automation that uses this action.') : null,
         h('table', { class: 'fa-table fa-values-table' }, h('thead', {}, h('tr', {}, h('th', {}, 'Value'), h('th', {}, 'Sample'), h('th', {}, 'In each request'))), h('tbody', {}, rows.map((row) => {
           const mode = row.param ? 'param' : 'fixed';
           const canFix = !row.param || row.value !== undefined;

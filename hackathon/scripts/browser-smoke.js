@@ -209,7 +209,9 @@ async function actOne(browser, env, errors) {
   const noteNode = '[data-diagram="edit"] [data-step-id="acme_policy_admin"]';
   await raj.waitForSelector(`${noteNode}[data-step-type="call_action"]`);
   assert.match(await raj.textContent(noteNode), /REST action.*no AI.*POST \/claims\/\{\{claimId\}\}\/notes/s);
-  assert.equal(await raj.inputValue('[data-editing="acme_policy_admin"] [data-path="input.claimId"]'), '{{ submission.submissionId }}');
+  // inputs first in the panel, as choices: {{ submission.submissionId }} is "Submission ID"
+  assert.equal(await raj.inputValue('[data-editing="acme_policy_admin"] [data-panel="step-inputs"] select[data-map="claimId"]'), 'path:submission.submissionId');
+  assert.deepEqual(await raj.$eval('[data-editing="acme_policy_admin"]', (body) => [...body.querySelectorAll('[data-panel="step-inputs"], [data-path="name"]')].map((e) => e.tagName)), ['FIELDSET', 'INPUT'], 'the inputs come before the name');
   await raj.waitForSelector('.fa-wz-bar[data-status="ready"]');
   assert.match(await raj.textContent('.fa-wz-bar'), /✓ Ready to test/);
   await capture(raj, '1d-bound');
@@ -404,6 +406,7 @@ async function importFromCurl(raj, env) {
     ['from', 'fixed', 'Acme <onboarding@resend.dev>'], ['to[0]', 'param', 'delivered@resend.dev'], ['subject', 'param', 'hello world'], ['html', 'param', '<p>it works!</p>'],
   ]);
   assert.doesNotMatch(await raj.textContent(form), /neither JSON nor form fields/);
+  assert.equal(await raj.textContent(`${form} [data-hint="map-in-automation"]`), 'You\'ll map these to form fields in each automation that uses this action.');
   await capture(raj, '5-curl-resend');
   await raj.click(`${form} button:text-is("Start again")`);
   log('Connections: Resend\'s own sample ($\'…\' quoting) is read; to, subject and html are filled in per automation, from stays fixed');

@@ -8,6 +8,9 @@ import {
   assessLabel, DEFAULT_RULE_TASKS, humanize, icon, TYPE_INFO,
 } from './diagram.js';
 import {
+  actionParams, autoMapStep, choiceValue, fixedValue, inputChoices, readInput, withFieldInput,
+} from './input-mapping.js';
+import {
   availablePaths, canMove, countSteps, escalationTarget, formatValue, getPath, locate, moveStep,
   parseValue, removeStep, reviewsAfter, setPath, STEP_TYPE_OPTIONS, updateStep,
 } from './workflow-edit.js';
@@ -96,6 +99,108 @@ function selectField(ctx, step, path, label, options, help) {
   );
   control.addEventListener('change', () => edit(ctx, step.id, path, control.value));
   return field(label, control, help);
+}
+
+const isEmpty = (value) => [undefined, null, ''].includes(value);
+const sampleText = (example) => (typeof example === 'string' ? example : JSON.stringify(example));
+
+/**
+ * One input of a step: a form field (by label), an earlier step's output or a submission value
+ * from a list, a typed value, or a template under "Advanced". It re-renders itself only, so
+ * typing keeps the focus.
+ * @param {Object} param - {name, type, required, default, example, description}
+ * @param {Object} [options] - {multiline, after: an element at the end of the row}
+ */
+function mappingRow(ctx, step, path, param, { multiline = false, after = null } = {}) {
+  let row;
+  const current = () => locate(ctx.definition, step.id)?.step || step;
+  const set = (value) => edit(ctx, step.id, path, value);
+  const render = (forced) => {
+    const value = getPath(current(), path);
+    const choices = inputChoices(ctx.definition, step.id, {
+      formFields: ctx.formFields, connections: ctx.connections,
+    });
+    const read = readInput(value, choices, param);
+    const mode = forced || read.mode;
+    const required = param.required && param.default === undefined;
+    const option = (v, text) => h('option', { value: v }, text);
+    const group = (label, list) => (list.length ? h('optgroup', { label }, list) : null);
+    const select = h(
+      'select',
+      { class: 'fa-map-select', 'aria-label': `Value of ${param.name}`, dataset: { map: param.name } },
+      option('', required ? 'Choose… (required)' : 'Choose…'),
+      group('Form fields', choices.fields.map((f) => option(f.path ? `path:${f.path}` : `field:${f.field}`, f.label))),
+      group('Earlier steps', choices.outputs.map((o) => option(`path:${o.path}`, o.label))),
+      group('This submission', choices.context.map((o) => option(`path:${o.path}`, o.label))),
+      group('Other', [option(':fixed', 'Type a value…'), option(':advanced', 'Advanced: template…')]),
+    );
+    select.value = {
+      choice: `path:${read.path}`, fixed: ':fixed', advanced: ':advanced', empty: '',
+    }[mode];
+    let valueEl = null;
+    if (mode === 'fixed') {
+      const big = multiline || ['html', 'text', 'body', 'message', 'content', 'description'].includes(param.name);
+      valueEl = big ? h('textarea', { rows: 3, class: 'fa-map-input' }) : h('input', { type: 'text', class: 'fa-map-input' });
+      valueEl.value = read.mode === 'fixed' ? read.text : '';
+      valueEl.placeholder = param.example !== undefined ? `sample: ${sampleText(param.example)}` : param.type || '';
+      valueEl.setAttribute('aria-label', `${param.name}: typed value`);
+      valueEl.dataset.path = path;
+      valueEl.addEventListener('input', () => {
+        set(valueEl.value === '' ? '' : fixedValue(valueEl.value, param));
+        row.classList.toggle('fa-input-missing', required && valueEl.value === '');
+      });
+    } else if (mode === 'advanced') {
+      const listId = `fa-paths-${step.id}-${param.name}`;
+      const template = inputControl(ctx, current(), path, param, { list: listId, multiline, placeholder: '{{ input.email }}' });
+      template.classList.add('fa-map-input');
+      valueEl = h(
+        'div',
+        { class: 'fa-map-template' },
+        template,
+        h('datalist', { id: listId }, [...choices.fields.filter((f) => f.path), ...choices.outputs, ...choices.context]
+          .map((c) => h('option', { value: choiceValue(c.path) }, c.label))),
+        h('span', { class: 'fa-help' }, 'Text with {{ … }} values and filters, or JSON.'),
+      );
+    }
+    select.addEventListener('change', () => {
+      const picked = select.value;
+      let next = mode;
+      if (picked === ':fixed') {
+        if (read.mode !== 'fixed') set('');
+        next = 'fixed';
+      } else if (picked === ':advanced') {
+        next = 'advanced';
+      } else if (picked === '') {
+        set('');
+        next = undefined;
+      } else if (picked.startsWith('path:')) {
+        set(choiceValue(picked.slice(5)));
+        next = undefined;
+      } else if (picked.startsWith('field:')) {
+        const formField = choices.fields.find((f) => f.field === picked.slice(6));
+        ctx.apply((def) => {
+          const added = withFieldInput(def, formField);
+          return updateStep(added.definition, step.id, (s) => {
+            setPath(s, path, choiceValue(added.path));
+          });
+        }, { history: `${step.id}:${path}` });
+        next = undefined;
+      }
+      const fresh = render(next);
+      row.replaceWith(fresh);
+      row = fresh;
+      if (next) fresh.querySelector('.fa-map-value input, .fa-map-value textarea')?.focus();
+    });
+    return h(
+      'li',
+      { class: `fa-map-row${required && isEmpty(value) ? ' fa-input-missing' : ''}`, dataset: { param: param.name, mode } },
+      h('code', { class: 'fa-map-name', title: param.description || param.type || '' }, param.name, param.required ? '*' : ''),
+      h('div', { class: 'fa-map-value' }, select, valueEl),
+      after,
+    );
+  };
+  row = render();
+  return row;
 }
 
 const OUTPUT_TYPES = ['string', 'number', 'integer', 'boolean', 'array', 'object'];
@@ -238,17 +343,15 @@ function inputEditor(ctx, step) {
   return h(
     'ul',
     { class: 'fa-kv' },
-    entries.map(([name, value]) => {
-      const valueInput = h('input', { value: formatValue(value), 'aria-label': `Value of ${name}` });
-      valueInput.addEventListener('input', () => edit(ctx, step.id, `input.${name}`, parseValue(valueInput.value)));
-      return h('li', {}, h('code', {}, name), valueInput, h('button', {
+    entries.map(([name]) => mappingRow(ctx, step, `input.${name}`, { name }, {
+      after: h('button', {
         type: 'button', class: 'fa-icon-button', 'aria-label': `Remove ${name}`, onClick: () => setInput((list) => list.filter(([k]) => k !== name)),
-      }, '×'));
-    }),
+      }, '×'),
+    })),
     h('li', {}, button('+ Input', () => {
       // eslint-disable-next-line no-alert
       const name = window.prompt('Name of the new input, e.g. policyNumber');
-      if (name && /^[A-Za-z_][\w]*$/.test(name)) setInput((list) => [...list, [name, `{{ input.${name} }}`]]);
+      if (name && /^[A-Za-z_][\w]*$/.test(name)) setInput((list) => [...list, [name, '']]);
     })),
   );
 }
@@ -265,7 +368,24 @@ function callActionFields(ctx, step) {
     connection ? null : h('option', { value: step.connection || '' }, step.connection ? `${step.connection} (not connected)` : 'Choose a connector…'),
     rest.map((c) => h('option', { value: c.id }, `${c.name}${c.connected ? '' : ' (no credential)'}`)),
   );
-  connectionSelect.addEventListener('change', () => structural(ctx, step.id, (s) => {
+  // a newly picked action gets its obvious inputs from the form (to → Email); the rest stay empty
+  const autoName = (c, a) => (a ? `${a.name.replace(/_/g, ' ')} in ${c.name}` : 'REST action');
+  const bindAction = (mutate) => ctx.apply((def) => {
+    const named = !step.name || step.name === autoName(connection || {}, action);
+    const next = updateStep(def, step.id, (s) => {
+      mutate(s);
+      const c = rest.find((x) => x.id === s.connection);
+      // a name the app made follows the action; one the user wrote stays
+      if (named && c) s.name = autoName(c, (c.actions || []).find((a) => a.name === s.action));
+    });
+    const bound = locate(next, step.id).step;
+    return autoMapStep(next, step.id, {
+      params: actionParams(ctx.connections, bound),
+      formFields: ctx.formFields,
+      connections: ctx.connections,
+    }).definition;
+  }, { structural: true });
+  connectionSelect.addEventListener('change', () => bindAction((s) => {
     const next = rest.find((c) => c.id === connectionSelect.value);
     Object.assign(s, { connection: connectionSelect.value, action: next?.actions?.[0]?.name || '' });
     s.input = Object.fromEntries((next?.actions?.[0]?.params || []).map((p) => [p.name, s.input?.[p.name] ?? '']));
@@ -276,29 +396,15 @@ function callActionFields(ctx, step) {
     action ? null : h('option', { value: step.action || '' }, step.action ? `${step.action} (no such action)` : 'Choose an action…'),
     actions.map((a) => h('option', { value: a.name }, `${a.name} (${a.method} ${a.path})`)),
   );
-  actionSelect.addEventListener('change', () => structural(ctx, step.id, (s) => {
+  actionSelect.addEventListener('change', () => bindAction((s) => {
     const next = actions.find((a) => a.name === actionSelect.value);
     s.action = actionSelect.value;
     // keep values of parameters with the same name
     s.input = Object.fromEntries((next?.params || []).map((p) => [p.name, s.input?.[p.name] ?? '']));
   }));
-  const listId = `fa-paths-${step.id}`;
-  const paths = availablePaths(ctx.definition, step.id, ctx.connections);
   const params = action?.params || [];
   const extra = Object.keys(step.input || {}).filter((k) => !params.some((p) => p.name === k));
-  const inputRows = params.map((p) => {
-    const value = step.input?.[p.name];
-    const missing = p.required && p.default === undefined && [undefined, null, ''].includes(value);
-    return h(
-      'li',
-      { class: missing ? 'fa-input-missing' : '', dataset: { param: p.name } },
-      h('code', { title: p.description || p.type }, p.name, p.required ? '*' : ''),
-      inputControl(ctx, step, `input.${p.name}`, p, {
-        list: listId,
-        placeholder: `${missing ? 'Required: ' : ''}${p.example !== undefined ? `sample: ${typeof p.example === 'string' ? p.example : JSON.stringify(p.example)}` : p.type}`,
-      }),
-    );
-  });
+  const inputRows = params.map((p) => mappingRow(ctx, step, `input.${p.name}`, p));
   const target = escalationTarget(ctx.definition, step);
   return [
     h('p', { class: 'fa-agent-model' }, badge('No AI', 'rules', 'Runs the same request every time'), h('span', { class: 'fa-help' }, ' The gateway makes the request with the stored credential.')),
@@ -321,11 +427,10 @@ function callActionFields(ctx, step) {
     ) : null,
     action ? h(
       'fieldset',
-      { class: 'fa-fieldset' },
+      { class: 'fa-fieldset fa-inputs-top', dataset: { panel: 'step-inputs' } },
       h('legend', {}, 'Inputs'),
-      h('p', { class: 'fa-help' }, 'The action\'s parameters. For each, type a fixed value or pick a form field or an earlier step\'s output from the list, e.g. {{ input.email }}. * is required.'),
-      h('ul', { class: 'fa-kv' }, inputRows, extra.map((k) => h('li', { class: 'fa-input-unknown' }, h('code', {}, k), h('span', { class: 'fa-help' }, ' not a parameter of this action (ignored)')))),
-      h('datalist', { id: listId }, paths.map((p) => h('option', { value: `{{ ${p.path} }}` }, p.label))),
+      h('p', { class: 'fa-help' }, `What ${connection.name} gets for ${action.name}: pick a form field or an earlier step's output, or type a value. * is required.`),
+      h('ul', { class: 'fa-kv fa-map-list' }, inputRows, extra.map((k) => h('li', { class: 'fa-input-unknown' }, h('code', {}, k), h('span', { class: 'fa-help' }, ' not a parameter of this action (ignored)')))),
     ) : null,
     action ? h('p', { class: 'fa-help' }, `Output: steps.${step.id}.output.${['httpStatus', ...Object.keys(action.response?.fields || {})].join(', .')}${Object.keys(action.response?.fields || {}).length ? '' : ' and the response body\'s fields'}`) : null,
     selectField(ctx, step, 'onError', 'If the request fails', [
@@ -697,9 +802,12 @@ export function renderStepEditor(ctx, id) {
     ctx.apply((def) => removeStep(def, id), { structural: true, select: null });
   };
   // the type's less used settings are in "More settings", and Edit as JSON with them
-  const fields = typeFields(ctx, step);
+  const all = typeFields(ctx, step).flat(Infinity);
+  // what the step gets comes first, above its name and connector
+  const inputsEl = all.find((f) => f?.classList?.contains('fa-inputs-top'));
+  const fields = all.filter((f) => f !== inputsEl);
   const json = jsonEditor(ctx, step);
-  const moreEl = fields.flat(Infinity).find((f) => f?.classList?.contains('fa-more'));
+  const moreEl = fields.find((f) => f?.classList?.contains('fa-more'));
   moreEl?.append(json);
   return h(
     'div',
@@ -722,6 +830,7 @@ export function renderStepEditor(ctx, id) {
       h('p', { class: 'fa-help' }, 'Connect it with an MCP server or a custom REST connector. It\'s connected in place: the rest of the workflow is kept. The draft can be saved until then, but not tested or activated.'),
       ctx.renderConnect ? ctx.renderConnect(step) : null,
     ) : null,
+    inputsEl,
     textField(ctx, step, 'name', 'Name'),
     fields,
     moreEl ? null : more([json]),
