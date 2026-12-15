@@ -1793,6 +1793,17 @@ LLM](#enabling-a-real-llm).
 
 ## Changelog
 
+### Target architecture: Conductor OSS as the recommended engine (docs only, 2026-12-15)
+
+- [Target architecture](#target-architecture-the-workflow-engine-at-scale-proposal) rewritten. The
+  recommended production engine is now a Conductor-style state machine with a queue per kind of
+  work, run on Conductor OSS, instead of Lambda durable functions. The section covers how it works
+  (decider, task queues, sweeper, PostgreSQL, worker pools per task type), how our
+  `forms-workflow/v1` steps map to Conductor tasks, a claim end to end, how it scales, hosting,
+  risks and costs, the alternatives considered (Lambda durable functions, Step Functions, Temporal,
+  a self-built Conductor-style engine), the fallbacks (Step Functions as the managed option), the
+  stop-gap for today's engine, and where the ideas come from. Two Mermaid diagrams.
+
 ### Target architecture: the workflow engine at scale (docs only, 2026-12-15)
 
 - New section [Target architecture](#target-architecture-the-workflow-engine-at-scale-proposal),
@@ -1801,7 +1812,8 @@ LLM](#enabling-a-real-llm).
   service for reviewers, run state with read models), four engine-core options (A: Lambda durable
   functions, B: Step Functions, C: a self-built queue engine, D: Temporal), a comparison, the
   recommendation (A, with B as the fallback, and a stop-gap for today's engine) and where the ideas
-  come from, with public links. Six Mermaid diagrams.
+  come from, with public links. Six Mermaid diagrams. Superseded the same day: the recommendation
+  is now Conductor OSS (see the entry above).
 
 ### Architecture: the permanent submit path (docs only, 2026-12-14)
 
@@ -3894,7 +3906,7 @@ definition. The app does it with the user's credentials:
 
 ## Target architecture: the workflow engine at scale (proposal)
 
-> **Status: proposal, not implemented.** The [deployed engine](#aws-workflow-lambda-forms-workflow-service) runs each submission's automated steps in one Lambda invocation and parks runs in DynamoDB while they wait for a reviewer. This section proposes where the engine should go to handle thousands of submissions, long-running workflows and many tenants.
+> **Status: proposal, not implemented.** The [deployed engine](#aws-workflow-lambda-forms-workflow-service) runs each submission's automated steps in one Lambda invocation and parks runs in DynamoDB while they wait for a reviewer. This section proposes the production engine: a **Conductor-style state machine with a queue per kind of work, run on [Conductor OSS](https://github.com/conductor-oss/conductor)** (the open-source continuation of Netflix Conductor, Apache 2.0).
 
 ### What the target must handle
 
@@ -3903,196 +3915,163 @@ definition. The app does it with the user's credentials:
 | **Long waits cost nothing** | Reviews, "remind in 2 days", payment webhooks: runs wait for hours or days |
 | **Every step is durable** | A crash or deploy resumes the run at the last finished step; side effects aren't repeated |
 | **Long steps don't hit a ceiling** | Agents with many tool calls and slow external jobs can't be bound by one function's timeout |
+| **Each kind of work scales on its own** | LLM calls, connector calls and fast steps have different bottlenecks; one slow LLM must not stall email sends |
 | **Back-pressure means delay, not failure** | A throttled LLM or API makes a step wait and retry instead of failing the run |
 | **Tenant fairness and quotas** | FSS is multi-tenant: one customer's burst mustn't delay everyone else |
 | **Human tasks at scale** | Inbox, assignment, reminders and SLAs, not one Slack message per claim |
 | **PII retention by lifecycle** | Form data is kept while a run is active or waiting, then purged; metadata is kept longer |
 
-### Reference architecture (common to every option)
+### How it works
 
-Only the **engine core** differs between the options below. Ingestion through FSS, the gateways, the task service and the state read models are the same.
+The workflow is never run end to end in one place. A **decider** in the Conductor server looks at a run, works out the next step, and puts it on the **queue for that kind of work**. Workers poll their queue, do the work, and report the result. The server saves the result and the decider schedules the next step. A run moves forward one step at a time, and its state always lives in the database, never in a worker's memory.
 
 ```mermaid
 flowchart LR
-  subgraph FSS["Ingestion: Forms Submission Service"]
+  subgraph FSS["Forms Submission Service"]
     F["Form on aem.page / aem.live"] --> FE["forms.adobe.com edge"]
-    FE --> COL["FSS collector<br/>validates the submit type<br/>stores files in S3"]
+    FE --> COL["FSS collector<br/>workflow submit type<br/>files to S3"]
     COL --> SNS[("SNS form-submission")]
   end
-  SNS -->|"submit-route = workflow"| Q[["Workflow queue<br/>fair per tenant"]]
-  Q --> ORC
-  subgraph CORE["Engine core: differs per option"]
-    ORC["Orchestrator<br/>one durable run per submission"]
+  SNS -->|"submit-route = workflow"| WQ[["Workflow queue<br/>fair per tenant"]]
+  WQ --> ST["Starter<br/>ownership and quota checks<br/>start workflow, id = submissionId"]
+  subgraph CS["Conductor server: 2+ instances"]
+    DEC["Decider<br/>state machine per run"]
+    TQ[["Task queues<br/>one per task type"]]
+    SW["Sweeper<br/>timeouts, lost workers, retries"]
+    DEC --> TQ
+    SW --> DEC
   end
-  ORC -->|"AI steps"| LLMG["LLM gateway<br/>token budgets, retries,<br/>model tiers"]
-  ORC -->|"REST and MCP tools"| CONG["Connector gateway<br/>per-connection limits,<br/>idempotency, breakers"]
-  ORC -->|"human_review"| TASKS["Task service<br/>inbox, assignment, SLA"]
-  TASKS --> SCHED["Scheduler<br/>reminders, escalation, expiry"]
-  LLMG --> LLM["LLM provider"]
-  CONG --> EXT["Customer systems,<br/>Slack, email, CRM"]
-  ORC --> STATE[("Run state<br/>header + step log<br/>+ S3 payloads")]
-  STATE -->|"change stream"| RM["Read models<br/>status, Runs, metrics, audit"]
-  REV["Reviewer submits<br/>the review form"] --> FE
-  APP["EW app + Workflow API"] --> RM
-  APP --> DEF[("Automations, connections,<br/>tenant registry")]
-  ORC --> DEF
+  ST --> DEC
+  CS <--> PG[("PostgreSQL<br/>runs, tasks, queues, index")]
+  TQ --> LW["LLM workers<br/>ai_assess, agent turns"]
+  TQ --> CW["Connector workers<br/>REST and MCP calls, notifications"]
+  TQ --> FW["Fast workers<br/>status, lookups"]
+  LW -->|"result"| DEC
+  CW -->|"result"| DEC
+  FW -->|"result"| DEC
+  LW --> LLM["LLM provider"]
+  CW --> EXT["Customer systems,<br/>Slack, email, CRM"]
+  LW --> S3[("S3: large payloads,<br/>PII, transcripts")]
+  REV["Review form submit<br/>via FSS"] --> RH["Resume handler<br/>completes the HUMAN task"]
+  RH --> DEC
+  APP["EW app + Workflow API"] -->|"Activate: register the<br/>compiled definition"| CS
+  APP -->|"Runs, status"| CS
 ```
 
-### Option A: serverless durable execution with Lambda durable functions (recommended)
+- **Authoring doesn't change.** Automations are still `forms-workflow/v1` JSON, generated and edited in the app. **Activate** compiles the definition into a versioned Conductor workflow definition. Runs stay pinned to the version they started on.
+- **Workflow state** (run status, every task's input, output, attempts and timings) is stored by the Conductor server in PostgreSQL before the next step is scheduled. Large inputs and outputs, and everything containing personal data, go to S3 through Conductor's external payload storage, so they can have their own retention.
+- **Workers** are stateless containers, one deployment per task type, built with Conductor's JavaScript SDK on top of [today's runtime code](#engine-and-interpreter) (LLM client, agent, REST and MCP connectors). Each reports its result with an idempotency key (`runId:stepId`), so a redelivered task never sends a second email.
+- **The sweeper** finds tasks past their timeout (a worker died, a call hung) and retries them with back-off, or follows the step's `onError`.
 
-Every submission becomes one **durable execution**. The existing [interpreter](#engine-and-interpreter) runs inside it: each workflow step, and each agent turn, is a checkpointed `step`. `human_review` and external callbacks are **callback waits**, and timers are **waits**. While a run waits, no compute runs. After a crash, the run replays from its checkpoints and skips the steps already finished.
+#### Our steps as Conductor tasks
 
-```mermaid
-flowchart TB
-  Q[["Workflow queue<br/>fair per tenant"]] --> ST["Starter Lambda<br/>dedupe, automation ownership,<br/>tenant quota"]
-  ST -->|"start execution<br/>id = submissionId"| DR
-  subgraph DR["Durable run: one per submission"]
-    direction TB
-    S1["step: update_status"] --> S2["step: ai_assess"]
-    S2 --> S3["step: agent turn 1..n<br/>checkpoint per turn"]
-    S3 --> S4["step: decision"]
-    S4 --> S5["callback wait: human_review<br/>no compute while waiting"]
-    S5 --> S6["step: call_action<br/>idempotency key runId:stepId"]
-  end
-  S2 --> LLMG["LLM gateway"]
-  S3 --> LLMG
-  S3 --> CONG["Connector gateway"]
-  S6 --> CONG
-  S5 --> TASKS["Task service + inbox"]
-  RQ["Review submission<br/>via FSS and the workflow queue"] --> RES["Resume Lambda<br/>validates the resume token"]
-  RES -->|"complete the callback<br/>with the decision"| S5
-  DR --> CK[("Checkpoints<br/>managed by Lambda")]
-  DR --> RS[("Run read model<br/>DynamoDB + S3")]
-```
+| `forms-workflow/v1` step | Conductor task | Runs where |
+|---|---|---|
+| `decision` | `SWITCH` | Server, no worker |
+| `update_status` | `SIMPLE` | Fast workers |
+| `lookup` | `SIMPLE` | Fast workers |
+| `ai_assess` | `SIMPLE`, rate-limited | LLM workers |
+| `agent` | `DO_WHILE` over an LLM turn plus its tool calls, until done or out of turns | LLM workers (turns), connector workers (tools) |
+| `call_action` | `SIMPLE`, rate-limited per connection | Connector workers |
+| `human_review` | `SIMPLE` (notify) then `HUMAN`, with a timeout matching the review link's expiry | Connector workers, then nothing runs until the review is submitted |
+| Placeholders, branches, `onError` routes | `SWITCH`, `TERMINATE` | Server |
 
-A claim with an adjuster review, end to end:
+#### A claim, end to end
 
 ```mermaid
 sequenceDiagram
   autonumber
   participant M as Maya (claim form)
   participant FSS as FSS edge + collector
-  participant Q as Workflow queue
-  participant D as Durable run
-  participant G as LLM / connector gateways
-  participant T as Task service
+  participant ST as Starter
+  participant C as Conductor server
+  participant L as LLM workers
+  participant K as Connector workers
   participant A as Ana (adjuster)
   M->>FSS: submit (multipart)
-  FSS->>Q: publish, submit-route=workflow
-  Q->>D: start execution (id = submissionId)
-  D->>G: ai_assess, agent turns (checkpoint each)
-  G-->>D: results (throttled calls wait and retry)
-  D->>T: create task with callback id
-  Note over D: suspended: no compute for hours or days
-  T->>A: notify (inbox, Slack, email)
+  FSS->>ST: workflow queue
+  ST->>C: start workflow (id = submissionId)
+  C->>L: schedule ai_assess on the LLM queue
+  L-->>C: estimate 4,100
+  C->>L: agent turn (DO_WHILE)
+  L->>K: tool calls on the connector queue
+  K-->>C: tool results
+  C->>C: SWITCH: 4,100 >= 2,000, so review
+  C->>K: notify the adjuster
+  Note over C: HUMAN task in progress: no worker runs, for hours or days
   A->>FSS: submit the review form (resume token)
-  FSS->>Q: publish
-  Q->>D: complete the callback with the decision
-  D->>G: call_action (idempotency key)
-  D-->>M: status Approved (via the read model)
+  FSS->>C: resume handler completes the HUMAN task
+  C->>K: send email, create case (idempotency keys)
+  C-->>M: status Approved
 ```
 
-### Option B: AWS Step Functions (Standard) with one generic interpreter state machine
+### How it scales
 
-Workflows stay data (`forms-workflow/v1`). **One** state machine interprets any definition: load the run, pick the next step, run it in a Lambda per step type with Retry/Catch, and loop. Human review and callbacks use `.waitForTaskToken`; timers use a `Wait` state. Large inputs and outputs go to S3 as references, because state payloads are size-limited. A fast path for short workflows without waits can use Express workflows.
+| Lever | How the design provides it |
+|---|---|
+| **A queue and worker pool per kind of work** | LLM, connector and fast workers scale independently from their own queue depth. A slow LLM can't stall email sends or status updates |
+| **Admission control for the LLM** | Task definitions set `rateLimitPerFrequency` and `concurrentExecLimit` for LLM tasks, sized to the model quota. Excess tasks wait in the queue instead of failing |
+| **Protecting customer APIs** | Per-connection rate limits on connector tasks; workers honour `Retry-After`; retries use exponential back-off with jitter |
+| **Waiting costs nothing** | `HUMAN` and `WAIT` tasks hold no worker. Ten thousand claims waiting for adjusters cost database rows, not compute |
+| **No time ceiling** | Long agents run turn by turn; each turn is a short, retryable task. Long external jobs use async calls and callbacks |
+| **Cheaper LLM calls** | Workers are long-running processes: one Node worker can have many model calls in flight at once, instead of one billed function per call |
+| **Crash safety** | State is saved after every task; the sweeper retries timed-out tasks; idempotency keys stop duplicate side effects |
+| **Tenant isolation** | Fair queueing per tenant at the workflow queue, per-tenant concurrency caps, and Conductor task domains to give a noisy or premium tenant its own worker pool |
+| **Horizontal scale of the engine** | Several stateless Conductor server instances behind a load balancer share PostgreSQL. Conductor's deployment docs describe this setup scaling to millions of concurrent executions |
+| **Visibility** | Queue depth and poll metrics per task type (Prometheus) drive autoscaling and alarms; every execution is inspectable |
 
-```mermaid
-stateDiagram-v2
-  [*] --> LoadRun: StartExecution, name = submissionId
-  LoadRun --> NextStep
-  NextStep --> RunStep: compute step
-  NextStep --> WaitForCallback: human_review or external callback
-  NextStep --> WaitTimer: timer or Retry-After
-  NextStep --> Done: no steps left
-  RunStep --> NextStep: Retry and Catch per step type
-  WaitForCallback --> NextStep: waitForTaskToken, SendTaskSuccess on review
-  WaitTimer --> NextStep: Wait state, no compute
-  Done --> [*]
-```
+The LLM quota stays the binding constraint at high volume. Conductor makes that limit a queue with a predictable wait, not a wave of failed runs.
 
-### Option C: queue-based step engine on SQS and DynamoDB (Conductor-style, self-built)
+### Hosting
 
-A **decider** evaluates the run's state machine on every event and schedules the next task on a **queue per task type**: LLM, connector or fast. Worker pools scale and rate-limit per queue. State is an append-only event log in DynamoDB. EventBridge Scheduler fires timers, timeouts and SLAs. A sweeper recovers stuck tasks.
+- **Conductor server:** at least two instances behind a load balancer, as containers on a managed Kubernetes platform (or Amazon ECS/EKS).
+- **PostgreSQL** (Amazon Aurora or RDS), recommended by Conductor for production. It holds persistence, queues and the search index, so no Elasticsearch is needed. Private networking only.
+- **Workers:** one container deployment per task type, autoscaled on queue depth.
+- **Payloads:** S3 for external payload storage, with a lifecycle that purges personal data after the run ends.
+- **Retention:** remove completed executions after the retention period.
+- **Security:** encryption at rest and in transit; workers read connection credentials from Secrets Manager as today.
 
-```mermaid
-flowchart LR
-  Q[["Workflow queue"]] --> DEC["Decider<br/>evaluates the state machine<br/>on every event"]
-  DEC -->|"schedule"| QL[["LLM task queue"]]
-  DEC -->|"schedule"| QC[["Connector task queue"]]
-  DEC -->|"schedule"| QF[["Fast task queue"]]
-  QL --> WL["LLM workers<br/>rate limited"]
-  QC --> WC["Connector workers<br/>per-connection limits"]
-  QF --> WF["Fast workers"]
-  WL -->|"task completed"| EVQ[["Event queue"]]
-  WC -->|"task completed"| EVQ
-  WF -->|"task completed"| EVQ
-  EVQ --> DEC
-  DEC --> LOG[("DynamoDB<br/>run header + event log")]
-  DEC --> SCH["EventBridge Scheduler<br/>timers, timeouts, SLA"]
-  SCH --> EVQ
-  SWP["Sweeper<br/>stuck tasks, expired leases"] --> EVQ
-```
+### Risks and costs
 
-### Option D: Temporal (Temporal Cloud or self-hosted)
+- **A platform to run.** A Java server, PostgreSQL and worker fleets need upgrades, on-call, capacity planning and a security review. This is the main cost compared with a managed AWS service.
+- **Translation layer.** `forms-workflow/v1` has to compile to Conductor definitions, and the app's Runs view reads executions from Conductor. Both are well defined, but they're new code.
+- **The LLM quota is still the ceiling.** Conductor queues work against it gracefully but doesn't raise it.
 
-The interpreter becomes a Temporal **workflow**; steps become **activities** on worker pools (containers), one pool per kind of work. A review decision arrives as a **signal**; timers are durable. Long activities heartbeat, and very long-lived runs use Continue-As-New to keep their history bounded.
+### Alternatives considered
 
-```mermaid
-flowchart LR
-  Q[["Workflow queue"]] --> STT["Starter<br/>start workflow<br/>id = submissionId"]
-  STT --> TS["Temporal service<br/>event history, timers,<br/>task queues"]
-  TS <--> WW["Workflow workers<br/>generic interpreter"]
-  TS <--> AL["Activity workers<br/>LLM pool"]
-  TS <--> AC["Activity workers<br/>connector pool"]
-  REV["Review submission via FSS"] --> SIG["Signal: review decided"]
-  SIG --> TS
-  AL --> LLMG["LLM gateway"]
-  AC --> CONG["Connector gateway"]
-```
+| | **Conductor OSS** (recommended) | **Lambda durable functions** | **AWS Step Functions** | **Temporal** | **Conductor-style, self-built** on SQS + DynamoDB + Lambda |
+|---|---|---|---|---|---|
+| Model | State machine, a queue per task type, polling workers | Checkpointed steps in one function | Managed state machine | Workflow code replayed from history | Same as Conductor, built by us |
+| Free long waits | Yes (`HUMAN`, `WAIT`) | Yes | Yes (callback tokens) | Yes (signals, timers) | Yes |
+| Separate scaling per kind of work | **Native** | Via gateways | A Lambda per step type | Native (task queues) | Native |
+| LLM call holds compute while waiting | One slot in a high-concurrency worker | A Lambda per call | None with the direct Bedrock integration | One slot in a worker | A Lambda per call |
+| Rate limits and retries per step type | **Built in** | Retries built in, limits via gateways | Retry/Catch built in | Built in | We build them |
+| Fit with workflows as JSON data | **High** (definitions are JSON) | Medium | Medium | Low (code-first) | High |
+| Operations | We run server and database | Managed | Managed | We run it, or Temporal Cloud | Serverless, but we own the engine |
+| Portability | Cloud-portable | AWS | AWS | Cloud-portable | AWS |
 
-### Comparison
+**Why Conductor OSS:**
+- Its model matches our workflows: JSON definitions, a step-by-step state machine, and **a queue and worker pool per kind of work**, which is exactly where an AI-heavy workload needs isolation.
+- Rate limits, concurrency limits, retries with back-off, timeouts, `HUMAN` and `WAIT` tasks, task domains and a run UI are all built in.
+- It's open source and proven at large scale.
 
-| | **A. Lambda durable functions** | **B. Step Functions** | **C. Self-built queue engine** | **D. Temporal** |
-|---|---|---|---|---|
-| Free long waits | Yes (up to 1 year) | Yes (Standard: up to 1 year) | Yes (scheduler + stored state) | Yes |
-| Crash resumes at the last step | Built in (checkpoint + replay) | Built in | We build it | Built in (event history + replay) |
-| Per-step retries and back-off | Built in | Built in (Retry/Catch) | We build it | Built in |
-| Long single steps | Split into steps/turns; waits for callbacks | Callback tokens, heartbeats | Async tasks | Heartbeats, async completion |
-| Separate pools per kind of work | Via gateways | Lambda per step type | **Native** (queue per task type) | Native (task queues) |
-| Fit with today's code | **High**: the JS interpreter maps onto steps and waits | Medium: generic loop; S3 references for payloads | Medium: rewrite the scheduler | Low–medium: new SDK and runtime |
-| Fit with FSS (Lambda consumers) | **High** | High | High | Low: new platform, container workers |
-| Operations | Managed | Managed | **We own the engine** | Workers ours; server ours or Temporal Cloud |
-| Maturity | Newest (launched late 2025) | **Most proven** on AWS | Depends on us | Proven, widely used |
-| Portability | AWS | AWS | AWS | **Cloud-portable** |
+**If running a server platform isn't acceptable:**
+- **AWS Step Functions** is the managed fallback: one generic interpreter state machine, with direct Bedrock calls for AI steps.
+- **Lambda durable functions** is the smallest change from today's code.
 
-### Recommendation
-
-**Option A, Lambda durable functions**, with **Option B as the fallback**.
-
-- **Why A:**
-  - Smallest change for the biggest gain. The existing interpreter keeps running workflows as data; it just wraps each step (and each agent turn) in a checkpointed step, and turns `human_review` into a callback wait.
-  - It stays serverless and deploys like the other FSS consumers.
-  - Waits cost nothing, crashes resume at the last step, and the 600-second ceiling on one invocation goes away.
-- **Validate first** with a short spike: SDK maturity, checkpoint size limits, observability, and how executions show up next to our Runs view.
-- **Fallback, B:** the most proven AWS option with the same benefits. Choose it if the spike fails or durable functions aren't approved. Costs: a generic interpreter state machine, per-transition pricing and S3 references for payloads.
-- **C** only if neither managed option can be used: it gives the most control, but we'd own retries, timers, recovery and sweeping.
-- **D** only if the engine must be cloud-portable, or a Temporal platform is already available to reuse.
-
-Whatever the option, these parts of the reference architecture come first, because they fix the real bottlenecks: tenant-fair queueing, the **LLM gateway** (the binding constraint at scale), the **connector gateway**, the **task service** for reviewers, run state split into metadata and PII (purged when the run ends), and per-tenant quotas.
-
-**Until then, a stop-gap in today's engine:** give each invocation a time budget and checkpoint/re-enqueue ("yield") when it's spent. The run is already saved after every step, so continuing it in a fresh invocation removes the single-invocation ceiling.
+**Stop-gap in today's engine until then:** give each invocation a time budget and checkpoint/re-enqueue ("yield") when it's spent. The run is already saved after every step, so continuing it in a fresh invocation removes the single-invocation ceiling.
 
 ### Where the ideas come from
 
 | Idea | Inspired by |
 |---|---|
+| A state machine with a queue and worker pool per task type; a decider and a sweeper; rate limits per task type | [Netflix Conductor / Conductor OSS](https://conductor-oss.github.io/conductor/devguide/architecture/index.html), [scaling workers](https://conductor-oss.github.io/conductor/devguide/how-tos/Workers/scaling-workers.html), [task definitions](https://conductor-oss.github.io/conductor/documentation/configuration/taskdef.html) |
 | Durable execution: checkpoint per step, replay after a crash, waits with no compute | [Lambda durable functions](https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html), [Temporal event history](https://docs.temporal.io/workflow-execution/event) |
-| One job per action; checkpoints between actions; large payloads offloaded to blobs; a stateful vs stateless mode | [Azure Logic Apps](https://learn.microsoft.com/azure/logic-apps/logic-apps-limits-and-config) (the engine behind Power Automate cloud flows) |
+| One job per action; checkpoints between actions; large payloads offloaded to blobs | [Azure Logic Apps](https://learn.microsoft.com/azure/logic-apps/logic-apps-limits-and-config) (the engine behind Power Automate cloud flows) |
 | Async external work: `202 Accepted` + `Location` polling, webhook callback actions | [Logic Apps webhooks and async patterns](https://learn.microsoft.com/azure/connectors/connectors-native-webhook) |
 | A max run duration that includes pending approvals (30 days) | [Power Automate limits](https://learn.microsoft.com/power-automate/limits-and-config) |
-| A queue per task type; workers scale and rate-limit per type; a decider and a sweeper | [Netflix Conductor architecture](https://conductor-oss.github.io/conductor/devguide/architecture/index.html), [scaling workers](https://conductor-oss.github.io/conductor/devguide/how-tos/Workers/scaling-workers.html) |
 | Short waits in memory, long waits (≥ 65 s) offloaded to the database and resumed by URL or timer | [n8n Wait node](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.wait) |
-| Callback tokens for human approval; Standard vs Express workflows | [Step Functions workflow types](https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html) |
+| Callback tokens for human approval; direct model calls without a function | [Step Functions workflow types](https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html), [Step Functions + Bedrock](https://docs.aws.amazon.com/step-functions/latest/dg/connect-bedrock.html) |
 | Heartbeats for long activities; Continue-As-New to bound history | [Temporal long-running activities](https://docs.temporal.io/design-patterns/long-running-activity), [Continue-As-New](https://docs.temporal.io/design-patterns/continue-as-new) |
 | Tenant fairness on a shared queue | [Amazon SQS fair queues](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-fair-queues.html) |
 
